@@ -2975,6 +2975,16 @@ function mergeTokenEvents(loads) {
   return { events: [...merged.values()], only };
 }
 
+function mergeReviewRequestSearches(loads) {
+  const { merged, only } = unionBySlot(loads.map(({ slot, search }) => ({ slot, value: search.nodes })),
+    (nodes) => nodes.filter((n) => n?.repository).map((n) => [prKey(n.repository.nameWithOwner, n.number), n]));
+  const counts = loads.map(({ search }) => search.issueCount).filter(Number.isInteger);
+  return {
+    search: { nodes: [...merged.values()], issueCount: Math.max(merged.size, ...counts) },
+    only: { "fine-grained": 0, classic: 0, ...only },
+  };
+}
+
 // Pull request searches from each token, joined by repository and number. loads: [{ slot, load }]
 // with the load shape of one search. The total is the larger match count, since each search counts
 // only what its token can read.
@@ -3423,6 +3433,7 @@ const api = {
   classicScopes,
   TOKEN_SLOTS,
   mergeTokenEvents,
+  mergeReviewRequestSearches,
   mergePullRequestLoads,
   mergeConversationData,
   pickContributionYear,

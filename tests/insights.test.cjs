@@ -331,6 +331,19 @@ test("joins what a fine-grained and a classic token each returned for one accoun
   assert.equal(insights.deriveSuggestions({ token: { kind: "classic", write: [], paired: true } }).items.some((s) => s.id === "fine-grained-token"), false);
 });
 
+test("merges review requests while attributing each unique request to its token", () => {
+  const request = (number, title) => ({ repository: { nameWithOwner: "me/app" }, number, title });
+  const first = request(1, "first copy");
+  const classicOnly = request(2, "classic only");
+  const fine = { slot: "fine-grained", search: { nodes: [null, first, first], issueCount: 3 } };
+  const classic = { slot: "classic", search: { nodes: [request(1, "second copy"), classicOnly], issueCount: 4 } };
+  assert.deepEqual(insights.mergeReviewRequestSearches([fine, classic]), {
+    search: { nodes: [first, classicOnly], issueCount: 4 },
+    only: { "fine-grained": 0, classic: 1 },
+  });
+  assert.deepEqual(insights.mergeReviewRequestSearches([fine]).only, { "fine-grained": 1, classic: 0 });
+});
+
 test("checks group gaps and size correlations against random regrouping", () => {
   // Three tied values per group: a median gap would match every regrouping, so ranks are used.
   const at = (h) => new Date(Date.parse("2026-03-01T00:00:00Z") + h * 36e5).toISOString();
