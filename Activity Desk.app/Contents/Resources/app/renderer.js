@@ -545,20 +545,9 @@ async function loadReviewRequests(account, login) {
   const settled = await Promise.allSettled(SLOTS.map((slot) => api(account, "reviewRequests", { login }, slot)));
   const good = SLOTS.map((slot, i) => ({ slot, data: settled[i].value?.data })).filter((l) => Array.isArray(l.data?.data?.search?.nodes));
   if (!good.length) throw settled[0].reason || new Error("GitHub did not return a usable review-request search.");
-  const key = (n) => `${n?.repository?.nameWithOwner}#${n?.number}`;
-  const nodes = new Map();
-  const seen = new Map();
-  for (const l of good) {
-    for (const n of l.data.data.search.nodes) {
-      if (!n?.repository) continue;
-      if (!nodes.has(key(n))) nodes.set(key(n), n);
-      seen.set(key(n), (seen.get(key(n)) || new Set()).add(l.slot));
-    }
-  }
-  const only = Object.fromEntries(SLOTS.map((slot) => [slot, [...seen.values()].filter((v) => v.size === 1 && v.has(slot)).length]));
-  const counts = good.map((l) => l.data.data.search.issueCount).filter(Number.isInteger);
+  const { search, only } = I.mergeReviewRequestSearches(good.map(({ slot, data }) => ({ slot, search: data.data.search })));
   return {
-    search: { nodes: [...nodes.values()], issueCount: Math.max(nodes.size, ...counts) },
+    search,
     partial: good.some((l) => l.data.errors?.length),
     partialSlots: good.filter((l) => l.data.errors?.length).map((l) => l.slot),
     only,
