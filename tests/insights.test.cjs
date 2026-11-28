@@ -394,7 +394,7 @@ test("separates approvals from comment-only reviews and prefers searched outcome
   assert.deepEqual([agree.status, agree.source], ["shown", "Pull requests you opened"]);
   const onlyFeed = insights.deriveSuggestions({ login: "me", follow: { outcomes: { merged: 2, closed: 2, open: 0 }, closed: [{ repo: "me/app", number: 9, agent: true }], settled: 0, withoutPr: [] } });
   const item = onlyFeed.items.find((s) => s.id === "agree-before-building");
-  assert.deepEqual([item.source, item.targets], ["Recent events", ["me/app #9 (agent branch)"]]);
+  assert.deepEqual([item.source, item.targets.map((t) => t.text)], ["Recent events", ["me/app #9 (agent branch)"]]);
 });
 
 test("suggests answering other people's pull requests within a day", () => {
@@ -407,7 +407,7 @@ test("suggests answering other people's pull requests within a day", () => {
   assert.equal(status(insights.summarizeCollaboration({}, reviewed([2, 3, 4, 5, 30]), "me")), "clear");
   const slow = rule(insights.summarizeCollaboration({}, reviewed([30, 40, 50, 60, 70, 80]), "me")).items.find((s) => s.id === "answer-review-requests");
   assert.equal(slow.basis, "6 pull requests by other people that you reviewed");
-  assert.deepEqual(slow.targets, ["zed: median 3 days across 3", "yan: median 2 days across 3"]);
+  assert.deepEqual(slow.targets.map((t) => t.text), ["zed: median 3 days across 3", "yan: median 2 days across 3"]);
   assert.deepEqual(slow.reading, ["google-speed"]);
 });
 
@@ -475,7 +475,7 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
   const trace = s.items[0];
   assert.deepEqual(trace.patterns, [{ id: "fixes-follow-merges", title: "8 of your 27 settled merges were followed by a fix within 3 days" }]);
   assert.deepEqual(trace.reading, ["dora-metrics"]);
-  assert.equal(trace.targets[0], "me/app #15 (807 lines, agent branch): #16 followed after 6.0 h");
+  assert.equal(trace.targets[0].text, "me/app #15 (807 lines, agent branch): #16 followed after 6.0 h");
   assert.match(trace.act[1][0], /^Start with agent branches/);
   assert.match(s.items[1].seen, /^2 pull requests you opened have been open longer than 31 h\. 90% of your 28 merges finished within 31 h/);
   // The agent rule ends in the same advice as the review rule, so it is shown inside it.
@@ -499,7 +499,7 @@ test("suggests a limit on open work only when it tracks time to merge beyond cha
   assert.ok(o.flow.load.rho > 0.8 && o.flow.load.p < 0.01);
   assert.equal(o.flow.peak.count, 6);
   const item = rule(o).items.find((i) => i.id === "limit-open-work");
-  assert.deepEqual([item.tone, item.confirmed, item.reading, item.targets], ["info", true, ["dora-wip"], ["me/app #40: open 4 days"]]);
+  assert.deepEqual([item.tone, item.confirmed, item.reading, item.targets.map((t) => t.text)], ["info", true, ["dora-wip"], ["me/app #40: open 4 days"]]);
   assert.match(item.act[0][0], /^Try a limit of 1 open pull request for two weeks/);
 
   assert.equal(status(null), "unavailable");
@@ -542,7 +542,7 @@ test("splits time to merge at the last commit and summarizes saved weeks", () =>
 });
 
 test("sorts suggestions by card state and brings a dismissed card back when its number gets worse", () => {
-  const item = (id, metric) => ({ id, title: id, metric, targets: [], refs: [], also: [], why: [], act: [] });
+  const item = (id, metric) => ({ id, title: id, metric, targets: [], also: [], why: [], act: [] });
   const suggestions = {
     items: [item("a", { unit: "share", value: 0.2, label: "A" }), item("b", { unit: "share", value: 0.7, label: "B" }),
       item("c", null), item("d", { unit: "count", value: 3, label: "D" }), item("fine-grained-token", null)],
@@ -568,7 +568,7 @@ test("sorts suggestions by card state and brings a dismissed card back when its 
 });
 
 test("compares a card's saved number only with the same measure", () => {
-  const item = (id, metric) => ({ id, title: id, metric, targets: [], refs: [], also: [], why: [], act: [] });
+  const item = (id, metric) => ({ id, title: id, metric, targets: [], also: [], why: [], act: [] });
   const now = "2026-11-21T00:00:00Z";
   // settle-stale-prs counts open pull requests past two weeks until 6 merges, then past your usual merge time.
   const older = { unit: "count", value: 3, label: "Open pull requests older than two weeks" };
@@ -653,7 +653,7 @@ test("scopes suggestions to one repository and keys card states per view", () =>
   assert.deepEqual(Object.keys(insights.scopePullRequests(info, "me/b")), ["me/b#1", "me/b#2"]);
   assert.equal(insights.cardKey("smaller-prs", "me/a"), "smaller-prs@me/a");
   assert.equal(insights.cardKey("late-night-review", "me/a"), "late-night-review");
-  const item = (id) => ({ id, title: id, metric: null, targets: [], refs: [], also: [], why: [], act: [] });
+  const item = (id) => ({ id, title: id, metric: null, targets: [], also: [], why: [], act: [] });
   const suggestions = { items: [item("smaller-prs"), item("late-night-review")], checked: [], links: {} };
   const states = { "smaller-prs@me/a": { state: "dismissed", at: "2026-11-20T00:00:00Z" }, "late-night-review": { state: "dismissed", at: "2026-11-20T00:00:00Z" } };
   // In me/a both are set aside; in the account view only the account-wide one is; in me/c the same.
@@ -748,7 +748,7 @@ test("lists review requests and threads that wait on you, oldest first", () => {
   // Two direct requests a day old are enough for the review-speed card, which names them.
   const both = { ...requests, items: requests.items.map((r) => ({ ...r, direct: true })) };
   const card = insights.deriveSuggestions({ login: "me", now, requests: both }).items.find((i) => i.id === "answer-review-requests");
-  assert.deepEqual(card.refs.slice(0, 2), [{ repo: "t/o", number: 51 }, { repo: "t/o", number: 52 }]);
+  assert.deepEqual(card.targets.slice(0, 2).map(({ repo, number }) => ({ repo, number })), [{ repo: "t/o", number: 51 }, { repo: "t/o", number: 52 }]);
   assert.equal(insights.deriveSuggestions({ login: "me", now, requests }).checked.find((c) => c.id === "answer-review-requests").status, "short");
 });
 
@@ -798,7 +798,8 @@ test("notifications that name you and watched-repository noise each need their m
   const asks = card(run([item("mention", old, "me/app", 3), item("assign", "2026-11-10T12:00:00Z", "me/lib", 9), item("review_requested", old)]), "answer-direct-asks");
   assert.equal(asks.tone, "warn");
   assert.match(asks.seen, /^2 unread notifications that name you .*: 1 @mention, 1 assignment\.$/);
-  assert.deepEqual(asks.refs[0], { repo: "me/lib", number: 9 }, "oldest first, linked to its issue");
+  assert.equal(asks.targets[0].repo, "me/lib", "oldest first");
+  assert.equal(asks.targets[0].number, 9, "linked to its issue");
   assert.deepEqual(asks.reading, ["gh-inbox-filters"]);
   assert.equal(asks.metric.value, 2);
 
@@ -807,7 +808,7 @@ test("notifications that name you and watched-repository noise each need their m
   assert.equal(status(run(watching(4)), "trim-watched-repos"), "clear");
   const trim = card(run(watching(6)), "trim-watched-repos");
   assert.equal(trim.seen, "6 of 10 unread notifications come from repositories you watch, not from threads you took part in.");
-  assert.deepEqual(trim.targets, ["big/one: 3 unread notifications from watching", "big/two: 3 unread notifications from watching"], "ties sort by name");
+  assert.deepEqual(trim.targets.map((t) => t.text), ["big/one: 3 unread notifications from watching", "big/two: 3 unread notifications from watching"], "ties sort by name");
   assert.deepEqual(trim.reading, ["gh-subscriptions", "gh-unwatch"]);
 });
 
@@ -834,7 +835,7 @@ test("Dependabot and community-profile cards read only what loaded and say why a
   assert.equal(uncapped.seen, "2 open critical or high alerts in 2 repositories, 1 of them critical. The oldest has been open 30 days.");
   const undated = run(health({ alerts: { "me/app": { open: [alert("high", null)], more: false } } })).items.find((s) => s.id === "fix-dependabot-alerts");
   assert.equal(undated.seen, "1 open critical or high alert in 1 repository.", "no age when none is known");
-  assert.deepEqual(fix.targets, ["me/private: 1 critical, 1 high, and more past the first 100", "me/app: 0 critical, 1 high"]);
+  assert.deepEqual(fix.targets.map((t) => t.text), ["me/private: 1 critical, 1 high, and more past the first 100", "me/app: 0 critical, 1 high"]);
   assert.deepEqual(fix.metric, { label: "Open critical and high Dependabot alerts", value: 3, unit: "count" });
   assert.deepEqual(fix.reading, ["gh-dependabot-alerts", "gh-dependabot-updates"]);
 
@@ -843,7 +844,7 @@ test("Dependabot and community-profile cards read only what loaded and say why a
   assert.equal(checked(run(health({ profiles: { "me/app": files(true, true) } })), "add-community-files").status, "clear");
   const community = run(health({ profiles: { "me/app": files(false, true), "me/off": files(false, false) } })).items.find((s) => s.id === "add-community-files");
   assert.equal(community.seen, "2 of 2 public repositories have no license; 1 of 2 public repositories has no contributing guide.");
-  assert.equal(community.targets[0], "me/off: no license or contributing guide, community profile 50%");
+  assert.equal(community.targets[0].text, "me/off: no license or contributing guide, community profile 50%");
   assert.deepEqual(community.reading, ["gh-license", "gh-contributing", "gh-community-profile"]);
   // A rule cites only sources the main process can open.
   for (const id of community.reading.concat(fix.reading)) assert.match(insights.READING[id].url, /^https:\/\/docs\.github\.com\//);
