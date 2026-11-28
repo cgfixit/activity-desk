@@ -62,6 +62,15 @@ async function writeEncrypted(name, text) {
 const ASIDE_KEEP = 3;
 const ASIDE_DAYS = 90;
 
+async function decodeStore(encrypted) {
+  try {
+    const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(encrypted);
+    return { parsed: JSON.parse(result), shouldReEncrypt };
+  } catch {
+    return null;
+  }
+}
+
 function asideCopies(name) {
   const pattern = new RegExp(`^${name.replace(/\.enc$/, "")}-unreadable-(\\d{1,16})\\.enc$`);
   const files = fs.existsSync(app.getPath("userData")) ? fs.readdirSync(app.getPath("userData")) : [];
@@ -91,8 +100,8 @@ async function readableAside(name, valid) {
   const out = [];
   for (const copy of asideCopies(name)) {
     try {
-      const parsed = JSON.parse((await safeStorage.decryptStringAsync(fs.readFileSync(path.join(app.getPath("userData"), copy.file)))).result);
-      if (valid(parsed)) out.push({ ...copy, parsed });
+      const decoded = await decodeStore(fs.readFileSync(path.join(app.getPath("userData"), copy.file)));
+      if (decoded && valid(decoded.parsed)) out.push({ ...copy, parsed: decoded.parsed });
     } catch {
       // Still unreadable. It stays until a later load can read it or it ages out.
     }
@@ -298,12 +307,7 @@ async function loadHistory() {
   let store = { version: HISTORY_VERSION, accounts: {} };
   const encrypted = readIfPresent(path.join(app.getPath("userData"), HISTORY_FILE));
   if (encrypted) {
-    let parsed = null;
-    try {
-      parsed = JSON.parse((await safeStorage.decryptStringAsync(encrypted)).result);
-    } catch {
-      parsed = null;
-    }
+    const parsed = (await decodeStore(encrypted))?.parsed;
     if (validStore(HISTORY_VERSION)(parsed)) store = parsed;
     else historyNote = `Saved history could not be read, so it started again. ${keptAs(setAside(HISTORY_FILE))}`;
   }
@@ -548,12 +552,7 @@ async function loadEventStore() {
   const store = { version: EVENTS_VERSION, accounts: {} };
   const encrypted = readIfPresent(path.join(app.getPath("userData"), EVENTS_FILE));
   if (encrypted) {
-    let parsed = null;
-    try {
-      parsed = JSON.parse((await safeStorage.decryptStringAsync(encrypted)).result);
-    } catch {
-      parsed = null;
-    }
+    const parsed = (await decodeStore(encrypted))?.parsed;
     if (validStore(EVENTS_VERSION)(parsed)) {
       for (const [key, account] of Object.entries(parsed.accounts)) if (/^\d+$/.test(key)) store.accounts[key] = cleanEventAccount(account);
     } else {
@@ -684,15 +683,7 @@ async function loadNotes() {
   const encrypted = readIfPresent(file);
   const store = { version: NOTES_VERSION, accounts: {} };
   if (encrypted) {
-    let parsed = null;
-    let reEncrypt = false;
-    try {
-      const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(encrypted);
-      parsed = JSON.parse(result);
-      reEncrypt = shouldReEncrypt;
-    } catch {
-      parsed = null;
-    }
+    const { parsed, shouldReEncrypt } = (await decodeStore(encrypted)) || {};
     if (parsed?.version === NOTES_VERSION && parsed.accounts && typeof parsed.accounts === "object") {
       for (const [key, account] of Object.entries(parsed.accounts)) {
         if (!/^\d+$/.test(key) || !Array.isArray(account?.notes)) continue;
@@ -701,7 +692,7 @@ async function loadNotes() {
           notes: account.notes.map(cleanNote).filter(Boolean).slice(0, NOTES_MAX),
         };
       }
-      if (reEncrypt) await writeEncrypted(NOTES_FILE, JSON.stringify(store));
+      if (shouldReEncrypt) await writeEncrypted(NOTES_FILE, JSON.stringify(store));
     } else {
       notesNote = `Saved notes could not be read, so a new notebook started. ${keptAs(setAside(NOTES_FILE))}`;
     }
@@ -855,12 +846,7 @@ async function loadCards() {
   const store = { version: CARDS_VERSION, accounts: {} };
   const encrypted = readIfPresent(path.join(app.getPath("userData"), CARDS_FILE));
   if (encrypted) {
-    let parsed = null;
-    try {
-      parsed = JSON.parse((await safeStorage.decryptStringAsync(encrypted)).result);
-    } catch {
-      parsed = null;
-    }
+    const parsed = (await decodeStore(encrypted))?.parsed;
     if (parsed?.version === CARDS_VERSION && parsed.accounts && typeof parsed.accounts === "object") {
       for (const [key, cards] of Object.entries(parsed.accounts)) {
         if (!/^\d+$/.test(key) || !cards || typeof cards !== "object") continue;
