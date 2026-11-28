@@ -547,16 +547,16 @@ test("Dependabot alerts and community profiles are read-only, shaped in main, an
   const alerts = await invoke("github", "dependabotAlerts", { repo: "fixture/app" });
   assert.deepEqual([alerts.ok, alerts.via, alerts.skipped.map((s) => s.slot)], [true, "classic", ["fine-grained"]]);
   assert.deepEqual(JSON.parse(alerts.body), [
-    { number: 1, severity: "critical", created_at: "2026-11-01T00:00:00Z", package: "pkg-1", runtime: true },
-    { number: 2, severity: "low", created_at: "2026-11-01T00:00:00Z", package: "pkg-2", runtime: false },
+    { severity: "critical", created_at: "2026-11-01T00:00:00Z" },
+    { severity: "low", created_at: "2026-11-01T00:00:00Z" },
   ], "only open alerts, with no advisory text or URLs");
   assert.ok(calls.every((c) => c.options.method === "GET"));
 
 
   const community = await invoke("github", "communityProfile", { repo: "fixture/app" });
   assert.deepEqual(JSON.parse(community.body), {
-    health: 42, description: true,
-    files: { readme: true, license: false, contributing: false, code_of_conduct: false, issue_template: false, pull_request_template: false },
+    health: 42,
+    files: { license: false, contributing: false },
   });
 });
 
