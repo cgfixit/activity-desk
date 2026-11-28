@@ -1968,7 +1968,7 @@ function suggestionCard(s) {
       <dt>Seen</dt><dd>${esc(s.seen)}${also}</dd>
       ${s.why.length ? `<dt>Why</dt><dd>${citedText(s.why, numbers)}</dd>` : ""}
       <dt>Try</dt><dd>${citedText(s.act, numbers)}</dd>
-      ${s.targets.length ? `<dt>Where</dt><dd><ul class="targets">${s.targets.map((t, i) => `<li>${whereLine(t, s.refs?.[i])}</li>`).join("")}</ul></dd>` : ""}
+      ${s.targets.length ? `<dt>Where</dt><dd><ul class="targets">${s.targets.map((t) => `<li>${whereLine(t)}</li>`).join("")}</ul></dd>` : ""}
     </dl>
     ${reading ? `<h5>Further reading</h5><ol class="reading">${reading}</ol>` : ""}
     ${cardActions(s)}
@@ -1977,12 +1977,12 @@ function suggestionCard(s) {
 
 // A Where line whose leading name opens on github.com: "owner/repo #12" or "owner/repo".
 // Lines that name a branch or a person stay text, apart from the repository they mention.
-function whereLine(text, ref) {
-  if (!ref) return esc(text);
-  const label = ref.number ? `${ref.repo} #${ref.number}` : ref.repo;
+function whereLine({ text, repo, number }) {
+  if (!repo) return esc(text);
+  const label = number ? `${repo} #${number}` : repo;
   const at = text.indexOf(label);
   if (at < 0) return esc(text);
-  const button = `<button type="button" class="link where-link" data-open-repo="${esc(ref.repo)}"${ref.number ? ` data-open-number="${ref.number}"` : ""} title="${esc(`Open ${label} on github.com`)}">${esc(label)}</button>`;
+  const button = `<button type="button" class="link where-link" data-open-repo="${esc(repo)}"${number ? ` data-open-number="${number}"` : ""} title="${esc(`Open ${label} on github.com`)}">${esc(label)}</button>`;
   return `${esc(text.slice(0, at))}${button}${esc(text.slice(at + label.length))}`;
 }
 

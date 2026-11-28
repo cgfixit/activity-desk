@@ -2408,14 +2408,12 @@ function applyCardStates(suggestions, allStates, now, scope = null, snapshots = 
   return { ...suggestions, items: items.map(keyed), trying, snoozed: snoozed.map(keyed), dismissed: dismissed.map(keyed), checked, links, scope };
 }
 
-// Where lines as text, with an aligned list of what each one names on github.com (or null).
 const REF_REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
-function whereLines(list) {
-  const lines = (list || []).slice(0, SUGGEST_TARGETS);
-  return {
-    targets: lines.map((t) => (typeof t === "string" ? t : t.text)),
-    refs: lines.map((t) => (t && typeof t === "object" && REF_REPO.test(t.repo || "") ? { repo: t.repo, number: t.number } : null)),
-  };
+function whereTargets(list = []) {
+  return list.slice(0, SUGGEST_TARGETS).map((t) => {
+    if (typeof t === "string") return { text: t };
+    return REF_REPO.test(t.repo || "") ? t : { text: t.text };
+  });
 }
 
 // In the public view, pull requests come from GitHub's public search, which leaves out what these rules
@@ -2452,7 +2450,7 @@ function deriveSuggestions(input) {
     else if (result.short) checked.push({ ...base, status: "short", detail: x.scope && !accountWide ? `${result.short} Counted in ${x.scope} only.` : result.short });
     else {
       shown.set(rule.id, { ...base, title: result.title || rule.title, tone: result.tone, seen: result.seen, why: result.why || [], act: result.act || [],
-        more: result.more || [], basis: result.basis || "", ...whereLines(result.targets),
+        more: result.more || [], basis: result.basis || "", targets: whereTargets(result.targets),
         confirmed: Boolean(result.confirmed), patterns: rule.patterns || [], also: [], folded: [] });
       checked.push({ ...base, title: result.title || rule.title, status: "shown" });
     }
@@ -2467,10 +2465,7 @@ function deriveSuggestions(input) {
     into.also.push(from.seen);
     into.why = [...into.why, ...from.why.filter((w) => !into.why.some((v) => v[0] === w[0]))];
     into.more = [...into.more, ...from.more];
-    if (from.targets.length) {
-      into.targets = [...into.targets.slice(0, SUGGEST_TARGETS - 1), from.targets[0]];
-      into.refs = [...into.refs.slice(0, SUGGEST_TARGETS - 1), from.refs[0]];
-    }
+    if (from.targets.length) into.targets = [...into.targets.slice(0, SUGGEST_TARGETS - 1), from.targets[0]];
     into.patterns = [...new Set([...into.patterns, ...from.patterns])];
     if (from.tone === "warn") into.tone = "warn";
     into.folded.push(from.title);
