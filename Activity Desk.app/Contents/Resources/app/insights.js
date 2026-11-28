@@ -2869,7 +2869,7 @@ function timelineOf(items) {
     login: n.requestedReviewer?.__typename === "User" && typeof n.requestedReviewer.login === "string" ? n.requestedReviewer.login : null,
     at: n.createdAt,
   }));
-  return { readyAt: ready[0] || null, requests, timelineCapped: Number.isInteger(items.totalCount) && items.totalCount > nodes.length };
+  return { readyAt: ready[0] || null, requests };
 }
 
 // Where the wait for a review starts. For a pull request as a whole it is when it was ready for review:

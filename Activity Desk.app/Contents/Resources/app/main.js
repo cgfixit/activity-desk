@@ -1244,7 +1244,7 @@ const REQUEST_FIELDS = "createdAt requestedReviewer { __typename ... on User { l
 const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additions deletions headRefName
   author { __typename login } mergedBy { login }
   reviews(first: 10) { totalCount nodes { submittedAt state author { __typename login } } }
-  timelineItems(first: 10, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT]) { totalCount nodes {
+  timelineItems(first: 10, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT]) { nodes {
     __typename ... on ReadyForReviewEvent { createdAt } ... on ReviewRequestedEvent { ${REQUEST_FIELDS} } } }`;
 
 // When the last commit on a pull request was made, which splits time to merge into work and waiting.
@@ -1256,9 +1256,9 @@ const COMMIT_FIELDS = "commits(last: 1) { nodes { commit { committedDate } } }";
 // two aliased searches in one request, each returning its most recently updated threads.
 const COMMENT_FIELDS = "author { __typename login } bodyText createdAt";
 const THREAD_FIELDS = `__typename
-      ... on Issue { number title issueState: state updatedAt author { login } repository { nameWithOwner }
+      ... on Issue { number title issueState: state author { login } repository { nameWithOwner }
         comments(last: 10) { totalCount nodes { ${COMMENT_FIELDS} } } }
-      ... on PullRequest { number title prState: state merged updatedAt author { login } repository { nameWithOwner }
+      ... on PullRequest { number title prState: state merged author { login } repository { nameWithOwner }
         comments(last: 10) { totalCount nodes { ${COMMENT_FIELDS} } }
         reviews(last: 10) { totalCount nodes { ${COMMENT_FIELDS} state
           comments(first: 5) { totalCount nodes { ${COMMENT_FIELDS} path } } } } }`;
@@ -1465,8 +1465,6 @@ const tokenInfo = (response) => ({
 });
 
 const SEVERITIES = ["critical", "high", "medium", "low"];
-const COMMUNITY_FILES = ["readme", "license", "contributing", "code_of_conduct", "issue_template", "pull_request_template"];
-const shortText = (v, n) => (typeof v === "string" ? v.slice(0, n) : "");
 
 // Reduces a response to the fields the renderer uses, the same way with or without a token.
 // `search` keeps the search limit too, which only the public view spends.
@@ -1482,19 +1480,14 @@ function shapeBody(operation, body, { search = false } = {}) {
     const alerts = JSON.parse(body);
     return JSON.stringify((Array.isArray(alerts) ? alerts : []).filter((a) => a?.state === "open").map((a) => {
       const severity = [a.security_vulnerability?.severity, a.security_advisory?.severity].find((v) => SEVERITIES.includes(v));
-      return {
-        number: Number.isInteger(a.number) ? a.number : null, severity: severity || "unknown",
-        created_at: typeof a.created_at === "string" ? a.created_at : null,
-        package: shortText(a.dependency?.package?.name, 100), runtime: a.dependency?.scope !== "development",
-      };
+      return { severity: severity || "unknown", created_at: typeof a.created_at === "string" ? a.created_at : null };
     }));
   }
   if (operation === "communityProfile") {
     const p = JSON.parse(body) || {};
-    const files = p.files && typeof p.files === "object" ? p.files : {};
     return JSON.stringify({
-      health: Number.isFinite(p.health_percentage) ? p.health_percentage : null, description: Boolean(p.description),
-      files: Object.fromEntries(COMMUNITY_FILES.map((k) => [k, Boolean(files[k])])),
+      health: Number.isFinite(p.health_percentage) ? p.health_percentage : null,
+      files: { license: Boolean(p.files?.license), contributing: Boolean(p.files?.contributing) },
     });
   }
   if (operation === "stargazers") {
