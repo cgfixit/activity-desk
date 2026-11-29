@@ -83,7 +83,9 @@ function addSpan(spans, from, to) {
 // either side of a page break or of the request itself, so a span never includes the second at its
 // edges. A run covers from after its oldest event's second up to before the second page 1 was sent in.
 // When the feed ran out before GitHub's cap, the run reaches back to the start of the window as it stood
-// when the last page was read: the window moves between pages, and older events leave it. A page
+// when the last page was read: the window moves between pages, and older events leave it. An empty page
+// after the first is not that. The page before it said more events were there, and none came back, so the
+// run stops after the oldest event already saved instead of stretching across events it did not see. A page
 // that does not continue a run covers only the seconds strictly between its own oldest and newest events.
 const SECOND = 1000;
 const secondOf = (ms) => Math.floor(ms / SECOND) * SECOND;
@@ -99,7 +101,7 @@ function pageCoverage(runs, key, { page, events, more, readAt, via }, feed = FEE
   run.page = page;
   run.count += events.length;
   run.oldest = Math.min(run.oldest, ...times);
-  const exhausted = !more && run.count < feed.cap;
+  const exhausted = !more && run.count < feed.cap && !(page > 1 && events.length === 0);
   // The feed holds events newer than readAt - window, so the window's own first instant is left out.
   const after = secondOf(run.oldest) + SECOND;
   const from = exhausted ? Math.min(after, readAt - feed.windowMs + 1) : after;
