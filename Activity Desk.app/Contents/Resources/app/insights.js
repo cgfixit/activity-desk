@@ -277,7 +277,10 @@ function summarizeEvents(events, options) {
   let otherPushes = 0;
   let branchesCreated = 0;
   let branchesDeleted = 0;
-  let privateEvents = 0;
+  let livePrivate = 0;
+  let savedPrivate = 0;
+  // No liveIds: every row is this refresh. An empty list: the refresh returned nothing, so private rows are saved.
+  const liveIds = Array.isArray(opts.liveIds) ? new Set(opts.liveIds.map((id) => String(id))) : null;
 
   for (const e of list) {
     const type = e.type || "Unknown";
@@ -285,7 +288,10 @@ function summarizeEvents(events, options) {
     byType[type] = (byType[type] || 0) + 1;
     if (!byRepo[repo]) byRepo[repo] = 0;
     byRepo[repo] += 1;
-    if (e.public === false) privateEvents += 1;
+    if (e.public === false) {
+      if (liveIds && !liveIds.has(String(e.id))) savedPrivate += 1;
+      else livePrivate += 1;
+    }
     const when = new Date(e.created_at);
     if (!Number.isNaN(when.getTime())) {
       hourGrid[when.getDay()][when.getHours()] += 1;
@@ -342,8 +348,41 @@ function summarizeEvents(events, options) {
     branchesCreated,
     branchesDeleted,
     tags: Object.entries(tags).sort((a, b) => b[1] - a[1]),
-    privateEvents,
+    livePrivate,
+    savedPrivate,
     fresh,
+  };
+}
+
+// Live rows are this refresh's feed. Saved rows are private events from earlier reads, absent now.
+// A token returns what it may see, so neither count is every private event, including after a permission change.
+function privateEventAccess(summary, access) {
+  const live = summary?.livePrivate || 0;
+  const saved = summary?.savedPrivate || 0;
+  const savedText = saved ? `${plural(saved, "private event is", "private events are")} saved from earlier reads.` : "";
+  const unknown = "Private events this token did not return are unknown.";
+  if (access?.publicView) return { mark: "part", detail: "Not visible without a token.", tip: false, tipTitle: "", tipDetail: "" };
+  if (live > 0) {
+    return {
+      mark: "ok",
+      detail: [`${plural(live, "private event", "private events")} in this refresh.`, savedText, unknown].filter(Boolean).join(" "),
+      tip: false,
+      tipTitle: "",
+      tipDetail: "",
+    };
+  }
+  const hint = access?.fineGrained
+    ? "Add the account permission Events: read to the fine-grained token if you have private activity."
+    : "";
+  const tip = Boolean(access?.fineGrained && access?.hasEvents);
+  return {
+    mark: "part",
+    detail: ["0 private events in this refresh.", savedText, hint, unknown].filter(Boolean).join(" "),
+    tip,
+    tipTitle: tip ? "No private events are visible" : "",
+    tipDetail: tip
+      ? "If you work in private repositories, give the fine-grained token the account permission Events: read. Without it, the stream and the work-session findings cover public activity only. Private events saved on this Mac are earlier reads, so they show what a past read returned."
+      : "",
   };
 }
 
@@ -1358,7 +1397,7 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
   if (sessions && sessions.multi >= 4) {
     const crossing = sessions.multiRepo / sessions.multi;
     if (crossing >= 0.5) add("info", FEED, `${sessions.multiRepo} of ${plural(sessions.multi, "work session")} crossed repositories`,
-      "A session is a run of events with gaps under an hour. Frequent crossings can mean context switching.", "sessions-cross-repos");
+      "A session is an observed run of loaded events with gaps under an hour. A private event this token did not return can split one or leave it out. Frequent crossings can mean context switching.", "sessions-cross-repos");
     else if (crossing <= 0.15) add("good", FEED, "Work sessions tend to stay in one repository",
       `${sessions.multiRepo} of ${plural(sessions.multi, "session")} with several events touched more than one repository.`);
   }
@@ -1442,8 +1481,8 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     const missing = follow.withoutPr.length;
     if (missing / follow.settled >= 0.5) {
       const agents = follow.agentWithoutPr ? ` ${follow.agentWithoutPr} of them are agent branches.` : "";
-      add("info", FEED, `${missing} of ${plural(follow.settled, "branch", "branches")} created in the feed never got a pull request`,
-        `Counting branches at least ${FOLLOW_GRACE_DAYS} days old. Oldest is ${follow.withoutPr[0].ref} in ${follow.withoutPr[0].repo}.${agents}`, "branches-without-pr");
+      add("info", FEED, `${missing} of ${plural(follow.settled, "branch", "branches")} created in the loaded events have no matching pull request there`,
+        `Counting branches at least ${FOLLOW_GRACE_DAYS} days old. Missing means absent from the loaded data, which can omit a pull request this token cannot read. Oldest is ${follow.withoutPr[0].ref} in ${follow.withoutPr[0].repo}.${agents}`, "branches-without-pr");
     }
   }
   // Outcomes come from the pull requests you opened that loaded, which the authored search fills for
@@ -1964,7 +2003,7 @@ const SUGGESTION_RULES = [
         tone: "info",
         basis: `${plural(follow.settled, "branch", "branches")} created in the loaded events`,
         targets: follow.withoutPr.slice(0, SUGGEST_TARGETS).map((b) => ref(`${b.ref} in ${b.repo}: ${plural(Math.floor(b.days), "day")} old`, b.repo)),
-        seen: `${n} of ${plural(follow.settled, "branch", "branches")} created in the loaded events have no pull request${follow.agentWithoutPr ? `, ${follow.agentWithoutPr} of them agent branches` : ""}. Oldest: ${o.ref} in ${o.repo}.`,
+        seen: `${n} of ${plural(follow.settled, "branch", "branches")} created in the loaded events have no matching pull request in the loaded data${follow.agentWithoutPr ? `, ${follow.agentWithoutPr} of them agent branches` : ""}. Oldest: ${o.ref} in ${o.repo}.`,
         act: [
           ["Open a draft pull request once a branch has a direction, so the work is visible.", "gh-draft"],
           ["Delete branches you have abandoned, and turn on Automatically delete head branches so merged ones go too.", "gh-auto-delete"],
@@ -2009,7 +2048,7 @@ const SUGGESTION_RULES = [
       return {
         tone: "info",
         basis: `${plural(sessions.multi, "work session")} with several events`,
-        seen: `${sessions.multiRepo} of ${plural(sessions.multi, "work session")} crossed repositories. A session is a run of events with gaps under an hour.`,
+        seen: `${sessions.multiRepo} of ${plural(sessions.multi, "work session")} crossed repositories. A session is an observed run of loaded events with gaps under an hour. A private event this token did not return can split one or leave it out.`,
         why: [
           ["Developers describe productive days as finishing tasks without many interruptions or context switches, although when observed they switched often and still felt productive.", "meyer-2014"],
           ["In a lab study, interrupted people finished faster with no loss of quality, but reported more stress, frustration, time pressure, and effort.", "mark-2008"],
@@ -3377,6 +3416,7 @@ const api = {
   prRefsFromEvents,
   describeEvent,
   summarizeEvents,
+  privateEventAccess,
   summarizePullRequests,
   summarizeContributions,
   summarizeNotifications,
