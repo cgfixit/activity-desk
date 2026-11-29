@@ -37,6 +37,52 @@ test("ranks returned repository totals and uses the calendar commit total", () =
   assert.equal(result.focusShare, 0.3);
 });
 
+test("splits private events from this refresh and saved reads when a token narrows", () => {
+  const event = (id, isPublic) => ({
+    id, public: isPublic, type: "PushEvent", created_at: "2026-03-01T00:00:00Z", repo: { name: "me/app" },
+  });
+  const savedOnly = event("10", false);
+  const alsoSaved = event("11", false);
+  const livePublic = event("12", true);
+  const summary = insights.summarizeEvents([savedOnly, alsoSaved, livePublic], { liveIds: [livePublic.id] });
+  assert.deepEqual([summary.livePrivate, summary.savedPrivate, summary.total], [0, 2, 3]);
+  const narrowed = insights.privateEventAccess(summary, { fineGrained: true, hasEvents: summary.total > 0 });
+  assert.equal(narrowed.mark, "part");
+  assert.equal(narrowed.tip, true);
+  assert.equal(narrowed.tipTitle, "No private events are visible");
+  assert.match(narrowed.detail, /0 private events in this refresh/);
+  assert.match(narrowed.detail, /2 private events are saved from earlier reads/);
+  assert.match(narrowed.tipDetail, /earlier reads/);
+
+  const livePrivate = event("13", false);
+  const open = insights.summarizeEvents([savedOnly, livePrivate], { liveIds: [livePrivate.id] });
+  assert.deepEqual([open.livePrivate, open.savedPrivate], [1, 1]);
+  const seen = insights.privateEventAccess(open, { fineGrained: true, hasEvents: true });
+  assert.equal(seen.tip, false);
+  assert.equal(seen.mark, "ok");
+  assert.match(seen.detail, /1 private event in this refresh/);
+  assert.match(seen.detail, /1 private event is saved from earlier reads/);
+  assert.match(seen.detail, /unknown/);
+  const emptied = insights.summarizeEvents([savedOnly, alsoSaved], { liveIds: [] });
+  assert.deepEqual([emptied.livePrivate, emptied.savedPrivate], [0, 2]);
+
+  const classic = insights.privateEventAccess(summary, { fineGrained: false, hasEvents: true });
+  assert.equal(classic.tip, false);
+  assert.match(classic.detail, /0 private events in this refresh/);
+  assert.match(classic.detail, /saved from earlier reads/);
+
+  const quiet = insights.privateEventAccess(
+    insights.summarizeEvents([livePublic], { liveIds: [livePublic.id] }),
+    { fineGrained: true, hasEvents: false },
+  );
+  assert.equal(quiet.tip, false);
+  assert.deepEqual(
+    [insights.summarizeEvents([savedOnly]).livePrivate, insights.summarizeEvents([savedOnly]).savedPrivate],
+    [1, 0],
+    "without live ids every private row belongs to this refresh",
+  );
+});
+
 test("counts push refs and known agent signals from loaded events", () => {
   const push = (ref) => ({ type: "PushEvent", payload: { ref } });
   const comment = (slug) => ({

@@ -49,6 +49,7 @@ const initialState = {
   user: null,
   viewer: null,
   events: [],
+  liveEventIds: null, // ids this refresh's feed returned; null until a refresh, then an array
   prInfo: {},
   reviewed: null,
   requests: null, // GitHub's search for open pull requests that ask you for a review
@@ -397,7 +398,7 @@ function archiveNote(saved, feed, events) {
   if (saved.note) parts.push(saved.note);
   const fromFeed = new Set(feed.events.map((e) => e.id));
   const added = events.filter((e) => !fromFeed.has(e.id)).length;
-  if (added) parts.push(`${fmt(added)} older ${added === 1 ? "event comes" : "events come"} from events saved on this Mac, read back to ${longDate(saved.current.from)}.`);
+  if (added) parts.push(`${fmt(added)} older ${added === 1 ? "event comes" : "events come"} from a recorded feed window on this Mac, back to ${longDate(saved.current.from)}. The window is the feed those reads returned. Events outside that token's visibility, including after a permission change, are unknown.`);
   const earlier = saved.earlier || [];
   if (earlier.length) {
     const held = earlier.reduce((n, s) => n + s.count, 0);
@@ -658,7 +659,7 @@ async function refreshPublic() {
       prInfo: mine ? mine.info : {},
       prLookup: { authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days, public: true },
         referenced: { total: 0, covered: 0, asked: 0, found: 0 }, commits: null },
-      user, events, errors, locked, footprint: fp, refreshedAt: new Date(),
+      user, events, liveEventIds: feed.events.map((e) => String(e.id)), errors, locked, footprint: fp, refreshedAt: new Date(),
       viewer: { createdAt: user.createdAt, followers: count(user.followers), repositories: count(user.publicRepos) },
       rateLimit: rate ? { resources: I.summarizeRateLimit(rate.data), at: new Date() } : null,
       notes: { userId: user.id, failed: PUBLIC_NOTES, list: [] },
@@ -867,7 +868,11 @@ async function refresh() {
       ? { events: feed.only, authored: mine?.only, reviewed: theirs?.only, conversations: talkData?.only, requests: requestLoad?.only, year: year.value?.slot || null }
       : null;
 
-    Object.assign(account, { eventArchive: saved, eventsNote, tokenUse, user, viewer, contributions, events, notifications, prLookup, prInfo, reviewed, requests, rateLimit, footprint: footprintData, repoHealth, savedHistory, contributionHistory, conversations, errors, refreshedAt: new Date() });
+    Object.assign(account, {
+      eventArchive: saved, eventsNote, tokenUse, user, viewer, contributions, events,
+      liveEventIds: feed.events.map((e) => String(e.id)),
+      notifications, prLookup, prInfo, reviewed, requests, rateLimit, footprint: footprintData, repoHealth, savedHistory, contributionHistory, conversations, errors, refreshedAt: new Date(),
+    });
     await saveWeeklySnapshot(account, mine);
     finishRefresh(account);
   } catch (error) {
@@ -912,7 +917,9 @@ function renderIdentity() {
 }
 
 function summarizeCurrentEvents() {
-  return I.summarizeEvents(state.events, { lastSeen: state.lastSeen });
+  const options = { lastSeen: state.lastSeen };
+  if (Array.isArray(state.liveEventIds)) options.liveIds = state.liveEventIds;
+  return I.summarizeEvents(state.events, options);
 }
 
 function computed() {
@@ -1227,7 +1234,7 @@ function renderStream(ev = summarizeCurrentEvents()) {
   $("chips").setAttribute("aria-label", "Event type");
   const range = dateRange(ev.oldest, ev.newest);
   $("stream-caption").textContent = ev.total
-    ? `${fmt(ev.total)} events loaded${range ? ` · ${range}` : ""}.`
+    ? `${fmt(ev.total)} events observed${range ? ` · ${range}` : ""}.`
     : "No recent events loaded.";
   if (state.errors.events) $("stream-caption").textContent += ` ${state.errors.events}`;
   if (state.eventsNote) $("stream-caption").textContent += ` ${state.eventsNote}`;
@@ -1408,7 +1415,7 @@ function annualInsights(year) {
 
 function eventInsights(ev) {
   const range = dateRange(ev.oldest, ev.newest);
-  const caption = `${fmt(ev.total)} events loaded${range ? ` · ${range}` : ""}`;
+  const caption = `${fmt(ev.total)} events observed${range ? ` · ${range}` : ""}${state.eventsNote ? `. ${state.eventsNote}` : ""}`;
   const notice = state.errors.events ? `<p class="insight-notice">${esc(state.errors.events)}</p>` : "";
   if (!ev.total) {
     return insightSection("insight-events", "Recent events", caption,
@@ -1492,7 +1499,7 @@ const FINDINGS_SHOWN = 5;
 function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, observations, suggestions, chance, snapshots }) {
   const sources = [
     rhythm ? "the contribution year" : "",
-    ev.total ? `${fmt(ev.total)} loaded events` : "",
+    ev.total ? `${fmt(ev.total)} observed events` : "",
     pr.total ? `${fmt(pr.total)} loaded pull requests` : "",
   ].filter(Boolean);
   const caption = sources.length ? `Derived from ${new Intl.ListFormat(undefined, { type: "conjunction" }).format(sources)}` : "No data loaded";
@@ -1535,7 +1542,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
     sessionCard = `
       ${stats([["Sessions", fmt(sessions.sessions)], ["Typical length", sessions.multi ? hoursLabel(sessions.medianHours) : "—"], ["Crossed repositories", sessions.multi ? `${fmt(sessions.multiRepo)} / ${fmt(sessions.multi)}` : "—"]])}
       ${bars([["Weekdays 9am–6pm", core], ["Weekday early or late", edge], ["Weekends", weekend]])}
-      <p class="note">A session is a run of events with gaps under an hour, in local time. Length and crossings count sessions with more than one event.
+      <p class="note">A session is an observed run of loaded events with gaps under an hour, in local time. A private event this token did not return can split a session or leave it out. Length and crossings count sessions with more than one event.
         ${long ? `The longest ran ${esc(hoursLabel(long.hours))} on ${esc(new Date(long.start).toLocaleDateString(undefined, { month: "short", day: "numeric" }))} with ${fmt(long.events)} events in ${fmt(long.repos)} ${long.repos === 1 ? "repository" : "repositories"}.` : ""}</p>`;
     const life = sessions.branchLifetimes;
     mixCard = `
@@ -1720,7 +1727,7 @@ function followCard(f) {
     ${stats([["Branches with no PR", f.settled ? `${fmt(f.withoutPr.length)} / ${fmt(f.settled)}` : "—"], ["Opened PRs merged", f.opened ? `${fmt(o.merged)} / ${fmt(f.opened)}` : "—"], ["Closed unmerged", fmt(o.closed)]])}
     ${f.opened ? bars([["Merged", o.merged], ["Still open", o.open], ["Closed unmerged", o.closed], ["Details unavailable", o.unknown]].filter(([, n]) => n)) : ""}
     ${list ? `<ul class="plain">${list}</ul>` : ""}
-    <p class="note">Branches count once they are two days old and match a pull request by head branch from the feed or the loaded details. Pull request outcomes use current state, so they cover only the ${fmt(f.opened)} pull requests opened in the loaded events.</p>`;
+    <p class="note">Branches count once they are two days old and match a pull request by head branch from the feed or the loaded details. A branch with no matching pull request is missing one in the loaded data, which can omit a pull request this token cannot read. Pull request outcomes use current state, so they cover only the ${fmt(f.opened)} pull requests opened in the loaded events.</p>`;
 }
 
 function reviewCard(r, pr) {
@@ -2061,8 +2068,8 @@ function renderSuggestions(c) {
   const { items, checked } = view;
   $("suggestion-count").textContent = items.length ? String(items.length) : "";
   $("suggestions-caption").textContent = items.length
-    ? `${items.length} ${items.length === 1 ? "change" : "changes"} to try, each triggered by a pattern in the loaded data. Each card says what it saw and what to try. Where it gives a reason, each claim links to its source. Warnings rest on an outcome in your own data or on access. Advice about review stays a note unless your merges back it.`
-    : "Nothing in the loaded data calls for a change. Each suggestion needs a minimum sample before it appears.";
+    ? `${items.length} ${items.length === 1 ? "change" : "changes"} to try, each triggered by a pattern in the loaded data. Event counts and sessions are observations from that data. Private events a token did not return are absent. Each card says what it saw and what to try. Where it gives a reason, each claim links to its source. Warnings rest on an outcome in your own data or on access. Advice about review stays a note unless your merges back it.`
+    : "Nothing in the loaded data calls for a change. Event counts and sessions are observations, and private events a token did not return are absent. Each suggestion needs a minimum sample before it appears.";
   const notice = [state.errors.refresh, state.errors.events, state.errors.authored, state.errors.prs, state.errors.year,
     state.errors.conversations, state.errors.footprint].filter(Boolean).join(" ");
   const rows = checked.map((r) => {
@@ -2080,7 +2087,7 @@ function renderSuggestions(c) {
     <details class="card checked">
       <summary>What was checked: ${fmt(items.length)} of ${fmt(checked.length)} suggested</summary>
       <ul class="cap">${rows}</ul>
-      <p class="note">Suggestions describe patterns in the loaded samples, not their causes. Pull request suggestions cover the pull requests you opened in the last ${AUTHORED_DAYS} days plus those referenced in recent events. Sources open in your browser.</p>
+      <p class="note">Suggestions describe patterns in the loaded samples, not their causes. A branch with no pull request here is missing a matching one in the loaded data. Pull request suggestions cover the pull requests you opened in the last ${AUTHORED_DAYS} days plus those referenced in recent events. Sources open in your browser.</p>
     </details>`;
 }
 
@@ -2096,9 +2103,9 @@ function renderMeta(c) {
   const use = state.tokenUse;
   const both = dual(state);
   const caps = [];
-  caps.push([state.errors.events ? "part" : "ok", "Activity stream", esc((state.errors.events || `${fmt(ev.total)} recent events loaded.`) + (state.eventsNote ? ` ${state.eventsNote}` : "") + onlyNote(use?.events, "event", "events"))]);
-  caps.push(ev.privateEvents ? ["ok", "Private events", `${fmt(ev.privateEvents)} private events visible.`]
-    : ["part", "Private events", state.public ? "Not visible without a token." : state.tokens["fine-grained"] ? "None visible. Add the account permission Events: read to the fine-grained token if you have private activity." : "None in this window."]);
+  caps.push([state.errors.events ? "part" : "ok", "Activity stream", esc((state.errors.events || `${fmt(ev.total)} events observed.`) + (state.eventsNote ? ` ${state.eventsNote}` : "") + eventsOnlyNote(use?.events))]);
+  const privateAccess = I.privateEventAccess(ev, { publicView: state.public, fineGrained: Boolean(state.tokens["fine-grained"]), hasEvents: Boolean(ev.total) });
+  caps.push([privateAccess.mark, "Private events", esc(privateAccess.detail)]);
   caps.push(state.notifications ? [state.errors.notifications ? "part" : "ok", "Notifications", `${fmt(state.notifications.length)} unread loaded. ${esc(state.errors.notifications || "")}`]
     : ["no", "Notifications", esc(state.errors.notifications || "Not available.")]);
   caps.push(year ? ["ok", "Contribution year", `${fmt(year.total)} contributions.${use?.year ? ` Read with the ${esc(use.year)} token, which hides the fewest contributions.` : ""}`] : ["no", "Contribution year", esc(state.errors.year || "")]);
@@ -2216,9 +2223,8 @@ function fixList(c) {
   if (!state.public && !state.tokens.classic) {
     add("tip", "Unread notifications need a classic token", "GitHub serves the unread inbox only to classic tokens. A classic token with only the notifications scope cannot change anything. Save it beside the fine-grained token and Activity Desk reads the inbox with it.", { page: "classic", label: "Create a classic token" });
   }
-  if (!state.public && fine && c.ev.total && !c.ev.privateEvents) {
-    add("tip", "No private events are visible", "If you work in private repositories, give the fine-grained token the account permission Events: read. Without it, the stream and the work-session findings cover public activity only.", { page: "fine-grained", label: "Create a fine-grained token" });
-  }
+  const privateAccess = I.privateEventAccess(c.ev, { publicView: state.public, fineGrained: fine, hasEvents: Boolean(c.ev?.total) });
+  if (privateAccess.tip) add("tip", privateAccess.tipTitle, privateAccess.tipDetail, { page: "fine-grained", label: "Create a fine-grained token" });
   if (!state.public && state.savedHistory?.enabled === false) {
     add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, follow-up fixes, open work, and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
   }
@@ -2258,7 +2264,7 @@ function coverageRows(c) {
   const a = state.prLookup.authored;
   if (a) row(a.public ? "Public pull requests" : "Pull requests you opened", days(a.days), now, `${fmt(a.loaded)}${a.capped ? ` of ${fmt(a.total)}` : ""} opened in the last ${a.days} days`, a.capped);
   if (state.reviewed) row("Pull requests you reviewed", days(state.reviewed.days), now, `${fmt(state.reviewed.loaded)} by others, opened in the last ${state.reviewed.days} days`, state.reviewed.capped);
-  if (c.ev.total) row("Recent events", c.ev.oldest, c.ev.newest, `${fmt(c.ev.total)} events, ${span(c.ev.oldest, c.ev.newest)}${state.errors.events ? ". GitHub's feed stops at 300 events or 30 days" : ""}`, Boolean(state.errors.events));
+  if (c.ev.total) row("Recent events", c.ev.oldest, c.ev.newest, `${fmt(c.ev.total)} events observed, ${span(c.ev.oldest, c.ev.newest)}${state.errors.events ? ". GitHub's feed stops at 300 events or 30 days" : ""}`, Boolean(state.errors.events));
   if (state.conversations) row("Conversations", days(30), now, `${fmt(state.conversations.threads)} threads updated in the last 30 days`);
   const asked = c.requests?.items || [];
   if (asked.length) row("Review requests", Date.parse(asked[0].at), now, `${fmt(asked.length)} open, the oldest asked ${I.durationLabel(asked[0].hours)} ago`);
@@ -2347,6 +2353,13 @@ function onlyNote(only, one, many) {
   if (!only) return "";
   const parts = SLOTS.filter((slot) => only[slot]).map((slot) => `${fmt(only[slot])} ${only[slot] === 1 ? one : many} came only from the ${slot} token`);
   return parts.length ? ` ${parts.join(", and ")}.` : " Both tokens returned the same set.";
+}
+
+// Event totals mix this refresh with saved rows, which carry no token. The split is the live feed.
+function eventsOnlyNote(only) {
+  const note = onlyNote(only, "event", "events");
+  if (!note) return "";
+  return `${note.replace(/\.$/, "")} in this refresh. Saved events carry no token.`;
 }
 
 const tokenExpiry = (slot) => I.tokenExpiryStatus(I.parseTokenExpiry(state.tokenMeta?.[slot]?.expires), new Date());
@@ -2756,12 +2769,12 @@ function eventsCard() {
     : `<dl class="kv">
       <dt>Level</dt><dd>${EVENT_LEVEL_TEXT[a.level]}: keeps up to ${esc(limit(a.limits))}, whichever is reached first</dd>
       <dt>Saved for this account</dt><dd>${fmt(a.count)} events</dd>
-      <dt>Read without a gap</dt><dd>${a.current ? `${esc(dateRange(a.current.from, a.current.to))}, ${fmt(a.current.events.length)} events` : "Nothing yet"}</dd>
+      <dt>Recorded feed window</dt><dd>${a.current ? `${esc(dateRange(a.current.from, a.current.to))}, ${fmt(a.current.events.length)} events` : "Nothing yet"}</dd>
       ${(a.earlier || []).map((e) => `<dt>Before a gap</dt><dd>${esc(dateRange(e.from, e.to))}, ${fmt(e.count)} events, left out of summaries</dd>`).join("")}
       <dt>File size, every account</dt><dd>${a.bytes ? sizeText(a.bytes) : "None"}</dd>
     </dl>`;
   return `${head}${a.note ? `<div class="callout">${esc(a.note)}</div>` : ""}${body}
-    <p class="note">GitHub's feed stops at 300 events or 30 days. Each refresh saves what it read, encrypted with the same Keychain-backed key as the token, so Stream and Insights can reach further back. When a limit is reached, the oldest events are deleted first. A refresh that finds the feed no longer overlaps what was saved, for example after weeks away, starts a new stretch; the older one is kept but left out of summaries, since what happened in between is unknown. Extended keeps ${esc(limit(a.levels.extended))}. Off deletes saved events for every account on this Mac.</p>
+    <p class="note">GitHub's feed stops at 300 events or 30 days. Each refresh saves what it read, encrypted with the same Keychain-backed key as the token, so Stream and Insights can reach further back. When a limit is reached, the oldest events are deleted first. A refresh that finds the feed no longer overlaps what was saved, for example after weeks away, starts a new stretch; the older one is kept but left out of summaries, since what happened in between is unknown. A recorded feed window is the stretch of reads that reached this refresh: the events the reading token returned. Events outside that visibility, including after a permission change, are unknown. Extended keeps ${esc(limit(a.levels.extended))}. Off deletes saved events for every account on this Mac.</p>
     <div class="actions" role="group" aria-label="Saved events level">${buttons}</div></article>`;
 }
 
@@ -3207,6 +3220,21 @@ document.addEventListener("keydown", (event) => {
   const tabs = ["overview", "stream", "insights", "suggestions", "meta"];
   if ((event.metaKey || event.ctrlKey) && /^[1-5]$/.test(event.key)) showTab(tabs[Number(event.key) - 1]);
 });
+
+// Test harness only. The page never sets DESK_TEST; production leaves these functions private.
+if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
+  globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
+  globalThis.DESK_TEST.archiveNote = archiveNote;
+  globalThis.DESK_TEST.narrowedView = () => {
+    const ev = summarizeCurrentEvents();
+    return {
+      ev,
+      access: I.privateEventAccess(ev, { publicView: state.public, fineGrained: Boolean(state.tokens["fine-grained"]), hasEvents: Boolean(ev.total) }),
+      tips: fixList({ ev, suggestions: { checked: [] } }),
+      card: eventsCard(),
+    };
+  };
+}
 
 boot().catch((error) => signinMessage(error.message, true));
 })();
