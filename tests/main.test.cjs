@@ -648,3 +648,34 @@ test("saved events extend the feed for the signed-in account, follow their level
   assert.deepEqual([(await invoke("event-archive")).count, fs.existsSync(path.join(profile, "events.enc"))], [0, false], "nothing is saved while off");
   assert.equal((await invoke("event-archive-level", "standard")).level, "standard");
 });
+
+test("an empty second page does not stretch saved coverage past page 1", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const at = (minutes) => new Date(Date.now() - minutes * 6e4).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const event = (n, minutes) => ({ id: String(5000 + n), type: "PushEvent", created_at: at(minutes), public: true, repo: { name: "fixture/app" }, actor: { login: "fixture" }, payload: {} });
+  // Page 1 names a next page. Page 2 is an empty 200, as when the feed shrinks after page 1 was read.
+  const page1 = [event(1, 5), event(2, 30)];
+  const { invoke } = await start(t, profile, (url) => {
+    if (isUser(url)) return Response.json({ id: 1, login: "fixture" });
+    if (url.includes("/users/fixture/events")) {
+      const pageNo = new URL(url).searchParams.get("page");
+      if (pageNo === "1") return Response.json(page1, { headers: { link: '<https://api.github.com/users/fixture/events?per_page=100&page=2>; rel="next"' } });
+      if (pageNo === "2") return Response.json([]);
+    }
+    return new Response("[]");
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const page = await invoke("github", "events", { login: "fixture", page: 1 });
+  assert.equal(page.ok, true);
+  assert.match(page.link, /rel="next"/);
+  const second = await invoke("github", "events", { login: "fixture", page: 2 });
+  assert.deepEqual([second.ok, JSON.parse(second.body)], [true, []]);
+  const saved = await invoke("event-archive", [page.feedReadAt]);
+  const oldestSecond = Math.floor(Date.parse(page1[1].created_at) / 1000) * 1000;
+  // Both events are saved. The span starts on the next second, so the oldest one is the edge, not a covered instant.
+  assert.equal(saved.count, 2);
+  assert.deepEqual(saved.current.events.map((e) => e.id), ["5001"]);
+  assert.equal(saved.current.from, oldestSecond + 1000, "coverage stops after page 1's oldest second");
+});
