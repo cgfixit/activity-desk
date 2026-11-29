@@ -21,15 +21,18 @@ The check also holds two smaller properties:
 `tests/archive.verify.test.cjs` loads the real `Activity Desk.app/Contents/Resources/app/archive.js`, not a copy of its logic, and runs it against a model of GitHub's Events feed. The model is the part a reviewer must trust. Read its header before changing it. It models:
 
 - whole-second event times, newest first, with ties broken by id;
-- at most `cap` events from the last `window`, in pages;
+- at most `cap` events from the last `window`, in pages of 2, with `cap` one above two full pages;
 - a read that stops after page 1;
 - new events arriving between pages;
-- two tokens, where only the fine-grained one sees private events;
-- page 2 answered by the other token after a denial;
+- two tokens that both start able to see private events, and a whole read by a token that cannot;
+- page 2 answered by the other token after a denial, including when that token cannot see private events;
+- an empty page 2 while older events remain in the feed;
 - page 2 requested alone;
 - pruning.
 
-It runs every sequence of up to 4 of 21 steps (204,204), then 4,000 seeded random sequences of up to 12 steps. It does this once on the real file, then once per mutation in `MUTATIONS`, each a broken variant that must produce a counterexample.
+A token losing private visibility between its own page 1 and page 2 is a focused case, not one of the enumerated steps. When that page 2 is still nonempty, the archive cannot see the event that slid onto the page already read, and the check does not claim that gap.
+
+It runs every sequence of up to 4 of 28 steps (637,420), then 4,000 seeded random sequences of up to 12 steps. It does this once on the real file, then once per mutation in `MUTATIONS`, each a broken variant that must produce a counterexample.
 
 Why this tool: JavaScript has no verifier that runs on this code. A bounded enumeration of the real module, rather than a TLA+ model of it, cannot drift from the code it checks, and it runs on Node 22 with nothing to install.
 
@@ -37,19 +40,20 @@ Why this tool: JavaScript has no verifier that runs on this code. A bounded enum
 
 | Covered code | What the model assumes about it |
 | --- | --- |
-| `archive.js`: `pageCoverage`, `recordPage`, `addSpan`, `prune`, `cleanEvent` | Called as the model calls them. |
+| `archive.js`: `pageCoverage`, `recordPage`, `addSpan`, `prune`, `cleanEvent` | Called as the model calls them. An empty continuation page is not the feed running out. Saved rows keep the `public` flag the fixture sent. |
 | `main.js`: `recordEvents` | Keys runs by the token the window asked for (`slot`, or `"any"`), passes the token that answered as `via`, and sends the request time as `readAt`. The model mirrors this. If that wiring changes, update `apply()` in the check to match. |
 | `renderer.js`: `loadEvents` | Asks for pages 1, 2, 3 in order and stops at the first failure. |
 
-The focused `view` check uses first-page request times from the current refresh. It covers a failed read, the second boundary, disjoint reads and two tokens. It rejects a mutation that accepts a disconnected span. The saved-events IPC check in `tests/main.test.cjs` exercises the same selection through the main process.
+The focused `view` check uses first-page request times from the current refresh. It covers a failed read, the second boundary, disjoint reads and two tokens. It rejects a mutation that accepts a disconnected span. A focused narrowing check reads the same history twice: once the token loses private visibility before page 2, and once it does not. The saved-events IPC check in `tests/main.test.cjs` exercises the same selection through the main process, including an empty HTTP 200 page 2 after a next link.
 
 **Not covered by the feed model:**
 - `mergeAccount`, which joins a recovered copy. It only adds events and spans, so it cannot remove an event from a span.
 - Encryption and the IPC handlers. `tests/main.test.cjs` exercises these with synthetic responses.
 - GitHub's delivery delay of up to several hours. A late event can land in a span already read, and the next refresh adds it. The user guide says so.
-- Feeds with more than two pages or a cap above 3. The rules don't depend on page count, but the bound is a bound.
+- Feeds with more than two pages or a cap above 4. The rules don't depend on page count, but the bound is a bound.
+- A nonempty later page that skips an event after private visibility changes. The pages themselves do not show the skip.
 
-**Sync commit:** `8e28d6ceb34f08166173cc4ffbe7b93ed7d3f302`. The check was last confirmed to describe the covered code at this commit.
+**Sync commit:** `e1026899cc04e77c477dc419750ce4ef071f8e47`. The check was last confirmed to describe the covered code at this commit.
 
 ## When to run it
 
@@ -61,7 +65,7 @@ Run it when a diff touches any of these:
 To see what changed in covered code since the sync commit:
 
 ```bash
-git diff 8e28d6ceb34f08166173cc4ffbe7b93ed7d3f302 -- "Activity Desk.app/Contents/Resources/app/archive.js" "Activity Desk.app/Contents/Resources/app/main.js" "Activity Desk.app/Contents/Resources/app/renderer.js"
+git diff e1026899cc04e77c477dc419750ce4ef071f8e47 -- "Activity Desk.app/Contents/Resources/app/archive.js" "Activity Desk.app/Contents/Resources/app/main.js" "Activity Desk.app/Contents/Resources/app/renderer.js"
 ```
 
 ## How to run it
@@ -70,7 +74,7 @@ git diff 8e28d6ceb34f08166173cc4ffbe7b93ed7d3f302 -- "Activity Desk.app/Contents
 node --test tests/archive.verify.test.cjs
 ```
 
-It takes about two seconds. CI runs it with the other `tests/*.test.cjs` files.
+It takes about four seconds. CI runs it with the other `tests/*.test.cjs` files.
 
 ## Reading a result
 
