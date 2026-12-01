@@ -667,19 +667,26 @@ function summarizePrPatterns(prInfo, now) {
   const size = (pr) => (pr.additions || 0) + (pr.deletions || 0);
   const toMerge = (pr) => (Date.parse(pr.mergedAt) - Date.parse(pr.createdAt)) / 36e5;
   const timedHours = (list) => list.map(toMerge).filter((h) => Number.isFinite(h) && h >= 0);
-  const group = (list) => ({
-    count: list.length,
-    medianHours: median(timedHours(list)),
-    p75Hours: list.length >= 4 ? quantile(timedHours(list), 0.75) : null,
-    unreviewed: list.filter((pr) => pr.reviews === 0).length,
-    medianSize: median(list.filter(sized).map(size)),
-    agent: list.filter((pr) => agentFromBranch(pr.headRef)).length,
-  });
+  const group = (list) => {
+    const knownReviews = list.filter(reviewsKnown);
+    return {
+      count: list.length,
+      medianHours: median(timedHours(list)),
+      p75Hours: list.length >= 4 ? quantile(timedHours(list), 0.75) : null,
+      unreviewed: knownReviews.filter((pr) => pr.reviews === 0).length,
+      reviewsKnown: knownReviews.length,
+      medianSize: median(list.filter(sized).map(size)),
+      agent: list.filter((pr) => agentFromBranch(pr.headRef)).length,
+    };
+  };
   const merged = rows.filter((pr) => pr.merged);
   // Size and review comparisons use only the merges that know them.
+  // A missing branch name is not a non-agent branch. Public search leaves headRef null.
   const mergedSized = merged.filter(sized);
-  const agentMerged = merged.filter((pr) => agentFromBranch(pr.headRef));
-  const otherMerged = merged.filter((pr) => !agentFromBranch(pr.headRef));
+  const branchKnown = (pr) => typeof pr.headRef === "string";
+  const agentMerged = merged.filter((pr) => branchKnown(pr) && agentFromBranch(pr.headRef));
+  const otherMerged = merged.filter((pr) => branchKnown(pr) && !agentFromBranch(pr.headRef));
+  const unknownBranchMerged = merged.filter((pr) => !branchKnown(pr));
   const agentHours = timedHours(agentMerged);
   const otherHours = timedHours(otherMerged);
   const timed = merged.filter((pr) => Number.isFinite(toMerge(pr)) && toMerge(pr) >= 0);
@@ -698,6 +705,7 @@ function summarizePrPatterns(prInfo, now) {
     all: group(merged),
     agent: group(agentMerged),
     other: group(otherMerged),
+    unknownBranch: group(unknownBranchMerged),
     // Whether agent-branch merges rank faster or slower than the rest beyond random regrouping: a
     // Mann-Whitney comparison by permutation. Medians are a poor statistic here, since with three tied
     // values per group almost every regrouping moves them as far as the real one.

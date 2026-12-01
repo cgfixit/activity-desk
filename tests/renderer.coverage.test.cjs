@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const app = path.resolve(__dirname, "../Activity Desk.app/Contents/Resources/app");
+const insights = require(path.join(app, "insights.js"));
 
 function element() {
   return new Proxy({
@@ -103,4 +104,43 @@ test("a narrowed token shows 0 live private events, the saved count, and the acc
   assert.match(view.card, /Recorded feed window/);
   assert.doesNotMatch(view.card, /Read without a gap/);
   assert.match(view.card, /Events outside that visibility/);
+});
+
+test("public search merges are not drawn as reviewed, empty, or non-agent", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const H = 36e5;
+  const now = Date.parse("2026-11-20T12:00:00Z");
+  const iso = (t) => new Date(t).toISOString();
+  const item = (number, daysAgo, hours) => ({
+    repo: "me/r", number, title: `Change ${number}`, state: "closed", draft: false, author: "me", authorType: "User",
+    createdAt: iso(now - daysAgo * 24 * H), closedAt: iso(now - daysAgo * 24 * H + hours * H),
+    mergedAt: iso(now - daysAgo * 24 * H + hours * H),
+  });
+  const info = Object.fromEntries(Array.from({ length: 8 }, (_, i) => item(i + 1, 60 - i * 5, 5 + i * 4))
+    .map(insights.normalizeSearchPullRequest).map((pr) => [insights.prKey(pr.repo, pr.number), pr]));
+  desk.setState({
+    public: true,
+    user: { id: 1, login: "me" },
+    prInfo: info,
+    refreshedAt: new Date(now),
+    errors: {},
+    events: [],
+    liveEventIds: [],
+    tokens: {},
+    prLookup: {
+      authored: { loaded: 8, total: 8, capped: false, partial: false, days: 90, public: true },
+      referenced: { total: 0, covered: 0, asked: 0, found: 0 },
+      commits: null,
+    },
+  });
+  const html = desk.patternsHtml();
+  const table = html.slice(html.indexOf("<h4>Merge patterns</h4>"), html.indexOf("<h4>Trajectory</h4>"));
+  assert.match(table, /Branch unknown/);
+  assert.doesNotMatch(table, /Other PRs/);
+  assert.doesNotMatch(table, /0 \/ 8/);
+  assert.match(table, /Branch unknown<\/th><td>8<\/td><td>19 h<\/td><td>26 h<\/td><td>—<\/td><td>—<\/td>/);
+  assert.match(table, /Size against time to merge needs a token/);
+  assert.match(table, /blank cell is unknown, not zero/);
+  assert.doesNotMatch(table, /8 are loaded/);
 });
