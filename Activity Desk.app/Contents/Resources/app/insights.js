@@ -1269,6 +1269,22 @@ const AGENT_FANOUT = 3;         // agent pull requests open at once before the p
 const TREND_MIN_HALF = 6;       // merges in each half of the window before agent share is compared
 const AGENT_VERSUS_GAP = 0.2;   // fix-rate gap between two agents worth a finding without a passed check
 
+// The smallest p a permutation check on two groups of 0/1 flags can return, from the exact distribution:
+// nA and nB flags, k of them 1. A check whose best case cannot clear 5% would only tighten the page's
+// shared bar, so such a check is described without a p value and kept out of the budget.
+function bestRateP(nA, nB, k) {
+  const N = nA + nB;
+  if (!nA || !nB || k <= 0 || k >= N) return 1;
+  const logC = (n, r) => { let v = 0; for (let i = 1; i <= r; i += 1) v += Math.log((n - r + i) / i); return v; };
+  const rows = [];
+  for (let x = Math.max(0, k - nB); x <= Math.min(k, nA); x += 1) {
+    rows.push({ gap: Math.abs(x / nA - (k - x) / nB), prob: Math.exp(logC(nA, x) + logC(nB, k - x) - logC(N, k)) });
+  }
+  const widest = Math.max(...rows.map((r) => r.gap));
+  return sum(rows.filter((r) => r.gap >= widest - RATIO_EPSILON).map((r) => r.prob));
+}
+const testable = (nA, nB, k) => bestRateP(nA, nB, k) < CHANCE_P;
+
 function summarizeAgentOps(prInfo, login, now, outcomes) {
   const me = String(login || "").toLowerCase();
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
@@ -1314,15 +1330,17 @@ function summarizeAgentOps(prInfo, login, now, outcomes) {
   // against the later half, with the middle merge of an odd count left out.
   let trend = null;
   const half = Math.floor(mergedKnown.length / 2);
-  // Only for accounts that run agents: a check that cannot pass would still tighten the page's shared bar.
-  if (half >= TREND_MIN_HALF && total.merged >= AGENT_MIN_MERGES) {
+  // Only for accounts that run agents, and not when every merge is the same kind, which has no share to move.
+  const kinds = mergedKnown.slice(0, half).concat(mergedKnown.slice(-half)).filter((pr) => agentOfPr(pr)).length;
+  if (half >= TREND_MIN_HALF && total.merged >= AGENT_MIN_MERGES && kinds > 0 && kinds < half * 2) {
     const flags = mergedKnown.map((pr) => (agentOfPr(pr) ? 1 : 0));
     const earlier = flags.slice(0, half);
     const later = flags.slice(-half);
     trend = {
       split: new Date(mergedAt(mergedKnown[mergedKnown.length - half])).toISOString().slice(0, 10),
       earlier: { n: half, agent: sum(earlier) }, later: { n: half, agent: sum(later) },
-      p: permutationP(later, earlier, (x, y) => sum(x) / x.length - sum(y) / y.length),
+      // Null when even the widest possible change could not clear 5%.
+      p: testable(half, half, kinds) ? permutationP(later, earlier, (x, y) => sum(x) / x.length - sum(y) / y.length) : null,
     };
   }
 
@@ -1388,7 +1406,8 @@ function summarizeAgentOps(prInfo, login, now, outcomes) {
     const fixed = (name) => done(name).filter(fixFlag).sort((u, v) => mergedAt(v) - mergedAt(u)).map((pr) => ({ repo: pr.repo, number: pr.number }));
     versus = {
       a: { name: x.name, n: x.settled, followed: x.followed, fixed: fixed(x.name) }, b: { name: y.name, n: y.settled, followed: y.followed, fixed: fixed(y.name) },
-      p: permutationP(flags(x.name), flags(y.name), (u, v) => sum(u) / u.length - sum(v) / v.length),
+      p: testable(x.settled, y.settled, x.followed + y.followed)
+        ? permutationP(flags(x.name), flags(y.name), (u, v) => sum(u) / u.length - sum(v) / v.length) : null,
     };
   }
 
@@ -1734,7 +1753,7 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     const { known, withPerson, selfMerged } = agents.solo;
     const ai = agents.ai;
     const names = ai.reviewers.map(([name, n]) => `${name} ${n}`).join(", ");
-    add(backedByOutcomes(outcomes, "ai-review") || backedByOutcomes(outcomes, "review") ? "warn" : "info", AGENT, "You are the only person reviewing your merges",
+    add(backedByOutcomes(outcomes, "ai-review") || backedByOutcomes(outcomes, "review") ? "warn" : "info", AGENT, agents.solo.withPerson ? "Almost no one else reviews your merges" : "You are the only person reviewing your merges",
       `${known - withPerson} of ${plural(known, "merge")} with readable reviews had no review from another person${selfMerged ? `, and you merged ${selfMerged} yourself` : ""}. ${ai.known ? `${ai.reviewed} of ${plural(ai.known, "merge")} had an AI review before merging${names ? ` (${names})` : ""}.` : "No AI review could be read."}${reworkNote(outcomes, "ai-review")}`,
       "no-human-review");
   }
@@ -1768,9 +1787,11 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     if (load && passes(chance, "open-work", load.p) && load.rho >= CORRELATION_MIN_RHO && flow.split) {
       add("info", MINE, "Pull requests opened beside other open work took longer to merge", flowText(flow, true), "open-work-slows-merges", true);
     } else if (flow.peak && flow.peak.count >= FLOW_PEAK) {
-      const allAgents = agents?.peak && agents.peak.count >= flow.peak.count;
+      // Both peaks on the same day at the same count; the two count ties at one instant differently,
+      // so the text claims only the matching count, not that every open one was an agent's.
+      const allAgents = agents?.peak && agents.peak.count === flow.peak.count && agents.peak.at === flow.peak.at;
       add("info", MINE, `You had ${flow.peak.count} pull requests open at once`,
-        `The most at one time, reached on ${flow.peak.at}. When you open one, a median of ${formatCount(flow.typicalOthers)} of your others ${flow.typicalOthers === 1 ? "is" : "are"} already open.${allAgents ? ` Agent pull requests alone reached ${agents.peak.count} at once, on ${agents.peak.at}, so at the peak every one open was an agent's.` : ""}`, allAgents ? "agent-fan-out" : "");
+        `The most at one time, reached on ${flow.peak.at}. When you open one, a median of ${formatCount(flow.typicalOthers)} of your others ${flow.typicalOthers === 1 ? "is" : "are"} already open.${allAgents ? ` Agent pull requests alone reached the same count that day.` : ""}`, allAgents ? "agent-fan-out" : "");
     }
     if (baseline && outcomes.overdue.length) {
       const o = outcomes.overdue[0];
@@ -1975,7 +1996,9 @@ const ref = (text, repo, number) => ({ text, repo, number: Number.isInteger(numb
 // `confirmed` marks a suggestion that rests on a gap or correlation that passed its chance check.
 // `fold` names a rule that gives the same advice: when both apply, this one is shown inside it.
 // Said on the person-to-person review cards when nobody else reviews, so "not enough data" reads as expected.
-const soloNote = (agents) => (agents?.solo.solo ? " You work alone in this window, so there is no other person's review to measure. Review for solo work is checked by the AI review and required check card." : "");
+const soloNote = (agents) => (!agents?.solo.solo ? "" : agents.solo.withPerson
+  ? ` Another person reviewed only ${agents.solo.withPerson} of your ${plural(agents.solo.known, "merge")} in this window, too few to measure. Review for solo work is checked by the AI review and required check card.`
+  : " You work alone in this window, so there is no other person's review to measure. Review for solo work is checked by the AI review and required check card.");
 // Merges with an AI review before the solo review card goes quiet, unless outcomes say otherwise.
 const SOLO_AI_COVERED = 0.8;
 // The review card for someone who works alone: an AI reviewer and a required check, not a colleague.
@@ -1989,7 +2012,7 @@ function soloGate(agents, outcomes) {
     title: "Put an AI review and a required check in front of every merge",
     basis: `${plural(solo.known, "merged pull request")} you opened with readable reviews`,
     targets: ai.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no AI review`, repo)),
-    seen: `${solo.known - solo.withPerson} of ${plural(solo.known, "merge")} had no review from another person, so you are the only person reviewing. ${ai.known ? `An AI reviewer read ${ai.reviewed} of ${plural(ai.known, "merge")} before it merged${names ? ` (${names})` : ""}.` : "No AI review could be read on your merges."}${reworkNote(outcomes, "ai-review")}`,
+    seen: `${solo.known - solo.withPerson} of ${plural(solo.known, "merge")} had no review from another person, so ${solo.withPerson ? "you review nearly all of them alone" : "you are the only person reviewing"}. ${ai.known ? `An AI reviewer read ${ai.reviewed} of ${plural(ai.known, "merge")} before it merged${names ? ` (${names})` : ""}.` : "No AI review could be read on your merges."}${reworkNote(outcomes, "ai-review")}`,
     why: [
       ["Copilot code review can be set to review every pull request you create, in any repository where it is available to you, and a repository ruleset can request it on every pull request there.", "gh-copilot-review"],
       ["A required status check works alone: merging waits until the checks you name pass. On GitHub Free, rulesets cover public repositories only.", "gh-rulesets"],
@@ -2054,7 +2077,7 @@ const SUGGESTION_RULES = [
   {
     id: "merge-finished-work", area: "Flow", source: "Pull requests you opened", patterns: ["merges-wait-after-work"],
     // When agent work makes up most of the wait, the agent card says what to do about it, with auto-merge.
-    fold: ({ agents }) => (agents?.wait && agents.wait.n * 2 >= (agents.total.merged + agents.own.merged) ? "auto-merge-agent-work" : "limit-open-work"),
+    fold: ({ agents }) => (agents?.wait && agents.wait.n * 2 >= (agents.total.merged + agents.own.merged) ? ["auto-merge-agent-work", "limit-open-work"] : "limit-open-work"),
     title: "Merge finished pull requests before they sit",
     check: ({ outcomes, chance }) => {
       if (!outcomes) return { unavailable: "The search for pull requests you opened did not load." };
@@ -2209,6 +2232,7 @@ const SUGGESTION_RULES = [
         const ready = agents.agents.filter((a) => a.settled >= REWORK_MIN_GROUP).length;
         return { short: `Needs two agents with ${REWORK_MIN_GROUP} merges each at least ${REWORK_HOURS / 24} days old, and 2 follow-up fixes between them; ${ready} ${ready === 1 ? "agent has" : "agents have"} enough merges.` };
       }
+      if (v.p == null) return { short: `Too few merges or fixes for a chance check: ${v.a.name} ${v.a.followed} of ${v.a.n}, ${v.b.name} ${v.b.followed} of ${v.b.n}. Even the widest possible gap could not clear 5%.` };
       if (!passes(chance, "agent-versus", v.p)) return null;
       const rate = (x) => x.followed / x.n;
       const [hi, lo] = rate(v.a) >= rate(v.b) ? [v.a, v.b] : [v.b, v.a];
@@ -2901,7 +2925,8 @@ function deriveSuggestions(input) {
   // Two rules that end in the same advice read as one suggestion: the folded rule adds what it saw
   // (kept apart in `also`), its reasons, and its first target, and the list of checks says where it went.
   for (const rule of SUGGESTION_RULES) {
-    const fold = typeof rule.fold === "function" ? rule.fold(x) : rule.fold;
+    // A rule may name several cards to fold into, in order of preference; the first one shown takes it.
+    const fold = [typeof rule.fold === "function" ? rule.fold(x) : rule.fold].flat().find((id) => id && shown.has(id));
     const from = fold && shown.get(rule.id);
     const into = fold && shown.get(fold);
     if (!from || !into) continue;

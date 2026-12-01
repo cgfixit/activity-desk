@@ -1056,3 +1056,45 @@ test("without agent branches nothing agent-specific appears, and the public view
   const searched = insights.summarizeAgentOps({ "me/y#1": { ...info["me/y#1"], headRef: null } }, "me", now, null);
   assert.deepEqual([searched.branchKnown, searched.branchUnknown, searched.share], [0, 1, null]);
 });
+
+test("agent chance checks join the page's bar only when their best case could clear it", () => {
+  const now = "2026-12-01T00:00:00Z";
+  // 12 merges in date order; `agent` says which carry an agent prefix.
+  const merges = (agent) => Object.fromEntries(agent.map((isAgent, i) => [`me/z#${i + 1}`, { repo: "me/z", number: i + 1, title: "T", author: "me",
+    headRef: isAgent ? `claude/t${i}` : `work-${i}`, state: "MERGED", merged: true,
+    createdAt: new Date(Date.parse("2026-09-01T00:00:00Z") + i * 3 * 864e5).toISOString(),
+    mergedAt: new Date(Date.parse("2026-09-01T00:00:00Z") + (i * 3 + 1) * 864e5).toISOString(), reviews: 0, reviewList: [] }]));
+  const all = insights.summarizeAgentOps(merges(Array(12).fill(true)), "me", now, null);
+  assert.equal(all.trend, null, "every merge the same kind has no share to move");
+  const four = insights.summarizeAgentOps(merges([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1].map(Boolean)), "me", now, null);
+  assert.equal(four.trend.p, null, "4 of 12, all late, can at best reach about 6%");
+  assert.equal(insights.chanceBudget({ agents: four }).tested, 0);
+  const six = insights.summarizeAgentOps(merges([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1].map(Boolean)), "me", now, null);
+  assert.ok(six.trend.p < 0.05);
+  assert.equal(insights.chanceBudget({ agents: six }).tested, 1);
+});
+
+test("merge-finished-work folds into the next card shown when the agent card is not", () => {
+  const s = insights.deriveSuggestions({
+    login: "me",
+    agents: { wait: { n: 10, medianHours: 1 }, total: { merged: 10, closed: 0 }, own: { merged: 10, closed: 0 }, agents: [], solo: { solo: false }, ai: {}, closedList: [] },
+    outcomes: {
+      merged: 20, commits: { read: 20 }, rework: { settled: 0, followed: 0, groups: [], standouts: [], examples: [] }, baseline: null, overdue: [], late: null,
+      flow: { load: { rho: 0.9, p: 0.001, n: 20 }, split: { cut: 1, quiet: { n: 10, medianHours: 5 }, busy: { n: 10, medianHours: 50 } }, openNow: [], peak: null },
+      split: { n: 20, waitingShare: 0.6, workingHours: 2, waitingHours: 20, idle: [], waitingLoad: null },
+    },
+  });
+  const status = (id) => s.checked.find((c) => c.id === id).status;
+  assert.deepEqual([status("auto-merge-agent-work"), status("limit-open-work"), status("merge-finished-work")], ["clear", "shown", "folded"]);
+});
+
+test("solo wording names the one other reviewer instead of saying nobody reviews", () => {
+  const info = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`me/w#${i + 1}`, { repo: "me/w", number: i + 1, title: "T", author: "me",
+    headRef: `claude/t${i}`, state: "MERGED", merged: true, mergedBy: "me", createdAt: "2026-11-01T00:00:00Z", mergedAt: "2026-11-02T00:00:00Z",
+    reviews: i ? 0 : 1, reviewList: i ? [] : [{ login: "alice", at: "2026-11-01T05:00:00Z", state: "approved", bot: false }] }]));
+  const agents = insights.summarizeAgentOps(info, "me", "2026-12-01T00:00:00Z", null);
+  assert.deepEqual([agents.solo.solo, agents.solo.withPerson], [true, 1]);
+  assert.ok(insights.deriveObservations({ agents }).some((o) => o.title === "Almost no one else reviews your merges"));
+  const s = insights.deriveSuggestions({ login: "me", agents, review: insights.summarizeReviewFlow(info, "me") });
+  assert.match(s.checked.find((c) => c.id === "faster-first-review").detail, /Another person reviewed only 1 of your 10 merges/);
+});

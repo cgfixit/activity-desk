@@ -1636,7 +1636,7 @@ function agentCard(a, chance) {
   const notes = [];
   if (a.solo.known) {
     notes.push(a.solo.solo
-      ? `You are the only person reviewing: ${fmt(a.solo.known - a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had no review from another person, so the review cards look at AI review and required checks instead of asking for a colleague.`
+      ? `${a.solo.withPerson ? "Almost no one else reviews your merges" : "You are the only person reviewing"}: ${fmt(a.solo.known - a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had no review from another person, so the review cards look at AI review and required checks instead of asking for a colleague.`
       : `${fmt(a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had a review from another person.`);
   }
   if (ai.known) notes.push(`An AI reviewer read ${fmt(ai.reviewed)} of ${fmt(ai.known)} merges before they merged${ai.reviewers.length ? ` (${esc(ai.reviewers.map(([name, n]) => `${name} ${n}`).join(", "))})` : ""}.`);
@@ -1645,11 +1645,11 @@ function agentCard(a, chance) {
   if (a.trend) {
     const e = a.trend.earlier;
     const l = a.trend.later;
-    notes.push(`Agent share of merges: ${pct(e.agent / e.n)} of the earlier ${fmt(e.n)}, ${pct(l.agent / l.n)} of the ${fmt(l.n)} since ${esc(a.trend.split)}, ${beyond(chance, "agent-trend", a.trend.p) ? "beyond chance" : "within chance"} (reorderings match it ${oftenPct(a.trend.p)} of the time).`);
+    notes.push(`Agent share of merges: ${pct(e.agent / e.n)} of the earlier ${fmt(e.n)}, ${pct(l.agent / l.n)} of the ${fmt(l.n)} since ${esc(a.trend.split)}, ${a.trend.p == null ? "too few of one kind for a chance check" : `${beyond(chance, "agent-trend", a.trend.p) ? "beyond chance" : "within chance"} (reorderings match it ${oftenPct(a.trend.p)} of the time)`}.`);
   }
   if (a.versus) {
     const v = a.versus;
-    notes.push(`Follow-up fixes, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time).`);
+    notes.push(`Follow-up fixes, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${v.p == null ? "too few merges or fixes for a chance check" : `${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time)`}.`);
   }
   return `
     ${stats([["Merges from agent branches", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent pull requests merged", t.merged + t.closed ? `${fmt(t.merged)} / ${fmt(t.merged + t.closed)}` : "—"], ["Merges with an AI review", ai.known ? `${fmt(ai.reviewed)} / ${fmt(ai.known)}` : "—"]])}
