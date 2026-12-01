@@ -1577,15 +1577,19 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
         ${life.count ? `${fmt(life.count)} ${life.count === 1 ? "branch was" : "branches were"} created and deleted inside the feed, living a median of <strong>${esc(hoursLabel(life.medianHours))}</strong>.` : ""}</p>`;
   }
 
-  const groups = [["Agent-branch PRs", prPatterns.agent], ["Other PRs", prPatterns.other], ["Smaller half by lines", prPatterns.smaller], ["Larger half by lines", prPatterns.larger]]
+  const groups = [["Agent-branch PRs", prPatterns.agent], ["Other PRs", prPatterns.other], ["Branch unknown", prPatterns.unknownBranch], ["Smaller half by lines", prPatterns.smaller], ["Larger half by lines", prPatterns.larger]]
     .filter(([, g]) => g && g.count);
+  // A missing review count or size is unknown. Math.round(null) is 0, so a null median must not be drawn.
+  const reviewCell = (g) => (g.reviewsKnown === g.count ? `${fmt(g.unreviewed)} / ${fmt(g.count)}` : "—");
+  const linesCell = (g) => (g.medianSize == null ? "—" : fmt(Math.round(g.medianSize)));
+  const blankMeasure = groups.some(([, g]) => g.reviewsKnown !== g.count || g.medianSize == null);
   const prCard = prPatterns.merged ? `
       ${stats([["Merged lines with no review", prPatterns.mergedLines ? pct(prPatterns.unreviewedLines / prPatterns.mergedLines) : "—"], ["Open over two weeks", prPatterns.open ? `${fmt(prPatterns.stale)} / ${fmt(prPatterns.open)}` : "—"], ["Oldest open", prPatterns.oldestOpen ? `${fmt(Math.floor(prPatterns.oldestOpen.days))} d` : "—"]])}
       <table class="compare"><caption class="note">Loaded merges by group</caption>
         <thead><tr><th scope="col">Group</th><th scope="col">Merged</th><th scope="col">Median to merge</th><th scope="col">Slowest quarter over</th><th scope="col">Zero reviews</th><th scope="col">Median lines</th></tr></thead>
-        <tbody>${groups.map(([name, g]) => `<tr><th scope="row">${esc(name)}</th><td>${fmt(g.count)}</td><td>${esc(hoursLabel(g.medianHours))}</td><td>${g.p75Hours != null ? esc(hoursLabel(g.p75Hours)) : "—"}</td><td>${g.reviewedKnown ? `${fmt(g.unreviewed)} / ${fmt(g.reviewedKnown)}` : "—"}</td><td>${g.medianSize != null ? fmt(Math.round(g.medianSize)) : "—"}</td></tr>`).join("")}</tbody></table>
+        <tbody>${groups.map(([name, g]) => `<tr><th scope="row">${esc(name)}</th><td>${fmt(g.count)}</td><td>${esc(hoursLabel(g.medianHours))}</td><td>${g.p75Hours != null ? esc(hoursLabel(g.p75Hours)) : "—"}</td><td>${reviewCell(g)}</td><td>${linesCell(g)}</td></tr>`).join("")}</tbody></table>
       <p class="note">${chanceSummary(prPatterns, chance)}</p>
-      <p class="note">Agent branches are matched by prefix such as <code>claude/</code> or <code>codex/</code>. Size halves appear with six or more merges, the slowest quarter with four in a group, and the size correlation with eight. Chance checks deal the same merges out at random 999 times, and every check on the page shares one bar (see What stands out), so small groups rarely pass.</p>`
+      <p class="note">Agent branches are matched by prefix such as <code>claude/</code> or <code>codex/</code>. Size halves appear with six or more merges, the slowest quarter with four in a group, and the size correlation with eight. Chance checks deal the same merges out at random 999 times, and every check on the page shares one bar (see What stands out), so small groups rarely pass.${state.public && blankMeasure ? " GitHub's public search lists pull requests without reviews, sizes, or branch names, so a blank cell is unknown, not zero." : ""}</p>`
     : `<p class="note">${pr.total ? "No merged pull requests in the loaded details." : "No pull request details are loaded."}</p>`;
 
   return insightSection("insight-patterns", "Patterns", caption, `
@@ -1634,7 +1638,11 @@ function chanceSummary(p, chance) {
   }
   const c = p.sizeVsTime;
   if (c) out.push(`Size against time to merge: rank correlation <strong>ρ ${esc(c.rho.toFixed(2))}</strong> across ${fmt(c.n)} merges, ${beyond(chance, "size-time", c.p) ? "beyond chance" : "within chance"} (shuffles match it ${oftenPct(c.p)} of the time).`);
-  else out.push(`A size correlation needs 8 timed merges with known size; ${fmt(p.timedSized)} ${p.timedSized === 1 ? "is" : "are"} loaded.`);
+  else if (!p.sizedMerged) out.push(state.public
+    ? "Size against time to merge needs a token. GitHub's public search lists pull requests without sizes."
+    : `A size correlation needs 8 merges with a known size; none of the ${fmt(p.merged)} loaded merges have one.`);
+  else if (p.sizedMerged < 8) out.push(`A size correlation needs 8 merges with a known size; ${fmt(p.sizedMerged)} of ${fmt(p.merged)} loaded merges have one.`);
+  else out.push(`A size correlation needs 8 timed merges; ${fmt(p.merged)} ${p.merged === 1 ? "is" : "are"} loaded.`);
   return out.join(" ");
 }
 
@@ -3255,6 +3263,7 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
     renderStream();
     return $("stream").innerHTML;
   };
+  globalThis.DESK_TEST.patternsHtml = () => patternInsights(computed());
   globalThis.DESK_TEST.narrowedView = () => {
     const ev = summarizeCurrentEvents();
     return {

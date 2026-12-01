@@ -814,6 +814,12 @@ test("reads public search records as unknown where search has no reviews, sizes,
   assert.deepEqual([pr.unreviewed.length, pr.medianSize, pr.largest.length], [0, null, 0]);
   const patterns = insights.summarizePrPatterns(info, now);
   assert.deepEqual([patterns.smaller, patterns.sizeVsTime, patterns.mergedLines, patterns.sizedMerged], [null, null, 0, 0]);
+  // A branch the search did not return is not a non-agent branch, and unknown reviews are not a count of zero.
+  assert.equal(patterns.other.count, 0, "a missing branch name is not a non-agent branch");
+  assert.equal(patterns.unknownBranch.count, 8);
+  assert.equal(patterns.unknownBranch.reviewsKnown, 0);
+  assert.equal(patterns.all.reviewsKnown, 0);
+  assert.equal(patterns.all.medianSize, null);
   const outcomes = insights.summarizeOutcomes(info, "me", now);
   assert.ok(outcomes.rework.groups.every((g) => ["speed", "late"].includes(g.key)));
   assert.equal(outcomes.baseline.n, 8);
