@@ -809,3 +809,13 @@ test("stores that safeStorage asks to re-encrypt are written again with the curr
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.deepEqual([...written].sort(), ["cards", "history"]);
 });
+
+test("every catalogued source opens by id, and nothing else does", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke, opened } = await start(t, profile);
+  const { READING } = require(path.join(payload, "insights.js"));
+  for (const id of Object.keys(READING)) assert.equal((await invoke("open-reading", id)).ok, true, `${id} opens`);
+  assert.deepEqual(opened, Object.values(READING).map((r) => new URL(r.url).href));
+  assert.equal((await invoke("open-reading", "https://code.claude.com/docs/en/best-practices")).status, 400, "a URL from the window is refused");
+});

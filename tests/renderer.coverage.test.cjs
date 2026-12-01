@@ -161,3 +161,36 @@ test("public search merges are not drawn as reviewed, empty, or non-agent", asyn
   assert.match(table, /blank cell is unknown, not zero/);
   assert.doesNotMatch(table, /8 are loaded/);
 });
+
+test("Patterns shows agent work with the token that supplied it, and says a token is needed in the public view", async () => {
+  const now = "2026-12-01T12:00:00Z";
+  const at = (days, hours = 0) => new Date(Date.parse(now) - days * 864e5 + hours * 36e5).toISOString();
+  const pr = (n, branch, ai) => [insights.prKey("me/app", n), {
+    repo: "me/app", number: n, title: `Change ${n}`, author: "me", headRef: branch, createdAt: at(40 - n), state: "MERGED", merged: true,
+    mergedAt: at(40 - n, 30), closedAt: at(40 - n, 30), mergedBy: "me", additions: 10, deletions: 2, reviews: ai ? 1 : 0,
+    reviewList: ai ? [{ login: ai, at: at(40 - n, 1), state: "commented", bot: true }] : [], readyAt: null, requests: [], lastCommitAt: at(40 - n, 2),
+  }];
+  const info = Object.fromEntries([pr(1, "claude/a", "copilot-pull-request-reviewer"), pr(2, "claude/b"), pr(3, "codex/c", "chatgpt-codex-connector"), pr(4, "codex/d"), pr(5, "main-work")]);
+  const state = (patch) => ({
+    user: { id: 1, login: "me" }, refreshedAt: new Date(now), errors: {}, events: [], liveEventIds: [], cards: {}, prInfo: info,
+    prLookup: { authored: { loaded: 5, total: 5, capped: false, partial: false, days: 90 }, referenced: { total: 0, covered: 0, asked: 0, found: 0 }, commits: null },
+    ...patch,
+  });
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState(state({ public: false, tokens: { "fine-grained": "fine-grained", classic: "classic" }, tokenUse: { authored: { "fine-grained": 0, classic: 2 } } }));
+  const html = desk.patternsHtml();
+  const card = html.slice(html.indexOf("<h4>Agent work</h4>"), html.indexOf("<h4>Merge patterns</h4>"));
+  assert.match(card, /<th scope="row">Claude<\/th><td>2<\/td><td>2<\/td>/);
+  assert.match(card, /<th scope="row">Your own branches<\/th>/);
+  assert.match(card, /You are the only person reviewing/);
+  assert.match(card, /\(Codex 1, Copilot 1\)/, "ties are named alphabetically");
+  assert.match(card, /2 pull requests came only from the classic token/);
+
+  const pub = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const searched = Object.fromEntries(Object.entries(info).map(([k, p]) => [k, { ...p, headRef: null, reviews: null, reviewList: null, lastCommitAt: null }]));
+  pub.setState(state({ public: true, tokens: {}, tokenUse: null, prInfo: searched }));
+  const pubHtml = pub.patternsHtml();
+  assert.match(pubHtml.slice(pubHtml.indexOf("<h4>Agent work</h4>")), /^<h4>Agent work<\/h4><span class="src">Pull requests you opened<\/span><p class="note">Needs a token\./);
+});

@@ -14,7 +14,7 @@ const API = "https://api.github.com";
 // Suggestions cite sources from this catalogue. The renderer asks for a link by id only.
 const { READING } = require(path.join(__dirname, "insights.js"));
 const archive = require(path.join(__dirname, "archive.js"));
-const READING_HOSTS = new Set(["docs.github.com", "github.com", "google.github.io", "chaoss.community", "doi.org", "dora.dev"]);
+const READING_HOSTS = new Set(["docs.github.com", "github.com", "google.github.io", "chaoss.community", "doi.org", "dora.dev", "code.claude.com"]);
 
 const DOCUMENT = pathToFileURL(path.join(__dirname, "index.html")).href;
 const singleInstance = app.requestSingleInstanceLock();
