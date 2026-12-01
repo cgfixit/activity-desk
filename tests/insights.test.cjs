@@ -926,3 +926,133 @@ test("chance wording says under 1% for every result below 1%, in findings and on
   assert.equal(insights.passes(null, "any", 0.04), true);
   assert.equal(insights.passes({ cleared: {} }, "any", 0.001), false, "with a page budget, only the budget decides");
 });
+
+// ---------- Agent work: a solo operator who runs coding agents ----------
+// Synthetic pull requests the user opened: Claude and Codex branches, AI reviewers, and own branches.
+function agentAccount({ human = null } = {}) {
+  const now = "2026-12-01T12:00:00Z";
+  const at = (days, hours = 0) => new Date(Date.parse(now) - days * 864e5 + hours * 36e5).toISOString();
+  const info = {};
+  let n = 0;
+  const add = ({ branch, days, state = "MERGED", title, ai = null, waitHours = 26 }) => {
+    n += 1;
+    const createdAt = at(days);
+    const merged = state === "MERGED";
+    const mergedAt = merged ? at(days, 30) : null;
+    const reviewList = [];
+    if (merged && ai) reviewList.push({ login: ai, at: at(days, 1), state: "commented", bot: true });
+    if (merged && human) reviewList.push({ login: human, at: at(days, 2), state: "approved", bot: false });
+    info[insights.prKey("me/app", n)] = {
+      repo: "me/app", number: n, title: title || `Change ${n}`, author: "me", headRef: branch, createdAt, state, merged, mergedAt,
+      closedAt: merged ? mergedAt : state === "CLOSED" ? at(days, 20) : null, mergedBy: merged ? "me" : null,
+      additions: 100, deletions: 20, isDraft: false, reviews: reviewList.length, reviewList, readyAt: null, requests: [],
+      lastCommitAt: merged ? at(days, 30 - waitHours) : null,
+    };
+    return n;
+  };
+  for (let i = 0; i < 10; i += 1) {
+    const id = add({ branch: `claude/task-${i}`, days: 80 - i * 7, ai: i % 3 ? "chatgpt-codex-connector" : null });
+    if (i % 3 === 0) add({ branch: "fix-up", days: 80 - i * 7 - 1.5, title: `fix: follow-up for #${id}` });
+  }
+  for (let i = 0; i < 8; i += 1) add({ branch: `codex/job-${i}`, days: 60 - i * 6, ai: "copilot-pull-request-reviewer" });
+  for (let i = 0; i < 4; i += 1) add({ branch: `codex/alt-${i}`, days: 50 - i * 9, state: "CLOSED" });
+  for (let i = 0; i < 6; i += 1) add({ branch: `feature-${i}`, days: 85 - i * 5, waitHours: 3 });
+  for (let i = 0; i < 4; i += 1) add({ branch: `claude/open-${i}`, days: 40 - i, state: "OPEN" });
+  const outcomes = insights.summarizeOutcomes(info, "me", now);
+  const agents = insights.summarizeAgentOps(info, "me", now, outcomes);
+  const prPatterns = insights.summarizePrPatterns(info, now, "me");
+  const review = insights.summarizeReviewFlow(info, "me");
+  const chance = insights.chanceBudget({ prs: prPatterns, outcomes, agents });
+  const observations = insights.deriveObservations({ prs: prPatterns, review, outcomes, chance, agents });
+  const suggestions = insights.deriveSuggestions({ login: "me", now, prPatterns, review, prInfo: info, outcomes, agents, observations, chance });
+  return { info, now, outcomes, agents, chance, observations, suggestions };
+}
+
+test("AI reviews are told apart from other bots and from people", () => {
+  assert.equal(insights.aiReviewerOf({ login: "copilot-pull-request-reviewer", bot: true }), "Copilot");
+  assert.equal(insights.aiReviewerOf({ login: "chatgpt-codex-connector[bot]", bot: true }), "Codex");
+  assert.equal(insights.aiReviewerOf({ login: "dependabot", bot: true }), "", "a bot that is not an AI reviewer");
+  assert.equal(insights.aiReviewerOf({ login: "claude", bot: false }), "", "a person named like an app");
+});
+
+test("agent work: share, per-agent outcomes, AI review, operator wait, fan-out, and solo review", () => {
+  const { agents } = agentAccount();
+  assert.equal(agents.operator, true);
+  assert.deepEqual([agents.total.merged, agents.merged], [18, 28]);
+  const [claude, codex] = agents.agents;
+  assert.deepEqual([claude.name, claude.merged, claude.open, claude.followed, claude.aiReviewed], ["Claude", 10, 4, 4, 6]);
+  assert.deepEqual([codex.name, codex.merged, codex.closed, codex.followed, codex.aiReviewed], ["Codex", 8, 4, 0, 8]);
+  assert.equal(agents.own.merged, 10);
+  assert.deepEqual([agents.solo.solo, agents.solo.withPerson, agents.solo.selfMerged], [true, 0, 28]);
+  assert.deepEqual(agents.ai.reviewers, [["Copilot", 8], ["Codex", 6]]);
+  assert.deepEqual([agents.wait.n, agents.wait.medianHours, agents.wait.own.medianHours], [18, 26, 3]);
+  assert.equal(agents.peak.count, 7);
+  assert.deepEqual([agents.trend.earlier.agent, agents.trend.later.agent], [6, 12]);
+  assert.deepEqual([agents.versus.a.name, agents.versus.b.name], ["Claude", "Codex"]);
+});
+
+test("working alone, review findings and cards point at AI review and checks, not at a colleague", () => {
+  const { observations, suggestions, chance } = agentAccount();
+  assert.ok(chance.entries.some((e) => e.key === "agent-trend") && chance.entries.some((e) => e.key === "agent-versus"));
+  assert.ok(chance.entries.some((e) => e.key === "rework:ai-review"), "the AI review comparison joins the page's chance budget");
+  const solo = observations.find((o) => o.title === "You are the only person reviewing your merges");
+  assert.match(solo.detail, /14 of 28 merges had an AI review before merging \(Copilot 8, Codex 6\)/);
+  assert.match(solo.detail, /\(no AI review before merging\) against .* \(AI-reviewed before merging\)/, "acronyms keep their case mid-sentence");
+  assert.equal(observations.some((o) => /reviewed only by bots|You merged \d+ of your/.test(o.title)), false, "no colleague-review findings when solo");
+  const card = suggestions.items.find((i) => i.id === "review-before-merge");
+  assert.equal(card.title, "Put an AI review and a required check in front of every merge");
+  assert.deepEqual(card.reading, ["gh-copilot-review", "gh-rulesets"]);
+  assert.deepEqual(card.metric, { label: "Merges with no AI review", value: 0.5, unit: "share" });
+  for (const id of ["faster-first-review", "spread-reviews"]) {
+    assert.match(suggestions.checked.find((c) => c.id === id).detail, /You work alone in this window/);
+  }
+  const auto = suggestions.items.find((i) => i.id === "auto-merge-agent-work");
+  assert.deepEqual(auto.reading, ["gh-auto-merge", "dora-wip"], "the folded card's source comes along");
+  assert.match(auto.seen, /median of 26 h from their last commit/);
+  assert.equal(suggestions.checked.find((c) => c.id === "merge-finished-work").status, "folded", "agent work owns the wait");
+  assert.equal(new Set(auto.targets.map((t) => `${t.repo}#${t.number}`)).size, auto.targets.length, "a fold adds no duplicate target");
+  const stale = suggestions.items.find((i) => i.id === "settle-stale-prs");
+  assert.match(stale.act.at(-1)[0], /^Most of these are agent pull requests/);
+  for (const item of suggestions.items) for (const id of item.reading) assert.ok(insights.READING[id], `${id} is catalogued`);
+});
+
+test("with a human reviewer, the person-to-person review cards keep their advice", () => {
+  const { agents, suggestions, observations } = agentAccount({ human: "alice" });
+  assert.equal(agents.solo.solo, false);
+  assert.equal(observations.some((o) => o.title === "You are the only person reviewing your merges"), false);
+  assert.equal(suggestions.checked.find((c) => c.id === "review-before-merge").status, "clear");
+  assert.equal(suggestions.items.some((i) => i.id === "spread-reviews"), true);
+});
+
+test("agent cards: brief agents fires on closed attempts, route-agents waits on a passed check", () => {
+  const closed = (n, days) => [`me/x#${n}`, { repo: "me/x", number: n, title: "T", author: "me", headRef: `codex/try-${n}`, state: "CLOSED", merged: false,
+    createdAt: new Date(Date.parse("2026-11-01T00:00:00Z") - days * 864e5).toISOString(), closedAt: "2026-11-01T00:00:00Z", reviews: 0, reviewList: [] }];
+  const merged = (n) => [`me/x#${n}`, { repo: "me/x", number: n, title: "T", author: "me", headRef: `claude/t-${n}`, state: "MERGED", merged: true,
+    createdAt: "2026-10-01T00:00:00Z", mergedAt: "2026-10-02T00:00:00Z", reviews: 0, reviewList: [] }];
+  const info = Object.fromEntries([closed(1, 3), closed(2, 2), closed(3, 1), merged(4), merged(5)]);
+  const agents = insights.summarizeAgentOps(info, "me", "2026-12-01T00:00:00Z", null);
+  const s = insights.deriveSuggestions({ login: "me", now: "2026-12-01T00:00:00Z", agents });
+  const card = s.items.find((i) => i.id === "brief-agents");
+  assert.match(card.seen, /^3 of 5 finished agent-branch pull requests closed without merging \(Codex 3 of 3, Claude 0 of 2\)/);
+  assert.deepEqual(card.reading, ["watanabe-2025", "gh-agent-instructions"]);
+  assert.equal(card.targets[0].text, "me/x #1 (Codex): closed without merging");
+  assert.equal(s.checked.find((c) => c.id === "route-agents").status, "short");
+  const { suggestions } = agentAccount();
+  assert.equal(suggestions.checked.find((c) => c.id === "route-agents").status, "clear", "a gap within chance is not a card");
+});
+
+test("without agent branches nothing agent-specific appears, and the public view says what it needs", () => {
+  const now = "2026-12-01T00:00:00Z";
+  const info = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`me/y#${i + 1}`, { repo: "me/y", number: i + 1, title: "T", author: "me", headRef: `feature-${i}`,
+    state: "MERGED", merged: true, createdAt: "2026-11-01T00:00:00Z", mergedAt: "2026-11-02T00:00:00Z", reviews: 1,
+    reviewList: [{ login: "alice", at: "2026-11-01T05:00:00Z", state: "approved", bot: false }] }]));
+  const agents = insights.summarizeAgentOps(info, "me", now, null);
+  assert.deepEqual([agents.operator, agents.total.opened, agents.peak, agents.trend], [false, 0, null, null]);
+  const obs = insights.deriveObservations({ agents });
+  assert.equal(obs.some((o) => o.source === "Agent work"), false);
+  const pub = insights.deriveSuggestions({ publicView: true, agents });
+  for (const id of ["brief-agents", "auto-merge-agent-work", "route-agents"]) assert.match(pub.checked.find((c) => c.id === id).detail, /^Needs a token\./);
+  // Public search records carry no branch name, so none is counted as agent or as yours.
+  const searched = insights.summarizeAgentOps({ "me/y#1": { ...info["me/y#1"], headRef: null } }, "me", now, null);
+  assert.deepEqual([searched.branchKnown, searched.branchUnknown, searched.share], [0, 1, null]);
+});

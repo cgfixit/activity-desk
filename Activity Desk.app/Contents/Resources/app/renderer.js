@@ -956,13 +956,15 @@ function computed() {
   const collab = memo("collab", [state.prInfo, state.reviewed?.info, login, complete], () => I.summarizeCollaboration(state.prInfo, state.reviewed?.info, login, { complete }));
   // Outcome findings cover the pull requests the authored search returned, so they wait for it.
   const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
+  // Agent work reads the same pull requests you opened, and the follow-up fixes the outcomes found.
+  const agents = a ? memo("agents", [state.prInfo, login, state.refreshedAt, outcomes], () => I.summarizeAgentOps(state.prInfo, login, state.refreshedAt, outcomes)) : null;
   const requests = state.requests ? I.summarizeReviewRequests(state.requests.search, state.user && state.user.login, state.refreshedAt) : null;
   const waiting = I.summarizeWaiting({ requests, conversations: state.conversations, prInfo: a ? state.prInfo : null, login: state.user && state.user.login, now: state.refreshedAt });
   // One chance budget across every check on the page, which findings and suggestions both use.
-  const chance = memo("chance", [prPatterns, outcomes, trajectory], () => I.chanceBudget({ prs: prPatterns, outcomes, trajectory }));
+  const chance = memo("chance", [prPatterns, outcomes, trajectory, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, trajectory, agents }));
   // Public search records carry no branch names, so a branch cannot be matched to its pull request there,
   // and every branch would read as having none.
-  const observations = [...I.deriveObservations({ rhythm, sessions, prs: prPatterns, trajectory, follow: state.public ? null : follow, review, outcomes, chance }), ...collab.findings];
+  const observations = [...I.deriveObservations({ rhythm, sessions, prs: prPatterns, trajectory, follow: state.public ? null : follow, review, outcomes, chance, agents }), ...collab.findings];
   const h = state.savedHistory;
   const snapshots = h?.enabled ? I.summarizeSnapshots(h.snapshots, state.snapshotSaved ? I.snapshotOf(outcomes) : null, h.week) : null;
   const footprint = state.footprint ? I.summarizeFootprint(state.footprint, state.savedHistory, state.refreshedAt) : null;
@@ -983,10 +985,10 @@ function computed() {
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
     prPatterns: prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? state.prInfo : null,
     trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
-    collab: state.reviewed ? collab : null, requests, outcomes, observations, chance, publicView: state.public,
+    collab: state.reviewed ? collab : null, requests, outcomes, agents, observations, chance, publicView: state.public,
   }), state.public ? {} : state.cards, state.refreshedAt, null, snapshots);
   const scoped = scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests });
-  return { years, ev, pr, notes, health, year: state.contributions, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, observations, footprint, suggestions, chance, snapshots, scoped, requests, waiting };
+  return { years, ev, pr, notes, health, year: state.contributions, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, agents, observations, footprint, suggestions, chance, snapshots, scoped, requests, waiting };
 }
 
 // Suggestions for one repository: the pull request rules run on that repository's pull requests,
@@ -1006,15 +1008,16 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
   const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
   const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
+  const agents = a ? memo("scoped:agents", [prInfo, login, state.refreshedAt, outcomes], () => I.summarizeAgentOps(prInfo, login, state.refreshedAt, outcomes)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
-  const chance = memo("scoped:chance", [prPatterns, outcomes], () => I.chanceBudget({ prs: prPatterns, outcomes }));
+  const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
   const result = I.deriveSuggestions({
     login, now: state.refreshedAt, scope: repo,
     ev: eventsLoaded ? ev : null, sessions: eventsLoaded ? sessions : null,
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
     prPatterns: prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
     trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
-    collab: state.reviewed ? collab : null, outcomes, observations: [], chance, publicView: state.public,
+    collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public,
     requests: requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) },
   });
   return { ...I.applyCardStates(result, state.public ? {} : state.cards, state.refreshedAt, repo), chance, repo: repos.find((r) => r.repo === repo) };
@@ -1521,7 +1524,7 @@ const sourceTag = (name) => `<span class="src">${esc(name)}</span>`;
 // The five strongest findings show first: warnings, then those that passed a chance check.
 const FINDINGS_SHOWN = 5;
 
-function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, observations, suggestions, chance, snapshots }) {
+function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, agents, observations, suggestions, chance, snapshots }) {
   const sources = [
     rhythm ? "the contribution year" : "",
     ev.total ? `${fmt(ev.total)} observed events` : "",
@@ -1602,6 +1605,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
       <article class="card"><h4>Output rhythm</h4>${sourceTag("Contribution year")}${rhythmCard}</article>
       <article class="card"><h4>Work sessions</h4>${sourceTag("Recent events")}${sessionCard}</article>
       <article class="card"><h4>Work mix</h4>${sourceTag("Recent events")}${mixCard}</article>
+      <article class="card insight-wide"><h4>Agent work</h4>${sourceTag("Pull requests you opened")}${agentCard(agents, chance)}</article>
       <article class="card"><h4>Merge patterns</h4>${sourceTag("Pull requests")}${prCard}</article>
       <article class="card"><h4>Trajectory</h4>${sourceTag("Contribution year")}${trajectoryCard(trajectory)}</article>
       <article class="card"><h4>Follow-through</h4>${sourceTag("Recent events")}${followCard(follow)}</article>
@@ -1614,6 +1618,46 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
     </div>`);
 }
 
+// The account as the operator of coding agents: each agent's pull requests from open to merge and after,
+// who reviewed, and how long finished agent work waited. With two tokens, says which one supplied them.
+function agentCard(a, chance) {
+  if (!a) return noOutcomes();
+  if (!a.opened) return `<p class="note">You opened no pull requests in the last ${AUTHORED_DAYS} days that ${dual(state) ? "either token" : "this token"} can read.</p>`;
+  if (!a.branchKnown) return `<p class="note">${state.public ? "Needs a token. GitHub's public search lists pull requests without branch names, so agent work cannot be told apart from yours." : "No branch names loaded for the pull requests you opened, so agent work cannot be told apart from yours."}</p>`;
+  const t = a.total;
+  const ai = a.ai;
+  const tokens = onlyNote(state.tokenUse?.authored, "pull request", "pull requests");
+  const fixes = (r) => (r.followed == null || !r.settled ? "—" : `${fmt(r.followed)} / ${fmt(r.settled)}`);
+  const aiCell = (r) => (r.aiKnown ? `${fmt(r.aiReviewed)} / ${fmt(r.aiKnown)}` : "—");
+  const rows = [...a.agents, ...(a.own.opened ? [a.own] : [])];
+  const table = `<table class="compare"><caption class="note">Pull requests you opened, by the agent whose branch prefix they carry</caption>
+      <thead><tr><th scope="col">Branch</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Followed by a fix</th><th scope="col">AI-reviewed</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.name)}</th><td>${fmt(r.opened)}</td><td>${fmt(r.merged)}</td><td>${fmt(r.closed)}</td><td>${fmt(r.open)}</td><td>${r.merged ? esc(hoursLabel(r.medianHours)) : "—"}</td><td>${fixes(r)}</td><td>${aiCell(r)}</td></tr>`).join("")}</tbody></table>`;
+  const notes = [];
+  if (a.solo.known) {
+    notes.push(a.solo.solo
+      ? `You are the only person reviewing: ${fmt(a.solo.known - a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had no review from another person, so the review cards look at AI review and required checks instead of asking for a colleague.`
+      : `${fmt(a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had a review from another person.`);
+  }
+  if (ai.known) notes.push(`An AI reviewer read ${fmt(ai.reviewed)} of ${fmt(ai.known)} merges before they merged${ai.reviewers.length ? ` (${esc(ai.reviewers.map(([name, n]) => `${name} ${n}`).join(", "))})` : ""}.`);
+  if (a.wait) notes.push(`Finished agent work waited a median of <strong>${esc(hoursLabel(a.wait.medianHours))}</strong> from its last commit to your merge, across ${fmt(a.wait.n)}${a.wait.own ? `; your own branches waited ${esc(hoursLabel(a.wait.own.medianHours))} across ${fmt(a.wait.own.n)}` : ""}.`);
+  if (a.peak && t.opened) notes.push(`Up to ${fmt(a.peak.count)} agent pull ${a.peak.count === 1 ? "request was" : "requests were"} open at once, on ${esc(a.peak.at)}; ${fmt(a.openNow)} ${a.openNow === 1 ? "is" : "are"} open now.`);
+  if (a.trend) {
+    const e = a.trend.earlier;
+    const l = a.trend.later;
+    notes.push(`Agent share of merges: ${pct(e.agent / e.n)} of the earlier ${fmt(e.n)}, ${pct(l.agent / l.n)} of the ${fmt(l.n)} since ${esc(a.trend.split)}, ${beyond(chance, "agent-trend", a.trend.p) ? "beyond chance" : "within chance"} (reorderings match it ${oftenPct(a.trend.p)} of the time).`);
+  }
+  if (a.versus) {
+    const v = a.versus;
+    notes.push(`Follow-up fixes, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time).`);
+  }
+  return `
+    ${stats([["Merges from agent branches", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent pull requests merged", t.merged + t.closed ? `${fmt(t.merged)} / ${fmt(t.merged + t.closed)}` : "—"], ["Merges with an AI review", ai.known ? `${fmt(ai.reviewed)} / ${fmt(ai.known)}` : "—"]])}
+    ${t.opened ? table : `<p class="note">None of the ${fmt(a.branchKnown)} pull requests you opened with a known branch came from a branch with an agent prefix.</p>`}
+    ${notes.length ? `<p class="note">${notes.join(" ")}</p>` : ""}
+    <p class="note">Agent branches are matched by prefix, such as <code>claude/</code> or <code>codex/</code>, and AI reviews by the reviewing app, such as Copilot code review, Codex, Claude, CodeRabbit, or Gemini. A pull request an agent opened under its own account is not one you opened, so it is not counted here.${a.branchUnknown ? ` ${fmt(a.branchUnknown)} of your pull requests had no branch name and are left out.` : ""} Fixes follow the same rule as After the merge. A list cut at 10 reviews with no AI review in it is left out of the AI review count.${esc(tokens)}</p>`;
+}
+
 // Whether a chance check passed the page's shared bar; without a budget, 5% alone.
 const beyond = I.passes;
 
@@ -1621,7 +1665,7 @@ const beyond = I.passes;
 function chanceNoteLine(chance) {
   if (!chance || !chance.tested) return "";
   const passed = chance.entries.filter((t) => t.clear);
-  const list = passed.length ? ` Passed: ${passed.map((t) => `${t.label.toLowerCase()} (${oftenPct(t.p)})`).join("; ")}.` : "";
+  const list = passed.length ? ` Passed: ${passed.map((t) => `${I.lowerFirst(t.label)} (${oftenPct(t.p)})`).join("; ")}.` : "";
   return `<p class="note">${fmt(chance.tested)} chance ${chance.tested === 1 ? "check ran" : "checks ran"} on this page and ${fmt(passed.length)} passed. They share one bar (Holm's method), so with no real effect anywhere the chance of any finding reading "beyond chance" stays near 5%: the strongest result must beat ${esc(String(Number((5 / chance.tested).toFixed(2))))}%, the next a little less strict, and so on.${esc(list)}</p>`;
 }
 
@@ -1988,7 +2032,7 @@ function suggestionCard(s) {
   const also = s.also.map((text) => `<p class="also">${esc(text)}</p>`).join("");
   const from = s.patterns.length ? `<p class="basis">From Patterns: ${s.patterns.map((f) =>
     `<button type="button" class="link" data-finding="${esc(f.id)}">${esc(f.title)}</button>`).join(" · ")}</p>` : "";
-  const back = s.returned ? `<p class="returned">Back after you dismissed it on ${esc(shortDate(s.returned.at))}: ${esc(s.returned.label.toLowerCase())} was ${esc(s.returned.then)}, now ${esc(s.returned.now)}.</p>` : "";
+  const back = s.returned ? `<p class="returned">Back after you dismissed it on ${esc(shortDate(s.returned.at))}: ${esc(I.lowerFirst(s.returned.label))} was ${esc(s.returned.then)}, now ${esc(s.returned.now)}.</p>` : "";
   return `<article class="card suggestion ${esc(s.tone)}${s.trying ? " is-trying" : ""}" id="suggestion-${esc(s.id)}" tabindex="-1">
     <div class="suggestion-tags"><span class="src area">${esc(s.area)}</span>${sourceTag(s.source)}${s.accountWide ? '<span class="src" title="The same in every repository view.">Account-wide</span>' : ""}${s.confirmed ? '<span class="src confirmed" title="The gap or correlation behind this suggestion passed its chance check.">Beyond chance</span>' : ""}</div>
     <h4>${esc(s.title)}</h4>
@@ -2024,7 +2068,7 @@ function tryingPanel(list, scope) {
     const series = t.series ? `Week by week ${t.series.before ? `from ${esc(shortDate(t.series.start))}, the last saved week before you started` : `since ${esc(shortDate(t.series.start))}`}: ${t.series.values.map((v) => (v ? esc(v.text) : "…")).join(" → ")}${t.series.same ? " (no change)" : t.series.better ? " (lower)" : " (not lower yet)"}` : "";
     const change = series ? `${esc(t.label || "")}. ${series}`
       : t.then && t.now ? `${esc(t.label)}: ${esc(t.then)} → <strong>${esc(t.now)}</strong>${t.better == null ? "" : t.better ? " (lower)" : t.then === t.now ? " (no change)" : " (not lower yet)"}`
-      : t.started && t.now ? `${esc(t.label)}: <strong>${esc(t.now)}</strong>. When you started, this card measured ${esc(t.started.label.toLowerCase())} (${esc(t.started.value)}), so the two are not compared.`
+      : t.started && t.now ? `${esc(t.label)}: <strong>${esc(t.now)}</strong>. When you started, this card measured ${esc(I.lowerFirst(t.started.label))} (${esc(t.started.value)}), so the two are not compared.`
       : t.label ? `${esc(t.label)} is not measurable in the loaded data yet.` : "No number to follow for this card.";
     const where = t.showing ? "" : ` <span class="muted small">· ${t.status === "clear" ? "No longer suggested" : esc(SUGGESTION_STATUS[t.status]?.[2] || "")}</span>`;
     return `<li><div><div>${esc(t.title)}${where}</div><div class="d">Since ${esc(shortDate(t.at))}. ${change}</div></div>
@@ -3264,6 +3308,10 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
     return $("stream").innerHTML;
   };
   globalThis.DESK_TEST.patternsHtml = () => patternInsights(computed());
+  globalThis.DESK_TEST.suggestionsHtml = () => {
+    renderSuggestions(computed());
+    return $("suggestions").innerHTML;
+  };
   globalThis.DESK_TEST.narrowedView = () => {
     const ev = summarizeCurrentEvents();
     return {
