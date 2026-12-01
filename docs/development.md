@@ -16,7 +16,7 @@ To update Electron, verify the new arm64 archive digest against the [upstream re
 
 ## Verification
 
-Run `actionlint` for GitHub Actions and `shellcheck scripts/*.sh` for packaging scripts. The Verify workflow checks JavaScript syntax, runs the Node test fixtures, lints workflows and scripts, and scans for dotenv files and secrets.
+Run `actionlint` for GitHub Actions and `shellcheck scripts/*.sh` for packaging scripts. The Verify workflow sets up Node 22, checks JavaScript syntax, runs the Node test fixtures, lints workflows and scripts, and scans for dotenv files and secrets.
 
 Saved-event coverage has its own check. `node --test tests/archive.verify.test.cjs` loads the real `archive.js` and fails if a span reported as read in full hides an event the reading token's feed served. An empty continuation page is not the feed running out: the span stops after the oldest event already saved. The model treats private visibility as a permission either token can have, keeps the `public` flag on saved rows, and the main-process fixture includes an empty HTTP 200 continuation after a next link. A token that loses private visibility between its own pages is a focused case. When that later page is still nonempty, the check does not claim the skipped event, because the pages do not show the skip. [Verify saved events](../.claude/skills/verify-event-archive/SKILL.md) is the workflow: when to run the check, how to read a failure, and when its sync commit may move. Run it before changing `archive.js`, event recording in `main.js`, or how `renderer.js` pages the Events feed. Verify runs the same file with the other `tests/*.test.cjs` fixtures. It takes about four seconds.
 
