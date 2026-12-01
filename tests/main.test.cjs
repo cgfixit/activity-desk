@@ -45,7 +45,7 @@ async function start(t, profile, response = (url) => (isUser(url) ? Response.jso
         const text = buffer.toString();
         if (text === "mock ciphertext") return { result: token, shouldReEncrypt: false };
         assert.match(text, /^mock:/, "unreadable fixture ciphertext");
-        return { result: Buffer.from(text.slice(5), "base64").toString(), shouldReEncrypt: false };
+        return { result: Buffer.from(text.slice(5), "base64").toString(), shouldReEncrypt: Boolean(hooks.reEncrypt) };
       },
     },
   };
@@ -678,4 +678,134 @@ test("an empty second page does not stretch saved coverage past page 1", async (
   assert.equal(saved.count, 2);
   assert.deepEqual(saved.current.events.map((e) => e.id), ["5001"]);
   assert.equal(saved.current.from, oldestSecond + 1000, "coverage stops after page 1's oldest second");
+});
+
+const mockFile = (value) => `mock:${Buffer.from(JSON.stringify(value)).toString("base64")}`;
+const readMock = (file) => JSON.parse(Buffer.from(fs.readFileSync(file, "utf8").slice(5), "base64").toString());
+const feedEvent = (id, minutes, isPublic = true) => ({ id: String(id), type: "PushEvent", created_at: new Date(Date.now() - minutes * 6e4).toISOString().replace(/\.\d{3}Z$/, "Z"),
+  public: isPublic, repo: { name: "fixture/app" }, actor: { login: "fixture" }, payload: {} });
+
+test("a token replaced between feed pages does not continue the old token's saved coverage", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const second = "github_pat_synthetic_replacement_token";
+  // The first token also sees private events, so the two tokens' pages do not line up.
+  const [p1, x1, p2, x2, p3, p4] = [feedEvent(6001, 1), feedEvent(6002, 2, false), feedEvent(6003, 3), feedEvent(6004, 4, false), feedEvent(6005, 5), feedEvent(6006, 6)];
+  const feeds = { [fineGrained]: [p1, x1, p2, x2], [second]: [p1, p2, p3, p4] };
+  const { invoke } = await start(t, profile, (url, options) => {
+    if (isUser(url)) return Response.json({ id: 1, login: "fixture" });
+    if (url.includes("/users/fixture/events")) {
+      const n = Number(new URL(url).searchParams.get("page"));
+      return Response.json(feeds[bearer(options)].slice((n - 1) * 2, n * 2), n === 1 ? { headers: { link: '<x>; rel="next"' } } : {});
+    }
+    return new Response("[]");
+  });
+  await invoke("sign-in", fineGrained);
+  await invoke("github", "profile");
+  const page = await invoke("github", "events", { login: "fixture", page: 1 }, "fine-grained");
+  assert.equal((await invoke("sign-in", second)).replaced, true);
+  await invoke("github", "events", { login: "fixture", page: 2 }, "fine-grained");
+  const saved = await invoke("event-archive", [page.feedReadAt]);
+  const known = new Set(saved.current.events.map((e) => e.id));
+  for (const e of [p1, p2, p3, p4]) {
+    const at = Date.parse(e.created_at);
+    if (at >= saved.current.from && at <= saved.current.to) assert.ok(known.has(e.id), `event ${e.id} lies in the saved span but is not saved`);
+  }
+  assert.ok(saved.current.from > Date.parse(p2.created_at), "coverage stops at page 1");
+});
+
+test("reading saved events writes the file only when something changed", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  let writes = 0;
+  const { invoke } = await start(t, profile, (url) => {
+    if (isUser(url)) return Response.json({ id: 1, login: "fixture" });
+    if (url.includes("/users/fixture/events")) return Response.json([feedEvent(7001, 1), feedEvent(7002, 2)]);
+    return new Response("[]");
+  }, { beforeEncrypt: (value) => { if (value.includes('"spans"')) writes += 1; } });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const page = await invoke("github", "events", { login: "fixture", page: 1 });
+  const first = await invoke("event-archive", [page.feedReadAt]);
+  assert.equal(writes, 1, "the new page is saved");
+  const again = await invoke("event-archive", [page.feedReadAt]);
+  await invoke("event-archive", [page.feedReadAt]);
+  assert.equal(writes, 1, "nothing new, nothing written");
+  assert.deepEqual(again, first);
+  assert.equal(first.bytes, fs.statSync(path.join(profile, "events.enc")).size);
+});
+
+test("clearing saved history stays cleared when a copy set aside earlier becomes readable", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(profile, "history-on"), "");
+  const copy = path.join(profile, `history-unreadable-${Date.now() - 6e4}.enc`);
+  fs.writeFileSync(copy, "unreadable");
+  const repos = { "fixture/secret": { views: { [new Date().toISOString().slice(0, 10)]: { count: 9, uniques: 3 } }, clones: {}, counts: {}, referrers: {}, seen: new Date().toISOString().slice(0, 10) } };
+  const { invoke } = await start(t, profile);
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  assert.equal((await invoke("history")).ok, true);
+  assert.equal((await invoke("clear-history")).ok, true);
+  // The key comes back: the copy now decrypts, and it holds this account and another one.
+  fs.writeFileSync(copy, mockFile({ version: 1, accounts: { 1: { login: "fixture", repos }, 2: { login: "other", repos } } }));
+  const restarted = await start(t, profile);
+  await restarted.invoke("github", "profile");
+  const history = await restarted.invoke("history");
+  assert.deepEqual(history.repos, {}, "the cleared account stays cleared");
+  assert.deepEqual(Object.keys(readMock(path.join(profile, "history.enc")).accounts), ["2"], "other accounts still come back");
+});
+
+test("quit saves an events page that arrives while the last save is running", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  let hold = null;
+  const quit = Promise.withResolvers();
+  const file = path.join(profile, "events.enc");
+  const { invoke, requestQuit } = await start(t, profile, (url) => {
+    if (isUser(url)) return Response.json({ id: 1, login: "fixture" });
+    if (url.includes("/users/fixture/events")) {
+      const n = new URL(url).searchParams.get("page");
+      return n === "1" ? Response.json([feedEvent(8001, 1), feedEvent(8002, 2)], { headers: { link: '<x>; rel="next"' } }) : Response.json([feedEvent(8003, 3), feedEvent(8004, 4)]);
+    }
+    return new Response("[]");
+  }, {
+    beforeEncrypt: (value) => (value.includes('"spans"') && hold ? hold.promise : undefined),
+    onQuit: () => quit.resolve(Object.keys(readMock(file).accounts[1].events).sort()),
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  await invoke("github", "events", { login: "fixture", page: 1 });
+  hold = Promise.withResolvers();
+  requestQuit();
+  const page2 = invoke("github", "events", { login: "fixture", page: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const release = hold;
+  hold = null;
+  release.resolve();
+  await page2;
+  assert.deepEqual(await quit.promise, ["8001", "8002", "8003", "8004"]);
+});
+
+test("stores that safeStorage asks to re-encrypt are written again with the current key", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const day = new Date().toISOString().slice(0, 10);
+  fs.writeFileSync(path.join(profile, "history-on"), "");
+  fs.writeFileSync(path.join(profile, "history.enc"), mockFile({ version: 1, accounts: { 1: { login: "fixture", repos: { "fixture/app": { views: {}, clones: {}, counts: {}, referrers: {}, seen: day } } } } }));
+  fs.writeFileSync(path.join(profile, "cards.enc"), mockFile({ version: 1, accounts: { 1: { "follow-up": { state: "trying", at: new Date().toISOString() } } } }));
+  const written = new Set();
+  const { invoke } = await start(t, profile, undefined, {
+    reEncrypt: true,
+    beforeEncrypt: (value) => {
+      if (value.includes('"fixture/app"')) written.add("history");
+      if (value.includes('"follow-up"')) written.add("cards");
+    },
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  assert.equal((await invoke("history")).ok, true);
+  assert.equal((await invoke("cards")).ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual([...written].sort(), ["cards", "history"]);
 });

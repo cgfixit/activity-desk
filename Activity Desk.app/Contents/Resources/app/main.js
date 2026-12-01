@@ -116,7 +116,7 @@ async function restoreAside(name, store, valid, join, what) {
     trimAside(name);
     return "";
   }
-  for (const copy of back) join(store, copy.parsed);
+  for (const copy of back) join(store, copy.parsed, copy.at);
   await writeEncrypted(name, JSON.stringify(store));
   for (const copy of back) fs.rmSync(path.join(app.getPath("userData"), copy.file), { force: true });
   trimAside(name);
@@ -254,7 +254,12 @@ function handle(channel, operation) {
   });
 }
 
+// Counts changes to the saved tokens. A read notes the count with the tokens it uses, so a feed read
+// that spans a token change never joins pages from two different tokens in one slot.
+let tokenEpoch = 0;
+
 function resetSession() {
+  tokenEpoch += 1;
   session.abort();
   session = new AbortController();
   sessionUser = null;
@@ -306,9 +311,11 @@ async function loadHistory() {
   let store = { version: HISTORY_VERSION, accounts: {} };
   const encrypted = readIfPresent(path.join(app.getPath("userData"), HISTORY_FILE));
   if (encrypted) {
-    const parsed = (await decodeStore(encrypted))?.parsed;
-    if (validStore(HISTORY_VERSION)(parsed)) store = parsed;
-    else historyNote = `Saved history could not be read, so it started again. ${keptAs(setAside(HISTORY_FILE))}`;
+    const { parsed, shouldReEncrypt } = (await decodeStore(encrypted)) || {};
+    if (validStore(HISTORY_VERSION)(parsed)) {
+      store = parsed;
+      if (shouldReEncrypt) scheduleHistorySave(); // safeStorage asks for the current key
+    } else historyNote = `Saved history could not be read, so it started again. ${keptAs(setAside(HISTORY_FILE))}`;
   }
   historyNote = await restoreAside(HISTORY_FILE, store, validStore(HISTORY_VERSION), joinHistory, "Saved history") || historyNote;
   history = store;
@@ -316,10 +323,12 @@ async function loadHistory() {
 }
 
 // Adds what a recovered history holds and the current one lacks. The current file wins for any day,
-// repository, referrer, or week that both have, since it was read more recently.
-function joinHistory(into, from) {
+// repository, referrer, or week that both have, since it was read more recently. An account cleared
+// after the copy was set aside stays cleared.
+function joinHistory(into, from, setAsideAt = Infinity) {
   for (const [key, account] of Object.entries(from.accounts)) {
     if (!/^\d+$/.test(key) || !account || typeof account !== "object") continue;
+    if (into.cleared?.[key] >= setAsideAt) continue;
     const target = into.accounts[key] || (into.accounts[key] = { login: String(account.login || ""), repos: {} });
     for (const [repo, entry] of Object.entries(account.repos || {})) {
       if (!REPO_KEY.test(repo) || !entry || typeof entry !== "object") continue;
@@ -374,6 +383,9 @@ function cleanSnapshot(value) {
 
 function pruneHistory(store) {
   const oldest = new Date(Date.now() - HISTORY_DAYS * 864e5).toISOString().slice(0, 10);
+  // A clear only needs remembering while a copy set aside before it can still exist.
+  for (const [key, at] of Object.entries(store.cleared || {})) if (!(Date.now() - at < ASIDE_DAYS * 864e5)) delete store.cleared[key];
+  if (store.cleared && !Object.keys(store.cleared).length) delete store.cleared;
   for (const account of Object.values(store.accounts)) {
     if (account.snapshots) {
       const weeks = Object.keys(account.snapshots).filter((w) => DAY.test(w) && w >= oldest).sort();
@@ -501,10 +513,14 @@ handle("clear-history", () => withHistory(async () => {
   if (!sessionUser) return { ok: false, error: signInFirst() };
   try {
     const store = await loadHistory();
-    delete store.accounts[String(sessionUser.id)];
+    const key = String(sessionUser.id);
+    delete store.accounts[key];
+    // An unreadable copy set aside earlier may hold this account too. Remember the clear so the copy
+    // does not bring it back if it becomes readable.
+    if (asideCopies(HISTORY_FILE).length) (store.cleared || (store.cleared = {}))[key] = Date.now();
     historyDirty = false;
     clearTimeout(historyTimer);
-    if (Object.keys(store.accounts).length) await writeEncrypted(HISTORY_FILE, JSON.stringify(store));
+    if (Object.keys(store.accounts).length || store.cleared) await writeEncrypted(HISTORY_FILE, JSON.stringify(store));
     else fs.rmSync(path.join(app.getPath("userData"), HISTORY_FILE), { force: true });
     historyNote = "";
     return { ok: true };
@@ -551,9 +567,10 @@ async function loadEventStore() {
   const store = { version: EVENTS_VERSION, accounts: {} };
   const encrypted = readIfPresent(path.join(app.getPath("userData"), EVENTS_FILE));
   if (encrypted) {
-    const parsed = (await decodeStore(encrypted))?.parsed;
+    const { parsed, shouldReEncrypt } = (await decodeStore(encrypted)) || {};
     if (validStore(EVENTS_VERSION)(parsed)) {
       for (const [key, account] of Object.entries(parsed.accounts)) if (/^\d+$/.test(key)) store.accounts[key] = cleanEventAccount(account);
+      if (shouldReEncrypt) scheduleEventSave(); // safeStorage asks for the current key
     } else {
       eventNote = `Saved events could not be read, so saving started again. ${keptAs(setAside(EVENTS_FILE))}`;
     }
@@ -567,12 +584,22 @@ async function loadEventStore() {
   return store;
 }
 
+// Prunes every account to the level's limits. Returns true when that dropped an event or moved a span.
+function pruneEvents(store, limits) {
+  let changed = false;
+  for (const account of Object.values(store.accounts)) {
+    const spans = JSON.stringify(account.spans);
+    if (archive.prune(account, limits, Date.now()) || JSON.stringify(account.spans) !== spans) changed = true;
+  }
+  return changed;
+}
+
 async function saveEvents() {
   clearTimeout(eventTimer);
   if (!eventDirty || !eventStore) return;
   const limits = archive.LEVELS[eventLevel()];
   if (!limits) return;
-  for (const account of Object.values(eventStore.accounts)) archive.prune(account, limits, Date.now());
+  pruneEvents(eventStore, limits);
   await writeEncrypted(EVENTS_FILE, JSON.stringify(eventStore));
   eventDirty = false;
 }
@@ -603,12 +630,13 @@ handle("event-archive", (feedReads = []) => withEvents(async () => {
   const limits = archive.LEVELS[level] || null;
   try {
     const store = level === "off" ? null : await loadEventStore();
-    if (store) {
-      eventDirty = true;
-      await saveEvents();
-    }
-    const file = readIfPresent(path.join(app.getPath("userData"), EVENTS_FILE));
-    return { ok: true, level, limits, levels: archive.LEVELS, ...archive.view(store?.accounts[String(sessionUser.id)], feedReads), bytes: file ? file.length : 0, note: eventNote };
+    // Writes only when something changed: a page recorded since the last save, or a prune that dropped
+    // an event or moved a span. A refresh that adds nothing leaves the file as it is.
+    if (store && pruneEvents(store, limits)) eventDirty = true;
+    if (store) await saveEvents();
+    let bytes = 0;
+    try { bytes = fs.statSync(path.join(app.getPath("userData"), EVENTS_FILE)).size; } catch { /* nothing saved yet */ }
+    return { ok: true, level, limits, levels: archive.LEVELS, ...archive.view(store?.accounts[String(sessionUser.id)], feedReads), bytes, note: eventNote };
   } catch {
     return { ok: false, level, error: "Saved events could not be read or saved." };
   }
@@ -844,9 +872,11 @@ function cleanCard(c, now = Date.now()) {
 async function loadCards() {
   if (cardsStore) return cardsStore;
   const store = { version: CARDS_VERSION, accounts: {} };
+  let reEncrypt = false;
   const encrypted = readIfPresent(path.join(app.getPath("userData"), CARDS_FILE));
   if (encrypted) {
-    const parsed = (await decodeStore(encrypted))?.parsed;
+    const { parsed, shouldReEncrypt } = (await decodeStore(encrypted)) || {};
+    reEncrypt = Boolean(shouldReEncrypt);
     if (parsed?.version === CARDS_VERSION && parsed.accounts && typeof parsed.accounts === "object") {
       for (const [key, cards] of Object.entries(parsed.accounts)) {
         if (!/^\d+$/.test(key) || !cards || typeof cards !== "object") continue;
@@ -862,6 +892,8 @@ async function loadCards() {
     }
   }
   cardsNote = await restoreAside(CARDS_FILE, store, validStore(CARDS_VERSION), joinCards, "Suggestion states") || cardsNote;
+  // safeStorage asks for the current key. A failed write leaves the readable file as it is.
+  if (reEncrypt) await writeEncrypted(CARDS_FILE, JSON.stringify(store)).catch(() => {});
   cardsStore = store;
   return store;
 }
@@ -1122,6 +1154,7 @@ handle("sign-in", (token) => withCredentials(async () => {
   }
   // An account that is already loaded keeps its session. Otherwise requests in flight are dropped,
   // and a public view ends, since the token now says whose account this is.
+  tokenEpoch += 1;
   if (sessionUser) preferred.clear();
   else resetSession();
   try { forgetPublicLogin(); } catch { /* The saved username is ignored while a token is saved. */ }
@@ -1134,6 +1167,7 @@ handle("remove-token", (slot) => withCredentials(async () => {
   try {
     const tokens = await readTokens();
     delete tokens[slot];
+    tokenEpoch += 1;
     preferred.clear();
     if (SLOTS.some((s) => tokens[s])) await writeTokens(tokens);
     else {
@@ -1500,7 +1534,7 @@ handle("github", async (operation, args, slot) => {
 
   let credential;
   try {
-    credential = await withCredentials(async () => ({ tokens: await readTokens(), signal: session.signal }));
+    credential = await withCredentials(async () => ({ tokens: await readTokens(), signal: session.signal, epoch: tokenEpoch }));
   } catch {
     return { ok: false, status: 0, error: "Could not open the saved credential." };
   }
@@ -1555,7 +1589,7 @@ handle("github", async (operation, args, slot) => {
       await recordHistory(user, operation, args, JSON.parse(body)).catch(() => {});
     }
     if (user && !credential.signal.aborted && operation === "events" && args.login.toLowerCase() === user.login.toLowerCase()) {
-      await recordEvents(user, slot, via, args, JSON.parse(body), /rel="next"/.test(response.headers.get("link") || ""), sentAt).catch(() => {});
+      await recordEvents(user, slot, `${via}#${credential.epoch}`, args, JSON.parse(body), /rel="next"/.test(response.headers.get("link") || ""), sentAt).catch(() => {});
     }
     return {
       ok: true,
@@ -1598,9 +1632,12 @@ app.on("will-quit", (event) => {
     for (let pass = 0; pass < 20; pass += 1) {
       const notes = notesQueue;
       const cards = cardsQueue;
-      await Promise.allSettled([notes, cards, withHistory(saveHistory), withEvents(saveEvents)]);
+      const saves = await Promise.allSettled([notes, cards, withHistory(saveHistory), withEvents(saveEvents)]);
       await new Promise((resolve) => setTimeout(resolve, 25));
-      if (notes === notesQueue && cards === cardsQueue) break;
+      // A page or traffic read that landed during the saves leaves its store dirty, so go round again,
+      // unless a save just failed: retrying a failing write would only delay the quit.
+      const settled = (!eventDirty && !historyDirty) || saves.some((r) => r.status === "rejected");
+      if (notes === notesQueue && cards === cardsQueue && settled) break;
     }
   })().finally(() => app.quit());
 });

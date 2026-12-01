@@ -163,8 +163,19 @@ function mergeAccount(into, from) {
 // around them.
 function view(account, feedReads) {
   const spans = account?.spans || [];
-  const events = Object.values(account?.events || {});
-  const inSpan = ([a, b]) => events.filter((e) => timeOf(e) >= a && timeOf(e) <= b);
+  // Newest first, each time parsed once. A span's events are then one contiguous run, found by bisection.
+  const events = Object.values(account?.events || {}).map((e) => ({ e, t: timeOf(e) })).sort((x, y) => y.t - x.t);
+  const firstAtOrBefore = (ms) => {
+    let lo = 0;
+    let hi = events.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (events[mid].t > ms) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const inSpan = ([a, b]) => events.slice(firstAtOrBefore(b), firstAtOrBefore(a - 1)).map((x) => x.e);
   const last = spans.at(-1);
   // A failed first page or a capped page with no complete seconds can leave an old span last.
   const connected = last && feedReads.some((ms) => {
@@ -172,7 +183,7 @@ function view(account, feedReads) {
     return last[0] <= end && end <= last[1];
   });
   return {
-    current: connected ? { from: last[0], to: last[1], events: inSpan(last).sort((x, y) => timeOf(y) - timeOf(x)) } : null,
+    current: connected ? { from: last[0], to: last[1], events: inSpan(last) } : null,
     earlier: (connected ? spans.slice(0, -1) : spans).map((s) => ({ from: s[0], to: s[1], count: inSpan(s).length })).reverse(),
     count: events.length,
   };
