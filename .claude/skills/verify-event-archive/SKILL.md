@@ -53,7 +53,7 @@ The focused `view` check uses first-page request times from the current refresh.
 - Feeds with more than two pages or a cap above 4. The rules don't depend on page count, but the bound is a bound.
 - A nonempty later page that skips an event after private visibility changes. The pages themselves do not show the skip.
 
-**Sync commit:** `e1026899cc04e77c477dc419750ce4ef071f8e47`. The check was last confirmed to describe the covered code at this commit.
+**Sync commit:** `e053518ea5032dbad8290b155d4f69d85470a5d2`. The check was last confirmed to describe the covered code at this commit.
 
 ## When to run it
 
