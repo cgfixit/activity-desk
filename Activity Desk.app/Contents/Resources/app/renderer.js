@@ -916,10 +916,28 @@ function renderIdentity() {
   $("initials").textContent = (name ? name.split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0]).join("") : u.login.slice(0, 2)).toUpperCase();
 }
 
+// The pull request and calendar summaries rerun hundreds of random regroupings, and they depend only on
+// their inputs, which a refresh replaces rather than edits. Each keeps its last result until one of its
+// inputs changes, so a scope change or a card click does not repeat them.
+const memoized = new Map();
+function memo(name, keys, compute) {
+  const hit = memoized.get(name);
+  if (hit && hit.keys.length === keys.length && hit.keys.every((k, i) => Object.is(k, keys[i]))) return hit.value;
+  const value = compute();
+  memoized.set(name, { keys, value });
+  return value;
+}
+
+// One formatter per render for row times, instead of one per row. Made at render time, not once, so a
+// time zone change shows on the next render.
+const rowClock = () => new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+
 function summarizeCurrentEvents() {
-  const options = { lastSeen: state.lastSeen };
-  if (Array.isArray(state.liveEventIds)) options.liveIds = state.liveEventIds;
-  return I.summarizeEvents(state.events, options);
+  return memo("events", [state.events, state.liveEventIds, state.lastSeen], () => {
+    const options = { lastSeen: state.lastSeen };
+    if (Array.isArray(state.liveEventIds)) options.liveIds = state.liveEventIds;
+    return I.summarizeEvents(state.events, options);
+  });
 }
 
 function computed() {
@@ -928,19 +946,20 @@ function computed() {
   const notes = state.notifications ? I.summarizeNotifications(state.notifications) : null;
   const rhythm = state.contributions ? I.summarizeRhythm(state.contributions) : null;
   const sessions = I.summarizeSessions(state.events, state.user && state.user.login);
-  const prPatterns = I.summarizePrPatterns(state.prInfo, state.refreshedAt);
-  const trajectory = state.contributions ? I.summarizeTrajectory(state.contributions) : null;
-  const follow = I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt);
-  const review = I.summarizeReviewFlow(state.prInfo, state.user && state.user.login);
+  const login = state.user && state.user.login;
+  const prPatterns = memo("prPatterns", [state.prInfo, state.refreshedAt, login], () => I.summarizePrPatterns(state.prInfo, state.refreshedAt, login));
+  const trajectory = state.contributions ? memo("trajectory", [state.contributions], () => I.summarizeTrajectory(state.contributions)) : null;
+  const follow = memo("follow", [state.events, state.prInfo, state.refreshedAt], () => I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt));
+  const review = memo("review", [state.prInfo, login], () => I.summarizeReviewFlow(state.prInfo, login));
   const a = state.prLookup.authored;
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
-  const collab = I.summarizeCollaboration(state.prInfo, state.reviewed?.info, state.user && state.user.login, { complete });
+  const collab = memo("collab", [state.prInfo, state.reviewed?.info, login, complete], () => I.summarizeCollaboration(state.prInfo, state.reviewed?.info, login, { complete }));
   // Outcome findings cover the pull requests the authored search returned, so they wait for it.
-  const outcomes = a ? I.summarizeOutcomes(state.prInfo, state.user && state.user.login, state.refreshedAt) : null;
+  const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
   const requests = state.requests ? I.summarizeReviewRequests(state.requests.search, state.user && state.user.login, state.refreshedAt) : null;
   const waiting = I.summarizeWaiting({ requests, conversations: state.conversations, prInfo: a ? state.prInfo : null, login: state.user && state.user.login, now: state.refreshedAt });
   // One chance budget across every check on the page, which findings and suggestions both use.
-  const chance = I.chanceBudget({ prs: prPatterns, outcomes, trajectory });
+  const chance = memo("chance", [prPatterns, outcomes, trajectory], () => I.chanceBudget({ prs: prPatterns, outcomes, trajectory }));
   // Public search records carry no branch names, so a branch cannot be matched to its pull request there,
   // and every branch would read as having none.
   const observations = [...I.deriveObservations({ rhythm, sessions, prs: prPatterns, trajectory, follow: state.public ? null : follow, review, outcomes, chance }), ...collab.findings];
@@ -979,15 +998,16 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   const repo = state.suggestScope;
   if (!repo || !repos.some((r) => r.repo === repo)) return null;
   const a = state.prLookup.authored;
-  const prInfo = I.scopePullRequests(state.prInfo, repo);
-  const prPatterns = I.summarizePrPatterns(prInfo, state.refreshedAt);
-  const review = I.summarizeReviewFlow(prInfo, login);
-  const reviewed = state.reviewed ? I.scopePullRequests(state.reviewed.info, repo) : null;
+  // Scoped the same way, keyed by the repository, so the summaries below can reuse their results.
+  const prInfo = memo("scoped:prInfo", [state.prInfo, repo], () => I.scopePullRequests(state.prInfo, repo));
+  const prPatterns = memo("scoped:prPatterns", [prInfo, state.refreshedAt, login], () => I.summarizePrPatterns(prInfo, state.refreshedAt, login));
+  const review = memo("scoped:review", [prInfo, login], () => I.summarizeReviewFlow(prInfo, login));
+  const reviewed = state.reviewed ? memo("scoped:reviewed", [state.reviewed.info, repo], () => I.scopePullRequests(state.reviewed.info, repo)) : null;
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
-  const collab = I.summarizeCollaboration(prInfo, reviewed, login, { complete });
-  const outcomes = a ? I.summarizeOutcomes(prInfo, login, state.refreshedAt) : null;
+  const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
+  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
-  const chance = I.chanceBudget({ prs: prPatterns, outcomes });
+  const chance = memo("scoped:chance", [prPatterns, outcomes], () => I.chanceBudget({ prs: prPatterns, outcomes }));
   const result = I.deriveSuggestions({
     login, now: state.refreshedAt, scope: repo,
     ev: eventsLoaded ? ev : null, sessions: eventsLoaded ? sessions : null,
@@ -1172,8 +1192,10 @@ function renderConversations() {
   const repos = [...new Set(conv.items.map((c) => c.thread.repo))].sort();
   if (state.repo && !repos.includes(state.repo)) repos.unshift(state.repo);
   $("repo-filter").innerHTML = `<option value="">All repositories</option>${repos.map((r) => `<option value="${esc(r)}"${r === state.repo ? " selected" : ""}>${esc(shortRepo(r))}</option>`).join("")}`;
-  $("chips").innerHTML = CONVERSATION_CHIPS.map(([k, label]) =>
-    `<button class="chip" role="tab" type="button" data-filter="${k}" aria-selected="${state.conversationFilter === k}">${esc(label)}<span class="n">${I.filterConversations(conv.items, k, state.repo, "").length}</span></button>`).join("");
+  // Chip counts ignore the search box, so typing does not recount them.
+  const counts = memo("conversation-chips", [conv.items, state.repo], () => CONVERSATION_CHIPS.map(([k]) => I.filterConversations(conv.items, k, state.repo, "").length));
+  $("chips").innerHTML = CONVERSATION_CHIPS.map(([k, label], i) =>
+    `<button class="chip" role="tab" type="button" data-filter="${k}" aria-selected="${state.conversationFilter === k}">${esc(label)}<span class="n">${counts[i]}</span></button>`).join("");
 
   const list = I.filterConversations(conv.items, state.conversationFilter, state.repo, state.query);
   const lastSeen = state.lastSeen ? Date.parse(state.lastSeen) : null;
@@ -1183,6 +1205,7 @@ function renderConversations() {
     return;
   }
   const groups = Map.groupBy(list, (c) => localDayKey(new Date(c.at)));
+  const clock = rowClock();
   $("stream").innerHTML = [...groups.entries()].map(([key, rows]) => `
     <div class="day"><div class="day-head">${esc(dayHeading(key))} · ${rows.length}</div><div class="rows">${rows.map((c) => {
       const when = new Date(c.at);
@@ -1200,7 +1223,7 @@ function renderConversations() {
       const key = `c:${th.repo}#${th.number}:${c.kind}:${c.at}:${c.author}`;
       if (!conversationTexts.has(c)) conversationTexts.set(c, I.textInfo(CONVERSATION_LABELS[c.kind], c.body));
       return `<div class="row${fresh ? " fresh" : ""}">
-        <span class="time">${esc(when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}</span>
+        <span class="time">${esc(clock.format(when))}</span>
         <span class="glyph" title="${esc(CONVERSATION_LABELS[c.kind])}">${esc(CONVERSATION_GLYPHS[c.kind])}</span>
         <div class="what"><div class="title">${esc(`${c.author} ${action} #${th.number} ${th.title}`)}</div>
           ${textBlock(key, conversationTexts.get(c), c.bot)}
@@ -1255,6 +1278,7 @@ function renderStream(ev = summarizeCurrentEvents()) {
   const lastSeen = state.lastSeen ? new Date(state.lastSeen).getTime() : null;
   const shown = list.slice(0, state.streamLimit);
   const groups = Map.groupBy(shown, (e) => localDayKey(new Date(e.created_at)));
+  const clock = rowClock();
   const hidden = list.length - shown.length;
   if (!list.length) {
     $("stream").innerHTML = `<div class="empty">No events match these filters.</div>`;
@@ -1275,12 +1299,13 @@ function renderStream(ev = summarizeCurrentEvents()) {
         if (info) {
           const st = info.merged ? "merged" : info.state === "OPEN" ? "open" : "closed";
           tags.push(`<span class="tag ${st}">${st}</span>`);
-          tags.push(`<span class="tag">+${fmt(info.additions)} −${fmt(info.deletions)}</span>`);
-          if (info.merged && !info.reviews) tags.push(`<span class="tag">no review</span>`);
+          // Public search records know neither size nor reviews, so those tags appear only when known.
+          if (Number.isFinite(info.additions) && Number.isFinite(info.deletions)) tags.push(`<span class="tag">+${fmt(info.additions)} −${fmt(info.deletions)}</span>`);
+          if (info.merged && info.reviews === 0) tags.push(`<span class="tag">no review</span>`);
         }
         const branch = I.branchOf(e);
         return `<div class="row${fresh ? " fresh" : ""}">
-          <span class="time">${esc(when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}</span>
+          <span class="time">${esc(clock.format(when))}</span>
           <span class="glyph" title="${esc(I.eventLabel(e.type))}">${esc(GLYPHS[e.type] || "•")}</span>
           <div class="what"><div class="title">${esc(I.describeEvent(e, state.prInfo))}</div>
             ${textBlock(`e:${e.id}`, I.eventText(e, index), agent)}
@@ -1590,7 +1615,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
 }
 
 // Whether a chance check passed the page's shared bar; without a budget, 5% alone.
-const beyond = (chance, key, p) => (chance ? Boolean(chance.cleared[key]) : p != null && p < 0.05);
+const beyond = I.passes;
 
 // How many chance checks ran on the page and how many passed the shared bar, in one line.
 function chanceNoteLine(chance) {
@@ -1605,14 +1630,14 @@ function chanceSummary(p, chance) {
   const out = [];
   if (p.agentGapP != null) {
     out.push(beyond(chance, "agent-gap", p.agentGapP)
-      ? `Agent-branch merge times differ from the rest beyond chance: random regroupings match the gap ${p.agentGapP < 0.01 ? "under 1%" : pct(p.agentGapP)} of the time.`
-      : `Agent-branch merge times: random regroupings match the gap ${pct(p.agentGapP)} of the time, so treat it as unconfirmed.`);
+      ? `Agent-branch merge times differ from the rest beyond chance: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time.`
+      : `Agent-branch merge times: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time, so treat it as unconfirmed.`);
   }
   if (p.agentReviewP != null && p.agent.unreviewed !== p.other.unreviewed) {
-    out.push(`The gap in zero-review merges between agent branches and the rest ${beyond(chance, "agent-review", p.agentReviewP) ? "is beyond chance" : "is within chance"} (random regroupings match it ${p.agentReviewP < 0.01 ? "under 1%" : pct(p.agentReviewP)} of the time).`);
+    out.push(`The gap in zero-review merges between agent branches and the rest ${beyond(chance, "agent-review", p.agentReviewP) ? "is beyond chance" : "is within chance"} (random regroupings match it ${oftenPct(p.agentReviewP)} of the time).`);
   }
   const c = p.sizeVsTime;
-  if (c) out.push(`Size against time to merge: rank correlation <strong>ρ ${esc(c.rho.toFixed(2))}</strong> across ${fmt(c.n)} merges, ${beyond(chance, "size-time", c.p) ? "beyond chance" : "within chance"} (shuffles match it ${c.p < 0.01 ? "under 1%" : pct(c.p)} of the time).`);
+  if (c) out.push(`Size against time to merge: rank correlation <strong>ρ ${esc(c.rho.toFixed(2))}</strong> across ${fmt(c.n)} merges, ${beyond(chance, "size-time", c.p) ? "beyond chance" : "within chance"} (shuffles match it ${oftenPct(c.p)} of the time).`);
   else if (!p.sizedMerged) out.push(state.public
     ? "Size against time to merge needs a token. GitHub's public search lists pull requests without sizes."
     : `A size correlation needs 8 merges with a known size; none of the ${fmt(p.merged)} loaded merges have one.`);
@@ -1621,7 +1646,7 @@ function chanceSummary(p, chance) {
   return out.join(" ");
 }
 
-const oftenPct = (p) => (p < 0.01 ? "under 1%" : pct(p));
+const oftenPct = I.oftenText;
 
 // Time to merge split at the last commit: work still landing, then finished work waiting.
 function workWaitCard(o, chance) {
@@ -3233,6 +3258,11 @@ document.addEventListener("keydown", (event) => {
 if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
   globalThis.DESK_TEST.archiveNote = archiveNote;
+  globalThis.DESK_TEST.chanceSummary = chanceSummary;
+  globalThis.DESK_TEST.streamHtml = () => {
+    renderStream();
+    return $("stream").innerHTML;
+  };
   globalThis.DESK_TEST.patternsHtml = () => patternInsights(computed());
   globalThis.DESK_TEST.narrowedView = () => {
     const ev = summarizeCurrentEvents();

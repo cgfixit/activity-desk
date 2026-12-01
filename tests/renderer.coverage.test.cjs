@@ -106,6 +106,23 @@ test("a narrowed token shows 0 live private events, the saved count, and the acc
   assert.match(view.card, /Events outside that visibility/);
 });
 
+test("public search records in Stream show no size or review tags, since search returns neither", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const I = require(path.join(app, "insights.js"));
+  // A merged pull request as the public search shapes it: no size, no review count.
+  const pr = I.normalizeSearchPullRequest({ repo: "me/app", number: 7, title: "Add thing", state: "closed", createdAt: "2026-11-20T00:00:00Z",
+    mergedAt: "2026-11-21T00:00:00Z", closedAt: "2026-11-21T00:00:00Z", author: "me", authorType: "User" });
+  assert.deepEqual([pr.reviews, pr.additions], [null, null]);
+  const event = { id: "1", type: "PullRequestEvent", public: true, created_at: "2026-11-21T00:00:00Z", repo: { name: "me/app" },
+    payload: { action: "closed", number: 7, pull_request: { number: 7 } } };
+  desk.setState({ public: true, user: { login: "me", id: 1 }, events: [event], liveEventIds: ["1"], prInfo: { [I.prKey("me/app", 7)]: pr }, errors: {} });
+  const html = desk.streamHtml();
+  assert.match(html, /tag merged/);
+  assert.doesNotMatch(html, /no review/);
+  assert.doesNotMatch(html, /\+—/);
+});
+
 test("public search merges are not drawn as reviewed, empty, or non-agent", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));

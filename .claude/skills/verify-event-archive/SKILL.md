@@ -41,7 +41,7 @@ Why this tool: JavaScript has no verifier that runs on this code. A bounded enum
 | Covered code | What the model assumes about it |
 | --- | --- |
 | `archive.js`: `pageCoverage`, `recordPage`, `addSpan`, `prune`, `cleanEvent` | Called as the model calls them. An empty continuation page is not the feed running out. Saved rows keep the `public` flag the fixture sent. |
-| `main.js`: `recordEvents` | Keys runs by the token the window asked for (`slot`, or `"any"`), passes the token that answered as `via`, and sends the request time as `readAt`. The model mirrors this. If that wiring changes, update `apply()` in the check to match. |
+| `main.js`: `recordEvents` | Keys runs by the token the window asked for (`slot`, or `"any"`), passes the token that answered as `via`, and sends the request time as `readAt`. The model mirrors this. `via` also carries `tokenEpoch`, the count of saved-token changes when the read took its tokens, so a token replaced in the same slot between pages does not continue the old token's run. The model's tokens never change, so `tests/main.test.cjs` checks that case ("a token replaced between feed pages…"). If that wiring changes, update `apply()` in the check to match. |
 | `renderer.js`: `loadEvents` | Asks for pages 1, 2, 3 in order and stops at the first failure. |
 
 The focused `view` check uses first-page request times from the current refresh. It covers a failed read, the second boundary, disjoint reads and two tokens. It rejects a mutation that accepts a disconnected span. A focused narrowing check reads the same history twice: once the token loses private visibility before page 2, and once it does not. The saved-events IPC check in `tests/main.test.cjs` exercises the same selection through the main process, including an empty HTTP 200 page 2 after a next link.
@@ -53,13 +53,13 @@ The focused `view` check uses first-page request times from the current refresh.
 - Feeds with more than two pages or a cap above 4. The rules don't depend on page count, but the bound is a bound.
 - A nonempty later page that skips an event after private visibility changes. The pages themselves do not show the skip.
 
-**Sync commit:** `e1026899cc04e77c477dc419750ce4ef071f8e47`. The check was last confirmed to describe the covered code at this commit.
+**Sync commit:** `e053518ea5032dbad8290b155d4f69d85470a5d2`. The check was last confirmed to describe the covered code at this commit.
 
 ## When to run it
 
 Run it when a diff touches any of these:
 - `archive.js`;
-- `recordEvents`, `eventRuns`, `sentAt`, or the `event-archive` handlers in `main.js`;
+- `recordEvents`, `eventRuns`, `tokenEpoch`, `sentAt`, or the `event-archive` handlers in `main.js`;
 - `loadEvents` or `loadAllEvents` in `renderer.js`.
 
 To see what changed in covered code since the sync commit:
