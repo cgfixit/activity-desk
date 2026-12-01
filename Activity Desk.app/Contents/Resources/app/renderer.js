@@ -928,7 +928,7 @@ function computed() {
   const notes = state.notifications ? I.summarizeNotifications(state.notifications) : null;
   const rhythm = state.contributions ? I.summarizeRhythm(state.contributions) : null;
   const sessions = I.summarizeSessions(state.events, state.user && state.user.login);
-  const prPatterns = I.summarizePrPatterns(state.prInfo, state.refreshedAt);
+  const prPatterns = I.summarizePrPatterns(state.prInfo, state.refreshedAt, state.user && state.user.login);
   const trajectory = state.contributions ? I.summarizeTrajectory(state.contributions) : null;
   const follow = I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt);
   const review = I.summarizeReviewFlow(state.prInfo, state.user && state.user.login);
@@ -980,7 +980,7 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   if (!repo || !repos.some((r) => r.repo === repo)) return null;
   const a = state.prLookup.authored;
   const prInfo = I.scopePullRequests(state.prInfo, repo);
-  const prPatterns = I.summarizePrPatterns(prInfo, state.refreshedAt);
+  const prPatterns = I.summarizePrPatterns(prInfo, state.refreshedAt, login);
   const review = I.summarizeReviewFlow(prInfo, login);
   const reviewed = state.reviewed ? I.scopePullRequests(state.reviewed.info, repo) : null;
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
@@ -1275,8 +1275,9 @@ function renderStream(ev = summarizeCurrentEvents()) {
         if (info) {
           const st = info.merged ? "merged" : info.state === "OPEN" ? "open" : "closed";
           tags.push(`<span class="tag ${st}">${st}</span>`);
-          tags.push(`<span class="tag">+${fmt(info.additions)} −${fmt(info.deletions)}</span>`);
-          if (info.merged && !info.reviews) tags.push(`<span class="tag">no review</span>`);
+          // Public search records know neither size nor reviews, so those tags appear only when known.
+          if (Number.isFinite(info.additions) && Number.isFinite(info.deletions)) tags.push(`<span class="tag">+${fmt(info.additions)} −${fmt(info.deletions)}</span>`);
+          if (info.merged && info.reviews === 0) tags.push(`<span class="tag">no review</span>`);
         }
         const branch = I.branchOf(e);
         return `<div class="row${fresh ? " fresh" : ""}">
@@ -1558,7 +1559,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
       ${stats([["Merged lines with no review", prPatterns.mergedLines ? pct(prPatterns.unreviewedLines / prPatterns.mergedLines) : "—"], ["Open over two weeks", prPatterns.open ? `${fmt(prPatterns.stale)} / ${fmt(prPatterns.open)}` : "—"], ["Oldest open", prPatterns.oldestOpen ? `${fmt(Math.floor(prPatterns.oldestOpen.days))} d` : "—"]])}
       <table class="compare"><caption class="note">Loaded merges by group</caption>
         <thead><tr><th scope="col">Group</th><th scope="col">Merged</th><th scope="col">Median to merge</th><th scope="col">Slowest quarter over</th><th scope="col">Zero reviews</th><th scope="col">Median lines</th></tr></thead>
-        <tbody>${groups.map(([name, g]) => `<tr><th scope="row">${esc(name)}</th><td>${fmt(g.count)}</td><td>${esc(hoursLabel(g.medianHours))}</td><td>${g.p75Hours != null ? esc(hoursLabel(g.p75Hours)) : "—"}</td><td>${fmt(g.unreviewed)} / ${fmt(g.count)}</td><td>${fmt(Math.round(g.medianSize))}</td></tr>`).join("")}</tbody></table>
+        <tbody>${groups.map(([name, g]) => `<tr><th scope="row">${esc(name)}</th><td>${fmt(g.count)}</td><td>${esc(hoursLabel(g.medianHours))}</td><td>${g.p75Hours != null ? esc(hoursLabel(g.p75Hours)) : "—"}</td><td>${g.reviewedKnown ? `${fmt(g.unreviewed)} / ${fmt(g.reviewedKnown)}` : "—"}</td><td>${g.medianSize != null ? fmt(Math.round(g.medianSize)) : "—"}</td></tr>`).join("")}</tbody></table>
       <p class="note">${chanceSummary(prPatterns, chance)}</p>
       <p class="note">Agent branches are matched by prefix such as <code>claude/</code> or <code>codex/</code>. Size halves appear with six or more merges, the slowest quarter with four in a group, and the size correlation with eight. Chance checks deal the same merges out at random 999 times, and every check on the page shares one bar (see What stands out), so small groups rarely pass.</p>`
     : `<p class="note">${pr.total ? "No merged pull requests in the loaded details." : "No pull request details are loaded."}</p>`;
@@ -1586,7 +1587,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
 }
 
 // Whether a chance check passed the page's shared bar; without a budget, 5% alone.
-const beyond = (chance, key, p) => (chance ? Boolean(chance.cleared[key]) : p != null && p < 0.05);
+const beyond = I.passes;
 
 // How many chance checks ran on the page and how many passed the shared bar, in one line.
 function chanceNoteLine(chance) {
@@ -1601,19 +1602,19 @@ function chanceSummary(p, chance) {
   const out = [];
   if (p.agentGapP != null) {
     out.push(beyond(chance, "agent-gap", p.agentGapP)
-      ? `Agent-branch merge times differ from the rest beyond chance: random regroupings match the gap ${p.agentGapP < 0.01 ? "under 1%" : pct(p.agentGapP)} of the time.`
-      : `Agent-branch merge times: random regroupings match the gap ${pct(p.agentGapP)} of the time, so treat it as unconfirmed.`);
+      ? `Agent-branch merge times differ from the rest beyond chance: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time.`
+      : `Agent-branch merge times: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time, so treat it as unconfirmed.`);
   }
   if (p.agentReviewP != null && p.agent.unreviewed !== p.other.unreviewed) {
-    out.push(`The gap in zero-review merges between agent branches and the rest ${beyond(chance, "agent-review", p.agentReviewP) ? "is beyond chance" : "is within chance"} (random regroupings match it ${p.agentReviewP < 0.01 ? "under 1%" : pct(p.agentReviewP)} of the time).`);
+    out.push(`The gap in zero-review merges between agent branches and the rest ${beyond(chance, "agent-review", p.agentReviewP) ? "is beyond chance" : "is within chance"} (random regroupings match it ${oftenPct(p.agentReviewP)} of the time).`);
   }
   const c = p.sizeVsTime;
-  if (c) out.push(`Size against time to merge: rank correlation <strong>ρ ${esc(c.rho.toFixed(2))}</strong> across ${fmt(c.n)} merges, ${beyond(chance, "size-time", c.p) ? "beyond chance" : "within chance"} (shuffles match it ${c.p < 0.01 ? "under 1%" : pct(c.p)} of the time).`);
-  else out.push(`A size correlation needs 8 timed merges; ${fmt(p.merged)} ${p.merged === 1 ? "is" : "are"} loaded.`);
+  if (c) out.push(`Size against time to merge: rank correlation <strong>ρ ${esc(c.rho.toFixed(2))}</strong> across ${fmt(c.n)} merges, ${beyond(chance, "size-time", c.p) ? "beyond chance" : "within chance"} (shuffles match it ${oftenPct(c.p)} of the time).`);
+  else out.push(`A size correlation needs 8 timed merges with known size; ${fmt(p.timedSized)} ${p.timedSized === 1 ? "is" : "are"} loaded.`);
   return out.join(" ");
 }
 
-const oftenPct = (p) => (p < 0.01 ? "under 1%" : pct(p));
+const oftenPct = I.oftenText;
 
 // Time to merge split at the last commit: work still landing, then finished work waiting.
 function workWaitCard(o, chance) {
@@ -3225,6 +3226,11 @@ document.addEventListener("keydown", (event) => {
 if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
   globalThis.DESK_TEST.archiveNote = archiveNote;
+  globalThis.DESK_TEST.chanceSummary = chanceSummary;
+  globalThis.DESK_TEST.streamHtml = () => {
+    renderStream();
+    return $("stream").innerHTML;
+  };
   globalThis.DESK_TEST.narrowedView = () => {
     const ev = summarizeCurrentEvents();
     return {

@@ -104,3 +104,25 @@ test("a narrowed token shows 0 live private events, the saved count, and the acc
   assert.doesNotMatch(view.card, /Read without a gap/);
   assert.match(view.card, /Events outside that visibility/);
 });
+
+test("public search records show unknown size and reviews as unknown, not as zero", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const I = require(path.join(app, "insights.js"));
+  // A merged pull request as the public search shapes it: no size, no review count.
+  const pr = I.normalizeSearchPullRequest({ repo: "me/app", number: 7, title: "Add thing", state: "closed", createdAt: "2026-11-20T00:00:00Z",
+    mergedAt: "2026-11-21T00:00:00Z", closedAt: "2026-11-21T00:00:00Z", author: "me", authorType: "User" });
+  assert.deepEqual([pr.reviews, pr.additions], [null, null]);
+  const event = { id: "1", type: "PullRequestEvent", public: true, created_at: "2026-11-21T00:00:00Z", repo: { name: "me/app" },
+    payload: { action: "closed", number: 7, pull_request: { number: 7 } } };
+  desk.setState({ public: true, user: { login: "me", id: 1 }, events: [event], liveEventIds: ["1"], prInfo: { [I.prKey("me/app", 7)]: pr }, errors: {} });
+  const html = desk.streamHtml();
+  assert.match(html, /tag merged/);
+  assert.doesNotMatch(html, /no review/);
+  assert.doesNotMatch(html, /\+—/);
+
+  const records = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [I.prKey("me/app", i + 1), { ...pr, number: i + 1 }]));
+  const patterns = I.summarizePrPatterns(records, "2026-12-01T00:00:00Z", "me");
+  assert.deepEqual([patterns.other.reviewedKnown, patterns.other.medianSize, patterns.timedSized], [0, null, 0]);
+  assert.match(desk.chanceSummary(patterns, null), /needs 8 timed merges with known size; 0 are loaded/);
+});

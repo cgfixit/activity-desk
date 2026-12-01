@@ -114,6 +114,9 @@ function quantile(values, q) {
 // A fixed seed, so a check gives the same answer on every refresh of the same data.
 const CHANCE_SHUFFLES = 999;
 const CHANCE_P = 0.05;
+// How often random regroupings matched a result, as the page words it everywhere. Anything below 1%
+// reads "under 1%", rather than rounding 0.5% to 0.9% up to "1%".
+const oftenText = (p) => (p == null || !Number.isFinite(p) ? "—" : p < 0.01 ? "under 1%" : `${Math.round(p * 100)}%`);
 function seededRandom() {
   let seed = 1;
   return () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
@@ -187,7 +190,7 @@ function rankCorrelation(x, y) {
 // the verdict of the page's shared chance budget when there is one; without it, p is held to 5%.
 function chanceNote(p, lead, thing, clear = p != null && p < CHANCE_P) {
   if (p == null) return "";
-  const often = share(p) === "0%" ? "under 1%" : share(p);
+  const often = oftenText(p);
   if (clear) return ` ${lead} match ${thing} ${often === "under 1%" ? often : `only ${often}`} of the time.`;
   return p < CHANCE_P
     ? ` ${lead} match ${thing} only ${often} of the time, which does not clear the bar shared by every chance check on this page.`
@@ -662,7 +665,17 @@ function summarizeSessions(events, login) {
 
 // Comparisons inside the loaded pull requests: agent branches against the rest, larger against smaller.
 const CORRELATION_MIN_MERGES = 8;
-function summarizePrPatterns(prInfo, now) {
+// Open pull requests the given login opened, oldest first, with their age in days. The stale-PR finding,
+// suggestion, and metric all count from this, so none of them counts someone else's pull request.
+function ownOpenPrs(prInfo, me, nowTime) {
+  if (!me) return [];
+  return Object.values(prInfo || {}).filter((pr) => pr?.title && pr.state === "OPEN" && String(pr.author || "").toLowerCase() === me)
+    .map((pr) => ({ repo: pr.repo, number: pr.number, draft: Boolean(pr.isDraft), days: ageDays(nowTime, pr.createdAt) }))
+    .filter((r) => Number.isFinite(r.days) && r.days >= 0)
+    .sort((a, b) => b.days - a.days);
+}
+
+function summarizePrPatterns(prInfo, now, login) {
   const rows = Object.values(prInfo || {}).filter((pr) => pr?.title);
   const size = (pr) => (pr.additions || 0) + (pr.deletions || 0);
   const toMerge = (pr) => (Date.parse(pr.mergedAt) - Date.parse(pr.createdAt)) / 36e5;
@@ -672,6 +685,7 @@ function summarizePrPatterns(prInfo, now) {
     medianHours: median(timedHours(list)),
     p75Hours: list.length >= 4 ? quantile(timedHours(list), 0.75) : null,
     unreviewed: list.filter((pr) => pr.reviews === 0).length,
+    reviewedKnown: list.filter(reviewsKnown).length,
     medianSize: median(list.filter(sized).map(size)),
     agent: list.filter((pr) => agentFromBranch(pr.headRef)).length,
   });
@@ -722,10 +736,17 @@ function summarizePrPatterns(prInfo, now) {
     unreviewedLines: sum(mergedSized.filter((pr) => pr.reviews === 0).map(size)),
     // How many merges know their size and their reviews. Public search records know neither.
     sizedMerged: mergedSized.length,
+    timedSized: timed.filter(sized).length,
     reviewedKnown: merged.filter(reviewsKnown).length,
     open: open.length,
     oldestOpen: open[0] || null,
     stale: open.filter((pr) => pr.days >= STALE_PR_DAYS).length,
+    // The same for pull requests the user opened, when the login is known. Loaded pull requests also
+    // include other people's, from the feed and from reviews.
+    mine: login ? (() => {
+      const stale = ownOpenPrs(prInfo, String(login).toLowerCase(), nowTime).filter((pr) => pr.days >= STALE_PR_DAYS);
+      return { stale: stale.length, oldest: stale[0] || null };
+    })() : null,
   };
 }
 
@@ -1451,9 +1472,10 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
         `Across ${plural(c.n, "timed merge")}, ranked by lines changed and by time to merge.${correlationText(c, true)}`, c.rho > 0 ? "larger-slower" : "", true);
     }
     // With enough merges of the user's own, open pull requests are judged against those instead.
-    if (prs.stale && !outcomes?.baseline) {
-      const o = prs.oldestOpen;
-      add("warn", PRS, `${plural(prs.stale, "loaded open PR")} older than two weeks`,
+    const stale = prs.mine ? prs.mine.stale : prs.stale;
+    if (stale && !outcomes?.baseline) {
+      const o = prs.mine ? prs.mine.oldest : prs.oldestOpen;
+      add("warn", PRS, prs.mine ? `${plural(stale, "open PR")} you opened ${stale === 1 ? "is" : "are"} older than two weeks` : `${plural(stale, "loaded open PR")} older than two weeks`,
         `Oldest is ${o.repo} #${o.number}, opened ${plural(Math.floor(o.days), "day")} ago.`, "open-too-long");
     }
   }
@@ -1580,7 +1602,6 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
 }
 
 const formatCount = (x) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
-const oftenText = (p) => (share(p) === "0%" ? "under 1%" : share(p));
 // The follow-up comparisons that stand apart, higher side first, or a plain statement that none does.
 function reworkStandout(rework) {
   const pair = (g) => {
@@ -1950,10 +1971,7 @@ const SUGGESTION_RULES = [
           act,
         };
       }
-      const stale = Object.values(prInfo).filter((pr) => pr?.title && pr.state === "OPEN" && me && String(pr.author || "").toLowerCase() === me)
-        .map((pr) => ({ repo: pr.repo, number: pr.number, draft: Boolean(pr.isDraft), days: ageDays(nowTime, pr.createdAt) }))
-        .filter((r) => r.days >= SUGGEST_STALE_DAYS)
-        .sort((a, b) => b.days - a.days);
+      const stale = ownOpenPrs(prInfo, me, nowTime).filter((r) => r.days >= SUGGEST_STALE_DAYS);
       if (!stale.length || (stale.length < 2 && stale[0].days < 30)) return null;
       const o = stale[0];
       return {
@@ -2280,7 +2298,7 @@ const SUGGESTION_METRICS = {
   "smaller-prs": ({ prPatterns: p }) => p && p.merged >= SUGGEST_MIN_MERGES && p.all.medianSize != null && { label: "Median lines per merge", value: p.all.medianSize, unit: "lines" },
   "settle-stale-prs": ({ outcomes: o, prPatterns: p }) => (o?.baseline
     ? { label: "Open pull requests past your usual merge time", value: o.overdue.length, unit: "count" }
-    : p && { label: "Open pull requests older than two weeks", value: p.stale, unit: "count" }),
+    : p && { label: "Open pull requests you opened, older than two weeks", value: p.mine ? p.mine.stale : p.stale, unit: "count" }),
   "branches-without-prs": ({ follow: f }) => f && f.settled >= 4 && { label: "Branches without a pull request", value: f.withoutPr.length, unit: "count" },
   "answer-direct-asks": ({ notes: n, now }) => n && { label: `Unread notifications naming you, older than ${SUGGEST_WAITING_DAYS} days`,
     value: n.direct.filter((d) => ageDays(now == null ? Date.now() : new Date(now).getTime(), d.at) > SUGGEST_WAITING_DAYS).length, unit: "count" },
@@ -3402,6 +3420,8 @@ function summarizeContributionHistory(byYear, todayKey, createdAt) {
 }
 
 const api = {
+  passes,
+  oftenText,
   eventLabel,
   repoName,
   branchOf,

@@ -896,3 +896,27 @@ test("Dependabot and community-profile cards read only what loaded and say why a
   for (const id of community.reading.concat(fix.reading)) assert.match(insights.READING[id].url, /^https:\/\/docs\.github\.com\//);
   assert.equal(insights.deriveSuggestions({ publicView: true }).checked.find((c) => c.id === "fix-dependabot-alerts").detail, "Needs a token. Dependabot alerts are never public.");
 });
+
+test("stale pull request finding, suggestion, and metric count only pull requests the user opened", () => {
+  const now = "2026-12-01T00:00:00Z";
+  const pr = (n, author, days) => [`org/lib#${n}`, { title: "Change", repo: "org/lib", number: n, state: "OPEN", author, createdAt: new Date(Date.parse(now) - days * 864e5).toISOString() }];
+  // Two of the user's own, and three older ones by other people that the feed or reviews loaded.
+  const prInfo = Object.fromEntries([pr(1, "me", 45), pr(2, "me", 20), pr(10, "alice", 90), pr(11, "bob", 70), pr(12, "carol", 60)]);
+  const prs = insights.summarizePrPatterns(prInfo, now, "me");
+  assert.deepEqual(prs.mine, { stale: 2, oldest: { repo: "org/lib", number: 1, draft: false, days: 45 } });
+  assert.equal(prs.stale, 5, "the Patterns table still counts every loaded pull request");
+  const finding = insights.deriveObservations({ prs }).find((f) => f.id === "open-too-long");
+  assert.equal(finding.title, "2 open PRs you opened are older than two weeks");
+  assert.equal(finding.detail, "Oldest is org/lib #1, opened 45 days ago.");
+  const suggestions = insights.deriveSuggestions({ login: "me", now, prInfo, prPatterns: prs });
+  const card = suggestions.items.find((c) => c.id === "settle-stale-prs");
+  assert.equal(card.metric.value, 2);
+  assert.match(card.seen, /^2 pull requests you opened have been open more than two weeks\. Oldest: org\/lib #1/);
+});
+
+test("chance wording says under 1% for every result below 1%, in findings and on the page alike", () => {
+  assert.deepEqual([0.004, 0.007, 0.0099, 0.01, 0.3].map(insights.oftenText), ["under 1%", "under 1%", "under 1%", "1%", "30%"]);
+  assert.equal(insights.oftenText(null), "—");
+  assert.equal(insights.passes(null, "any", 0.04), true);
+  assert.equal(insights.passes({ cleared: {} }, "any", 0.001), false, "with a page budget, only the budget decides");
+});
