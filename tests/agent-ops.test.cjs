@@ -63,7 +63,7 @@ test("a commit an agent authored marks the pull request when the branch name doe
     },
   });
   const facts = insights.commitFacts(node(["me", "claude"], { state: "SUCCESS" }));
-  assert.deepEqual(facts, { lastCommitAt: "2026-11-01T10:00:00Z", commitCount: 3, commitAgent: "Claude", checks: "passed", checksBlank: false });
+  assert.deepEqual(facts, { lastCommitAt: "2026-11-01T10:00:00Z", commitCount: 3, commitAgent: "Claude", checks: "passed", checksBlank: false, aiThreads: null });
   assert.equal(insights.commitFacts(node(["me"], { state: "FAILURE" }, false, ["cursoragent"])).commitAgent, "Cursor", "the first commit counts too");
   assert.equal(insights.commitFacts(node(["me", null, "copilot-swe-agent[bot]"], { state: "ERROR" })).checks, "failed");
   assert.equal(insights.commitFacts(node(["me"], { state: "EXPECTED" })).checks, "pending");
@@ -252,6 +252,55 @@ test("public view: agent cards that need commits or checks say so, the closed-at
   const pub = insights.deriveSuggestions({ publicView: true, login: "me", now: NOW, agents });
   assert.equal(pub.items.find((c) => c.id === "brief-agents").title, "Brief agents before they start, where their pull requests get closed");
   for (const id of ["work-agent-queue", "auto-merge-agent-work", "review-before-merge"]) assert.equal(pub.checked.find((c) => c.id === id).status, "unavailable", id);
+});
+
+// Review threads as the commit read returns them: [outdated, resolved, login, author type].
+const threadList = (rows, totalCount = rows.length) => ({ totalCount, nodes: rows.map(([isOutdated, isResolved, login = "copilot-pull-request-reviewer", type = "Bot"]) =>
+  ({ isOutdated, isResolved, comments: { nodes: [{ author: { __typename: type, login } }] } })) });
+
+test("AI review threads are sorted into changed, resolved, and open, and a person's thread is left out", () => {
+  const facts = insights.threadFacts(threadList([[true, true], [false, true], [false, false], [false, false, "claude", "User"], [false, false, "coderabbitai", "Bot"]]));
+  assert.deepEqual(facts, { n: 4, outdated: 1, resolved: 1, open: 2, by: { Copilot: 3, CodeRabbit: 1 }, capped: false });
+  assert.equal(insights.threadFacts(threadList([[false, false]], 31)).capped, true);
+  assert.equal(insights.threadFacts(null), null, "unread threads stay unread");
+  const node = { isPrivate: false, pullRequest: { commits: { totalCount: 1, nodes: [{ commit: { committedDate: "2026-11-01T00:00:00Z", statusCheckRollup: null, authors: { nodes: [] } } }] },
+    firstCommit: { nodes: [] }, reviewThreads: threadList([[false, false]]) } };
+  assert.equal(insights.commitFacts(node).aiThreads.open, 1);
+  assert.equal(insights.commitFacts(node, { threadsDenied: true }).aiThreads, null);
+});
+
+test("merges left with an open AI review thread are compared with fully answered ones", () => {
+  const spec = rows(24, (i) => [`claude/t${i}`, "MERGED", { checks: "passed",
+    aiThreads: insights.threadFacts(threadList(i % 3 === 0 ? [[false, false], [true, false]] : [[true, false], [false, true]])) }]);
+  const info = account(spec);
+  // A follow-up fix after each merge left with an open thread.
+  for (const [i] of spec.entries()) {
+    if (i % 3 !== 0 || i > 20) continue;
+    const pr = info[insights.prKey("me/app", i + 1)];
+    info[insights.prKey("me/app", 100 + i)] = { ...pr, number: 100 + i, title: `Fix bug from #${i + 1}`, headRef: `claude/fix-${i}`, aiThreads: null,
+      createdAt: new Date(Date.parse(pr.mergedAt) + 5 * 36e5).toISOString(), mergedAt: new Date(Date.parse(pr.mergedAt) + 7 * 36e5).toISOString(), closedAt: new Date(Date.parse(pr.mergedAt) + 7 * 36e5).toISOString() };
+  }
+  const { outcomes, agents, observations, card } = read(info);
+  const g = outcomes.rework.groups.find((x) => x.key === "ai-threads");
+  assert.deepEqual([g.a.n, g.a.followed, g.b.n, g.b.followed], [8, 7, 16, 0]);
+  assert.deepEqual([agents.threads.merges, agents.threads.n, agents.threads.open, agents.threads.withOpen], [24, 48, 8, 8]);
+  const finding = observations.find((o) => o.id === "ai-threads");
+  assert.equal(finding.title, "Merges with an AI review thread left open were followed by fixes more often");
+  assert.equal(finding.tone, "warn");
+  const c = card("settle-ai-threads");
+  assert.equal(c.tone, "warn");
+  assert.deepEqual(c.reading, ["gh-conversation-resolution"]);
+  assert.match(c.targets[0].text, /^me\/app #\d+ \(Claude\): merged with 1 of 2 AI review threads open$/);
+  assert.match(card("trace-follow-up-fixes").act.map((a) => a[0]).join(" "), /Start with the merges that went in with an AI review thread still open/);
+});
+
+test("the AI review thread card waits for enough threads, stays quiet when they are answered, and needs a token in the public view", () => {
+  const answered = (count) => account(rows(count, (i) => [`claude/t${i}`, "MERGED", { aiThreads: insights.threadFacts(threadList([[true, false], [false, true]])) }]));
+  assert.equal(read(answered(4)).checked("settle-ai-threads").status, "short");
+  assert.equal(read(answered(8)).checked("settle-ai-threads").status, "clear");
+  assert.equal(read(answered(8)).observations.find((o) => o.id === "ai-threads").title, "AI review threads on your merges were mostly settled");
+  assert.equal(read(account(rows(8, (i) => [`claude/t${i}`, "MERGED"]))).checked("settle-ai-threads").status, "unavailable");
+  assert.equal(read(answered(8), { publicView: true }).checked("settle-ai-threads").detail, "Needs a token. Review threads are read with one.");
 });
 
 test("open agent pull requests past your usual merge time are settled from the agent queue card, not a second card", () => {
