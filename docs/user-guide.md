@@ -53,6 +53,8 @@ Patterns recombines the loaded sources, and each card and finding names the sour
 
 ![Review partners for fictional accounts](screenshots/review-partners.png)
 
+![Agent work for a fictional account with both tokens saved: the steps agent pull requests pass through with the weakest marked, the per-agent table, an unknown cx/ prefix pointed out, and the classic token named for the check results it added](screenshots/agent-work.png)
+
 ![What stands out for a fictional account: two of your own open pull requests older than two weeks, with a link to the matching suggestion](screenshots/patterns-stale-own.png)
 
 Under **What stands out**, a note says how many chance checks ran on the page and which passed. Running many checks at 5% each would call something "beyond chance" by luck alone: with ten checks and no real effect anywhere, about two times in five. The checks therefore share one bar using Holm's method: the smallest result must beat 5% divided by the number of checks, the next 5% divided by one fewer, and so on, stopping at the first that fails. That keeps the chance of any false "beyond chance" on the page near 5%. It makes small samples pass less often.
@@ -193,6 +195,10 @@ Pull request suggestions use the pull requests you opened in the last 90 days pl
 
 ![Suggestions for a fictional account](screenshots/suggestions.png)
 
+![The review card for a fictional account that works alone: it asks for a required check, naming the repository where no check ran](screenshots/suggestions-solo-check.png)
+
+![The agent queue card for a fictional account: two open agent pull requests passed their checks and wait on you, and one has a failing check](screenshots/suggestions-agent-queue.png)
+
 ## What the numbers cover
 
 | Source | Coverage |
@@ -263,6 +269,8 @@ GitHub allows 60 requests an hour without a token, counted for your network addr
 
 ![Merge patterns in the public view of a fictional account: review counts and sizes are unknown without a token, so they show as —](screenshots/public-patterns-unknown.png)
 
+![Agent work in the public view of a fictional account: it covers the pull requests whose branch a public event named, and commits, checks, and reviews show as —](screenshots/public-agent-work.png)
+
 Only the username is saved, in a plain file in the app's data folder, so the view reopens next time. **Sign out** removes it. To load the rest, paste a token into **Data & access → Add a token to load everything else**. The public view ends and the dashboard reloads for the account the token belongs to.
 
 ## Reading Data & access
@@ -289,6 +297,8 @@ When nothing applies, it says so.
 **Rate-limit budget** ends with **This refresh**: every request the refresh sent, by read, and the limit each drew on (REST, GraphQL, or, without a token, search). It counts a read retried with the other token twice, because GitHub received both. From the REST requests it estimates how many more refreshes fit before the limit resets. GraphQL limits are charged in points by query size, so the GraphQL bar moves by points, not by requests.
 
 **Agent branch prefixes** lists the prefixes Activity Desk reads as agent work, `claude/`, `codex/`, `cursor/`, `copilot/`, `devin/`, and `jules/`, and takes your own. Write each as `prefix = Name`, separated by commas, for example `cx/ = Codex, bot- = Builder`. A prefix is letters, digits, dots, dashes, or underscores and must end in `/` or `-`, so a short word cannot claim unrelated branches. Up to 12 are kept, and an entry that does not fit is left out with the reason. They are stored on this Mac for the account, apart from the public view's, are never sent anywhere, and Insights and Suggestions recount as soon as you save.
+
+![Agent branch prefixes with cx/ added as Codex, for a fictional account](screenshots/agent-prefixes.png)
 
 ![What to change and what each source covers, for a fictional account](screenshots/data-access.png)
 
