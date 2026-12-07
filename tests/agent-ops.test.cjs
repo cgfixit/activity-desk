@@ -280,3 +280,72 @@ test("large agent pull requests are split in the brief, your own by concern", ()
   assert.match(act([...sized("claude/t", true), ...sized("feature-", false)]), /^Most of the larger half are agent pull requests\. Give each agent task one concern/);
   assert.match(act([...sized("big-", true), ...sized("feature-", false)]), /^Split by concern/);
 });
+
+// One repository from the setup read, with nothing required and no instruction files unless overridden.
+const setupNode = (o = {}) => ({ autoMergeAllowed: false, defaultBranchRef: { refUpdateRule: null, rules: { nodes: [] } },
+  agentsFile: null, claudeFile: null, copilotFile: null, cursorRules: null, ...o });
+
+test("repository setup facts say where a required check comes from, and keep what was refused unread", () => {
+  assert.deepEqual(insights.setupFacts(setupNode()), { autoMerge: false, requiredCheck: "none", copilotReview: false, instructions: [] });
+  const ruleset = insights.setupFacts(setupNode({ autoMergeAllowed: true, defaultBranchRef: { refUpdateRule: null, rules: { nodes: [{ type: "REQUIRED_STATUS_CHECKS" }, { type: "COPILOT_CODE_REVIEW" }] } }, agentsFile: { __typename: "Blob" }, cursorRules: { __typename: "Tree" } }));
+  assert.deepEqual(ruleset, { autoMerge: true, requiredCheck: "ruleset", copilotReview: true, instructions: ["AGENTS.md", ".cursor/rules"] });
+  assert.equal(insights.setupFacts(setupNode({ defaultBranchRef: { refUpdateRule: { requiredStatusCheckContexts: ["test"] }, rules: { nodes: [] } } })).requiredCheck, "protection");
+  // Refused fields stay null: an unread rule or file is never reported as missing.
+  const denied = insights.setupFacts(setupNode({ defaultBranchRef: { refUpdateRule: null, rules: null }, agentsFile: null }), ["defaultBranchRef.rules", "agentsFile"]);
+  assert.deepEqual(denied, { autoMerge: false, requiredCheck: null, copilotReview: null, instructions: null });
+  // A file found is still found when another could not be read.
+  assert.deepEqual(insights.setupFacts(setupNode({ claudeFile: { __typename: "Blob" } }), ["agentsFile"]).instructions, ["CLAUDE.md"]);
+  assert.equal(insights.setupFacts(null), null);
+});
+
+test("setup beside outcomes: a required check merges got past, the missing instructions file, and auto-merge to allow", () => {
+  // Twelve agent merges: six in me/app (three without a passing check), six in me/api with no check at all.
+  const info = {};
+  for (let i = 0; i < 12; i += 1) {
+    const repo = i % 2 ? "me/app" : "me/api";
+    const checks = repo === "me/api" ? "none" : i % 4 === 1 ? "failed" : "passed";
+    info[insights.prKey(repo, i + 1)] = { ...account([[`claude/t${i}`, "MERGED", { checks }]])[insights.prKey("me/app", 1)],
+      repo, number: i + 1, createdAt: at(60 - i), mergedAt: at(60 - i, 30), closedAt: at(60 - i, 30), lastCommitAt: at(60 - i) };
+  }
+  const setup = {
+    "me/app": insights.setupFacts(setupNode({ autoMergeAllowed: true, defaultBranchRef: { refUpdateRule: { requiredStatusCheckContexts: ["test"] }, rules: { nodes: [] } }, claudeFile: { __typename: "Blob" } })),
+    "me/api": insights.setupFacts(setupNode()),
+  };
+  const outcomes = insights.summarizeOutcomes(info, "me", NOW);
+  const agents = insights.summarizeAgentOps(info, "me", NOW, outcomes, setup);
+  const app = agents.setup.rows.find((r) => r.repo === "me/app");
+  assert.deepEqual([app.merges, app.checked, app.unpassed, app.requiredCheck], [6, 6, 3, "protection"]);
+  const prPatterns = insights.summarizePrPatterns(info, NOW, "me");
+  const review = insights.summarizeReviewFlow(info, "me");
+  const chance = insights.chanceBudget({ prs: prPatterns, outcomes, agents });
+  const observations = insights.deriveObservations({ prs: prPatterns, review, outcomes, chance, agents });
+  const finding = observations.find((o) => o.id === "agent-setup");
+  assert.equal(finding.title, "A required check did not hold agent merges in me/app");
+  const s = insights.deriveSuggestions({ login: "me", now: NOW, prPatterns, review, prInfo: info, outcomes, agents, observations, chance });
+  const card = (id) => s.items.find((c) => c.id === id);
+  const gate = card("review-before-merge");
+  assert.match(gate.act[0][0], /^In me\/app, open the branch protection rule on the default branch and turn on "Do not allow bypassing the above settings"/);
+  assert.ok(gate.reading.includes("gh-protected-branches"));
+  assert.equal(gate.targets[0].text, "me/app: a check is required by branch protection, yet 3 agent merges went in without a passing one");
+  assert.match(gate.targets.map((t) => t.text).join("\n"), /me\/api: 6 merges with no check on the last commit, none required on the default branch/);
+  const files = card("write-agent-instructions");
+  assert.deepEqual(files.targets.map((t) => t.text), ["me/api: 6 agent merges, no agent instructions at the root"]);
+  assert.deepEqual(files.reading, ["claude-code-practices", "gh-agent-instructions"]);
+  assert.equal(files.metric.value, 1);
+  assert.match(card("auto-merge-agent-work").act[0][0], /^Auto-merge is not allowed in me\/api: select Allow auto-merge/);
+  // Without the setup read, the cards fall back to their earlier advice and the new card says why it is quiet.
+  const bare = read(info);
+  assert.equal(bare.checked("write-agent-instructions").status, "unavailable");
+  assert.match(bare.card("auto-merge-agent-work").act[0][0], /^Enable auto-merge in these repositories/);
+  assert.ok(!bare.observations.some((o) => o.id === "agent-setup"));
+  // Unread files never count as missing.
+  const unread = { "me/app": setup["me/app"], "me/api": insights.setupFacts(setupNode(), ["agentsFile", "claudeFile", "copilotFile", "cursorRules"]) };
+  const agents2 = insights.summarizeAgentOps(info, "me", NOW, outcomes, unread);
+  const s2 = insights.deriveSuggestions({ login: "me", now: NOW, prPatterns, review, prInfo: info, outcomes, agents: agents2, chance });
+  assert.equal(s2.checked.find((c) => c.id === "write-agent-instructions").status, "clear");
+});
+
+test("public view: the instructions card needs a token", () => {
+  const { checked } = read(account(rows(6, (i) => [`claude/t${i}`, "MERGED"])), { publicView: true });
+  assert.equal(checked("write-agent-instructions").detail, "Needs a token. Repository setup is read with one.");
+});

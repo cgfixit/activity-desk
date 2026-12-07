@@ -1357,7 +1357,7 @@ function bestRateP(nA, nB, k) {
 }
 const testable = (nA, nB, k) => bestRateP(nA, nB, k) < CHANCE_P;
 
-function summarizeAgentOps(prInfo, login, now, outcomes) {
+function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
   const me = String(login || "").toLowerCase();
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
   const mine = Object.values(prInfo || {}).filter((pr) => pr?.title && me && String(pr.author || "").toLowerCase() === me && validTime(pr.createdAt));
@@ -1562,7 +1562,18 @@ function summarizeAgentOps(prInfo, login, now, outcomes) {
     .sort((a, b) => (b.commitCount || 0) - (a.commitCount || 0) || mergedAt(b) - mergedAt(a)).slice(0, 3)
     .map((pr) => ({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), commits: Number.isInteger(pr.commitCount) ? pr.commitCount : null }));
 
+  // Each repository's setup beside the agent merges that went in there. A repository that was not asked
+  // about, or did not load, keeps read: false and null facts.
+  const setupRows = setup ? tally(agentPrs.filter(isMerged)).map(([repo, merges]) => {
+    const here = agentPrs.filter((pr) => isMerged(pr) && pr.repo === repo && checked(pr));
+    const facts = setup[repo] || null;
+    return { repo, merges, checked: here.length, unpassed: here.filter((pr) => pr.checks !== "passed").length,
+      read: Boolean(facts), autoMerge: facts?.autoMerge ?? null, requiredCheck: facts?.requiredCheck ?? null,
+      copilotReview: facts?.copilotReview ?? null, instructions: facts?.instructions ?? null };
+  }) : null;
+
   return {
+    setup: setupRows && { rows: setupRows, read: setupRows.filter((r) => r.read).length },
     opened: mine.length, branchKnown: known.length, branchUnknown: mine.length - known.length,
     merged: mergedKnown.length, operator: total.merged >= AGENT_MIN_MERGES,
     share: mergedKnown.length ? total.merged / mergedKnown.length : null,
@@ -2083,6 +2094,29 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
       add("info", AGENT, `Up to ${agents.peak.count} agent pull requests were open at once`,
         `Reached on ${agents.peak.at}. ${plural(agents.openNow, "agent pull request")} ${agents.openNow === 1 ? "is" : "are"} open now. Each one open is a review waiting on you.`, "agent-fan-out");
     }
+    // The setup of the repositories agents merge into, beside what merged there.
+    const su = agents.setup;
+    if (agents.operator && su?.read) {
+      const rows = su.rows.filter((r) => r.read);
+      const count = (pred) => rows.filter(pred).length;
+      const known = (key) => rows.filter((r) => r[key] != null).length;
+      const parts = [
+        known("requiredCheck") && `${count((r) => r.requiredCheck === "ruleset" || r.requiredCheck === "protection")} of ${known("requiredCheck")} require a check on the default branch`,
+        known("autoMerge") && `${count((r) => r.autoMerge)} of ${known("autoMerge")} allow auto-merge`,
+        known("instructions") && `${count((r) => r.instructions?.length)} of ${known("instructions")} have agent instructions at the root`,
+        known("copilotReview") && `${count((r) => r.copilotReview)} of ${known("copilotReview")} have a ruleset that asks Copilot to review`,
+      ].filter(Boolean);
+      const unread = rows.length < su.rows.length ? ` The setup of ${plural(su.rows.length - rows.length, "other repository", "other repositories")} with agent merges was not read.` : "";
+      // A required check that merges still got past: branch protection lets admins through by default.
+      const bypassed = rows.filter((r) => r.requiredCheck === "protection" && r.unpassed > 0);
+      if (bypassed.length) {
+        const b = bypassed[0];
+        add("warn", AGENT, `A required check did not hold agent merges in ${b.repo}`,
+          `Branch protection there requires a check, yet ${b.unpassed} of ${plural(b.checked, "agent merge")} with a readable result went in without a passing check on the last commit. Branch protection does not apply to admins by default, so the repository's owner can merge past it.${bypassed.length > 1 ? ` The same holds in ${plural(bypassed.length - 1, "other repository", "other repositories")}.` : ""}`, "agent-setup");
+      } else if (parts.length) {
+        add("info", AGENT, `Setup of the ${plural(rows.length, "repository", "repositories")} your agents merge into`, `Of these: ${parts.join("; ")}.${unread}`, "agent-setup");
+      }
+    }
     const v = agents.versus;
     if (v) {
       const rate = (s) => s.followed / s.n;
@@ -2198,6 +2232,7 @@ const READING = Object.freeze({
   "gh-copilot-review": { title: "Configuring code review by GitHub Copilot", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-code-review" },
   "gh-agent-instructions": { title: "Adding repository custom instructions for GitHub Copilot", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions" },
   "claude-code-practices": { title: "Best practices for Claude Code", by: "Claude Code Docs", kind: "Guide", url: "https://code.claude.com/docs/en/best-practices" },
+  "gh-protected-branches": { title: "About protected branches", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#do-not-allow-bypassing-the-above-settings" },
   "watanabe-2025": { title: "On the Use of Agentic Coding: An Empirical Study of Pull Requests on GitHub", by: "Watanabe, Li, Kashiwa, Reid, Iida, and Hassan, 2025", kind: "Study", url: "https://doi.org/10.48550/arXiv.2509.14745" },
 });
 
@@ -2236,6 +2271,7 @@ const soloNote = (agents) => (!agents?.solo.solo ? "" : agents.solo.withPerson
 const GATE_COVERED = 0.8;
 const RULESET_CHECK = ["A required status check works alone: merging waits until the checks you name pass. On GitHub Free, rulesets cover public repositories only.", "gh-rulesets"];
 const AGENT_NEEDS_CHECK = ["Claude Code's guide says that without something to run that tells it whether the work is done, Claude stops when the work looks done, which makes you the test suite, and that a check that comes back pass or fail lets it fix what broke before running it again.", "claude-code-practices"];
+const PROTECTION_BYPASS = ["GitHub's docs say that by default the restrictions of a branch protection rule don't apply to people with admin permissions to the repository, and that a rule can be set to apply to them too.", "gh-protected-branches"];
 const COPILOT_REVIEW = ["Copilot code review can be set to review every pull request you create, in any repository where it is available to you, and a repository ruleset can request it on every pull request there.", "gh-copilot-review"];
 // What the solo gate measures: merges behind a passing check or an AI review where check results were
 // read, and AI review alone where they were not.
@@ -2264,7 +2300,11 @@ function soloGate(agents, outcomes) {
   const aiSeen = ai.known ? ` An AI reviewer read ${ai.reviewed} of ${plural(ai.known, "merge")} before it merged${names ? ` (${names})` : ""}.` : " No AI review could be read on your merges.";
   const seen = `${alone}${checksSeen}${aiSeen} A review you ran inside an agent session leaves no record on GitHub, so it cannot be counted here.${reworkNote(outcomes, "checks")}${reworkNote(outcomes, "ai-review")}`;
   const basis = `${plural(solo.known, "merged pull request")} you opened with readable reviews${checksRead ? `, ${ck.known} with a readable check result` : ""}`;
-  const noCheck = ck.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no check on the last commit`, repo));
+  const setupOf = (repo) => agents.setup?.rows.find((r) => r.repo === repo) || null;
+  const noCheck = ck.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no check on the last commit${setupOf(repo)?.requiredCheck === "none" ? ", none required on the default branch" : ""}`, repo));
+  // Branch protection requires a check there, and agent merges still went in without a passing one.
+  const bypassed = (agents.setup?.rows || []).filter((r) => r.requiredCheck === "protection" && r.unpassed > 0);
+  const bypassTargets = bypassed.map((r) => ref(`${r.repo}: a check is required by branch protection, yet ${plural(r.unpassed, "agent merge")} went in without a passing one`, r.repo));
   const failing = ck.failedList.slice(0, SUGGEST_TARGETS).map((r) => ref(`${prLabel(r)}: merged with a failing check on the last commit`, r.repo, r.number));
   const noAi = ai.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no AI review`, repo));
   const tone = backed ? "warn" : "info";
@@ -2272,9 +2312,10 @@ function soloGate(agents, outcomes) {
   if (checksRead && !checksCovered) {
     return {
       tone, basis, seen, title: "Put a required check in front of every merge",
-      targets: [...noCheck, ...failing].slice(0, SUGGEST_TARGETS),
-      why: [RULESET_CHECK, ...(agents.operator ? [AGENT_NEEDS_CHECK] : [])],
+      targets: [...bypassTargets, ...noCheck.filter((t) => !bypassed.some((r) => r.repo === t.repo)), ...failing].slice(0, SUGGEST_TARGETS),
+      why: [RULESET_CHECK, ...(bypassed.length ? [PROTECTION_BYPASS] : []), ...(agents.operator ? [AGENT_NEEDS_CHECK] : [])],
       act: [
+        ...(bypassed.length ? [[`In ${bypassed.slice(0, 2).map((r) => r.repo).join(" and ")}, open the branch protection rule on the default branch and turn on "Do not allow bypassing the above settings", so the required check holds your own merges too.`]] : []),
         ["In the repositories below, run your tests, build, or linter on every pull request, and add a ruleset on the default branch that requires that check to pass before merging."],
         ...(agents.operator ? [["Put the same command in the repository's agent instructions, so an agent runs it and fixes what fails before the pull request reaches you.", "gh-agent-instructions"]] : []),
         ...(aiCovered ? [] : [["For a second reader as well, turn on automatic AI review for the pull requests you open.", "gh-copilot-review"]]),
@@ -2294,6 +2335,18 @@ function soloGate(agents, outcomes) {
     why: [COPILOT_REVIEW, RULESET_CHECK],
     act: [["Turn on automatic AI review for the pull requests you open, with Copilot code review or the reviewer your agent provides, and add a ruleset on the default branch that requires your tests to pass. Read the AI review and the diff before you merge."]],
   };
+}
+
+// Where the setup was read, say which repositories still need auto-merge allowed before it can be used.
+function autoMergeStep(agents) {
+  const rows = agents.setup?.rows || [];
+  const off = rows.filter((r) => r.autoMerge === false).map((r) => r.repo);
+  const on = rows.filter((r) => r.autoMerge === true).map((r) => r.repo);
+  const names = (list) => (list.length > 2 ? `${list.slice(0, 2).join(", ")}, and ${plural(list.length - 2, "more")}` : list.join(" and "));
+  const rest = "turn auto-merge on as you open each agent pull request you would merge once its required checks pass. Read the rest in one or two fixed review slots a day rather than as each one finishes.";
+  if (off.length) return `Auto-merge is not allowed in ${names(off)}: select Allow auto-merge under Pull Requests in the repository's General settings. Then ${rest}`;
+  if (on.length) return `Auto-merge is already allowed in ${names(on)}, so ${rest}`;
+  return `Enable auto-merge in these repositories and ${rest}`;
 }
 
 // More than half of these pull requests are agent work.
@@ -2380,7 +2433,7 @@ const SUGGESTION_RULES = [
     },
   },
   {
-    id: "review-before-merge", area: "Review", source: "Pull requests you opened", patterns: ["unreviewed-lines", "no-human-review", "merges-without-checks", "agent-leak-checks"],
+    id: "review-before-merge", area: "Review", source: "Pull requests you opened", patterns: ["unreviewed-lines", "no-human-review", "merges-without-checks", "agent-leak-checks", "agent-setup"],
     title: "Get a second look before merging",
     check: ({ review, outcomes, agents }) => {
       if (!review) return { unavailable: "The search for pull requests you opened did not load." };
@@ -2542,7 +2595,7 @@ const SUGGESTION_RULES = [
         targets: w.longest.map((o) => ref(`${prLabel(o)} (${o.agent}): merged ${durationLabel(o.hours)} after its last commit`, o.repo, o.number)),
         seen: `Agent pull requests waited a median of ${durationLabel(w.medianHours)} from their last commit to the merge${w.p75Hours != null ? `, and one in four waited longer than ${durationLabel(w.p75Hours)}` : ""}, across ${plural(w.n, "merge")}.${w.own ? ` Your own branches waited ${durationLabel(w.own.medianHours)} across ${w.own.n}.` : ""} The agent had stopped by then, so this time ran on your review. A review can still ask for changes after the last commit.${agents.total.checksKnown >= CHECK_MIN ? ` Checks passed on the last commit of ${agents.total.checksPassed} of ${plural(agents.total.checksKnown, "agent merge")} whose result could be read; auto-merge has something to wait for only where a check is required.` : ""}`,
         why: [["Auto-merge merges a pull request automatically after all required reviews and status checks pass. It must be enabled for the repository first, and on GitHub Free it is available in public repositories.", "gh-auto-merge"]],
-        act: [["Enable auto-merge in these repositories and turn it on as you open each agent pull request you would merge once its required checks pass. Read the rest in one or two fixed review slots a day rather than as each one finishes."]],
+        act: [[autoMergeStep(agents)]],
       };
     },
   },
@@ -2566,6 +2619,33 @@ const SUGGESTION_RULES = [
         targets: hi.fixed.slice(0, SUGGEST_TARGETS).map((r) => ref(`${prLabel(r)} (${hi.name}): followed by a fix`, r.repo, r.number)),
         seen: `A fix followed ${hi.followed} of ${hi.n} ${hi.name} merges and ${lo.followed} of ${lo.n} ${lo.name} merges.${chanceNote(v.p, ...GROUP_CHANCE, true)} The two may have been given different kinds of work, so this compares their results here, not the agents in general.`,
         act: [[`Open the ${hi.name} merges below and the fixes that followed. Where they share a kind of change, give that kind to ${lo.name} for two weeks, or add the check that would have caught it to the repository's agent instructions, and compare the rates here.`]],
+      };
+    },
+  },
+  {
+    id: "write-agent-instructions", area: "Agents", source: "Repository setup", patterns: ["agent-setup"],
+    title: "Write down how to check the work where your agents merge",
+    check: ({ agents }) => {
+      if (!agents) return { unavailable: "The search for pull requests you opened did not load." };
+      if (!agents.setup) return { unavailable: "Repository setup was not read." };
+      const busy = agents.setup.rows.filter((r) => r.merges >= AGENT_MIN_MERGES);
+      if (!busy.length) return { short: `Needs ${AGENT_MIN_MERGES} agent merges in one repository; the most in one is ${agents.setup.rows[0]?.merges || 0}.` };
+      const read = busy.filter((r) => Array.isArray(r.instructions));
+      if (!read.length) return { unavailable: `Files at the root of ${busy.slice(0, 2).map((r) => r.repo).join(" and ")} could not be read with this token.` };
+      const bare = read.filter((r) => r.instructions.length === 0);
+      if (!bare.length) return null;
+      const sum = (key) => bare.reduce((n, r) => n + r[key], 0);
+      const checkedN = sum("checked");
+      return {
+        tone: "info",
+        basis: `${plural(read.length, "repository", "repositories")} with ${AGENT_MIN_MERGES} or more agent merges whose root files could be read`,
+        targets: bare.slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.repo}: ${plural(r.merges, "agent merge")}, no agent instructions at the root`, r.repo)),
+        seen: `${bare.length === 1 ? `${bare[0].repo} has` : `${bare.length} repositories have`} ${plural(sum("merges"), "agent merge")} and no AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, or .cursor/rules at the root of the default branch.${checkedN >= CHECK_MIN ? ` Of the ${plural(checkedN, "merge")} there with a readable check result, ${sum("unpassed")} went in without a passing check on the last commit.` : ""}`,
+        why: [
+          ["Claude Code's guide says that when a repository already has a test, a build, or a linter, the single most useful line in its CLAUDE.md is the command that runs it.", "claude-code-practices"],
+          ["GitHub's Copilot docs say you can create one or more AGENTS.md files in a repository, and that while Copilot works, the nearest one in the directory tree takes precedence.", "gh-agent-instructions"],
+        ],
+        act: [["In each repository below, add an AGENTS.md at the root, or the file your agent reads, with the command that builds and tests the code and what a finished pull request must include. Ask the agent to run that command before it opens a pull request."]],
       };
     },
   },
@@ -3031,6 +3111,7 @@ const SUGGESTION_METRICS = {
   "review-agent-branches": ({ prPatterns: p }) => p && p.agent.count >= SUGGEST_MIN_MERGES && { label: "Agent merges with no recorded review", value: p.agent.unreviewed / p.agent.count, unit: "share" },
   "brief-agents": ({ agents: a }) => a && a.total.merged + a.total.closed >= AGENT_MIN_FINISHED && { label: "Agent pull requests closed without merging", value: a.total.closed / (a.total.merged + a.total.closed), unit: "share" },
   "work-agent-queue": ({ agents: a }) => a?.queue && a.queue.open > a.queue.unknown.length && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.ready.length + a.queue.failing.length, unit: "count" },
+  "write-agent-instructions": ({ agents: a }) => a?.setup && a.setup.rows.some((r) => r.merges >= AGENT_MIN_MERGES && Array.isArray(r.instructions)) && { label: "Repositories with agent merges and no agent instructions", value: a.setup.rows.filter((r) => r.merges >= AGENT_MIN_MERGES && r.instructions?.length === 0).length, unit: "count" },
   "auto-merge-agent-work": ({ agents: a }) => a?.wait && { label: "Median wait after an agent's last commit", value: a.wait.medianHours, unit: "hours" },
   "route-agents": ({ agents: a }) => a?.versus && { label: `Merges followed by a fix, ${a.versus.a.name} and ${a.versus.b.name}`, value: (a.versus.a.followed + a.versus.b.followed) / (a.versus.a.n + a.versus.b.n), unit: "share" },
   "faster-first-review": ({ review: r }) => r && r.withHumanReview >= 3 && r.medianFirstReviewHours != null && { label: "Median wait for a first review", value: r.medianFirstReviewHours, unit: "hours" },
@@ -3224,6 +3305,7 @@ const PUBLIC_NEEDS = {
   "brief-agents": (x) => (x.agents?.branchKnown ? null : `${SEARCH_LACKS("branch names, so agent work cannot be told apart")} The public Events feed named none of their branches either.`),
   "auto-merge-agent-work": SEARCH_LACKS("branch names or commit times"),
   "work-agent-queue": "Needs a token. Check results are read with one.",
+  "write-agent-instructions": "Needs a token. Repository setup is read with one.",
   "route-agents": SEARCH_LACKS("branch names, so agent work cannot be told apart"),
   "faster-first-review": SEARCH_LACKS("reviews"), "answer-review-requests": SEARCH_LACKS("your reviews of other people's pull requests"),
   "spread-reviews": SEARCH_LACKS("reviews"), "smaller-prs": SEARCH_LACKS("pull request sizes"), "merge-finished-work": SEARCH_LACKS("commit times"),
@@ -3700,6 +3782,42 @@ function resolveBlankChecks(prInfo) {
     if (pr.checksBlank && pr.checks == null && readable.has(pr.repo)) pr.checks = "none";
   }
   return prInfo;
+}
+
+// ---------- Repository setup ----------
+// What each repository's default branch requires, whether auto-merge can be turned on, and which agent
+// instruction files sit at its root. Read so a suggestion names the guardrail a repository lacks instead of
+// assuming it lacks every one. Each value is null where it could not be read, and null is never "missing".
+const INSTRUCTION_FILES = Object.freeze({ agentsFile: "AGENTS.md", claudeFile: "CLAUDE.md", copilotFile: ".github/copilot-instructions.md", cursorRules: ".cursor/rules" });
+const CHECK_RULES = new Set(["REQUIRED_STATUS_CHECKS", "REQUIRED_WORKFLOW_STATUS_CHECKS"]);
+
+// `node` is one repository from the repoSetup read; `denied` holds the paths under it that GitHub
+// refused, such as "defaultBranchRef.rules" or "agentsFile". Null when the repository did not load.
+// requiredCheck: "ruleset" or "protection" for where a required check comes from, "none" when both could
+// be read and neither requires one, null when unread.
+function setupFacts(node, denied = []) {
+  if (!node || typeof node !== "object") return null;
+  const refused = (field) => [...denied].some((p) => p === field || p.startsWith(`${field}.`) || field.startsWith(`${p}.`));
+  const branch = node.defaultBranchRef && typeof node.defaultBranchRef === "object" ? node.defaultBranchRef : null;
+  const rulesRead = Boolean(branch) && !refused("defaultBranchRef.rules") && Array.isArray(branch.rules?.nodes);
+  const types = rulesRead ? branch.rules.nodes.map((r) => r?.type) : [];
+  const contexts = branch?.refUpdateRule?.requiredStatusCheckContexts;
+  const protection = Array.isArray(contexts) && contexts.length > 0;
+  const requiredCheck = types.some((t) => CHECK_RULES.has(t)) ? "ruleset" : protection ? "protection"
+    : rulesRead && !refused("defaultBranchRef.refUpdateRule") ? "none" : null;
+  const found = [];
+  let unread = false;
+  for (const [alias, file] of Object.entries(INSTRUCTION_FILES)) {
+    if (refused(alias) || node[alias] === undefined) unread = true;
+    else if (node[alias] && typeof node[alias] === "object") found.push(file);
+  }
+  return {
+    autoMerge: typeof node.autoMergeAllowed === "boolean" && !refused("autoMergeAllowed") ? node.autoMergeAllowed : null,
+    requiredCheck,
+    copilotReview: rulesRead ? types.includes("COPILOT_CODE_REVIEW") : null,
+    // A file found is found even when another could not be read; none found counts only when all were read.
+    instructions: found.length || !unread ? found : null,
+  };
 }
 
 // In the public view, search returns pull requests without branch names, but the public Events feed names
@@ -4242,6 +4360,7 @@ const api = {
   parseAgentPrefixes,
   setAgentPrefixes,
   commitFacts,
+  setupFacts,
   resolveBlankChecks,
   applyEventBranches,
   titleTag,
