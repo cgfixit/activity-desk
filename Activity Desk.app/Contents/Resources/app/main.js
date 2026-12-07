@@ -1267,8 +1267,12 @@ const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additi
   timelineItems(first: 10, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT]) { nodes {
     __typename ... on ReadyForReviewEvent { createdAt } ... on ReviewRequestedEvent { ${REQUEST_FIELDS} } } }`;
 
-// When the last commit on a pull request was made, which splits time to merge into work and waiting.
-const COMMIT_FIELDS = "commits(last: 1) { nodes { commit { committedDate } } }";
+// A pull request's commits: when the last one was made, which splits time to merge into work and waiting,
+// what the checks on it say, and the accounts behind the first and last commit, which is how a pull
+// request an agent wrote on an ordinary branch is recognised. Only logins are read, never names or emails.
+const COMMIT_AUTHORS = "authors(first: 5) { nodes { user { login } } }";
+const COMMIT_FIELDS = `commits(last: 1) { totalCount nodes { commit { committedDate statusCheckRollup { state } ${COMMIT_AUTHORS} } } }
+  firstCommit: commits(first: 1) { nodes { commit { ${COMMIT_AUTHORS} } } }`;
 
 // Recent comments on issues and pull requests that involve the user, open or closed.
 // Search finds the threads; each thread's latest comments, reviews, and review comments are read live.
@@ -1422,6 +1426,9 @@ function githubRequest(operation, args) {
       if (!Array.isArray(args) || args.length === 0 || args.length > 40) break;
       // Commit times are their own request, so a token that cannot read commits loses only them.
       const fieldsFor = operation === "pullRequests" ? PR_FIELDS : COMMIT_FIELDS;
+      // A missing check result means "no checks" only where it could have been read, so the commit read
+      // also asks whether the repository is private.
+      const repoFields = operation === "pullRequests" ? "" : "isPrivate ";
       const declarations = [];
       const fields = [];
       const variables = {};
@@ -1431,7 +1438,7 @@ function githubRequest(operation, args) {
         if (extra !== undefined || !REPO_NAME.test(owner) || !repo || !REPO_NAME.test(repo) ||
             !Number.isInteger(ref.number) || ref.number < 1 || ref.number > 2147483647) return null;
         declarations.push(`$o${i}: String!, $r${i}: String!, $n${i}: Int!`);
-        fields.push(`p${i}: repository(owner: $o${i}, name: $r${i}) { pullRequest(number: $n${i}) { ${fieldsFor} } }`);
+        fields.push(`p${i}: repository(owner: $o${i}, name: $r${i}) { ${repoFields}pullRequest(number: $n${i}) { ${fieldsFor} } }`);
         Object.assign(variables, { [`o${i}`]: owner, [`r${i}`]: repo, [`n${i}`]: ref.number });
       }
       return { route: "/graphql", body: { query: `query (${declarations.join(", ")}) { ${fields.join("\n")} }`, variables } };

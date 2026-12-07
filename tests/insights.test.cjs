@@ -177,8 +177,8 @@ test("groups events into sessions and compares sampled merges with sample guards
   assert.deepEqual(insights.deriveObservations({ prs }).map((finding) => [finding.tone, finding.title]), [
     // Review findings are notes unless the user's own outcomes back them, so only the open one warns.
     ["warn", "1 loaded open PR older than two weeks"],
-    ["info", "Agent-branch PRs merged 10× faster than other PRs"],
-    ["info", "Agent-branch merges skip review more often"],
+    ["info", "Agent PRs merged 10× faster than other PRs"],
+    ["info", "Agent merges skip review more often"],
     ["info", "98% of merged lines landed without a recorded review"],
     ["info", "Larger PRs merged at least as fast as smaller ones"],
   ]);
@@ -397,7 +397,7 @@ test("checks group gaps and size correlations against random regrouping", () => 
     reviews: ref.startsWith("claude/") ? 0 : 1, createdAt: at(0), mergedAt: at(hours), additions: lines, deletions: 0 }];
   const small = insights.summarizePrPatterns(Object.fromEntries([1, 2, 3].map((n) => merged(n, "claude/a", 1, 10)).concat([4, 5, 6].map((n) => merged(n, "fix/b", 10, 10)))));
   assert.ok(small.agentGapP > 0.05 && small.agentGapP < 0.2, `3 v 3 separates in 2 of 20 splits, got ${small.agentGapP}`);
-  assert.match(insights.deriveObservations({ prs: small }).find((o) => o.title.startsWith("Agent-branch PRs merged")).detail, /may be chance/);
+  assert.match(insights.deriveObservations({ prs: small }).find((o) => o.title.startsWith("Agent PRs merged")).detail, /may be chance/);
   const wide = insights.summarizePrPatterns(Object.fromEntries(Array.from({ length: 16 }, (_, i) => merged(i + 1, i < 8 ? "codex/a" : "fix/b", i < 8 ? 1 + i / 10 : 20 + i, 10))));
   assert.ok(wide.agentGapP < 0.01);
 
@@ -440,7 +440,7 @@ test("separates approvals from comment-only reviews and prefers searched outcome
   assert.deepEqual([agree.status, agree.source], ["shown", "Pull requests you opened"]);
   const onlyFeed = insights.deriveSuggestions({ login: "me", follow: { outcomes: { merged: 2, closed: 2, open: 0 }, closed: [{ repo: "me/app", number: 9, agent: true }], settled: 0, withoutPr: [] } });
   const item = onlyFeed.items.find((s) => s.id === "agree-before-building");
-  assert.deepEqual([item.source, item.targets.map((t) => t.text)], ["Recent events", ["me/app #9 (agent branch)"]]);
+  assert.deepEqual([item.source, item.targets.map((t) => t.text)], ["Recent events", ["me/app #9 (agent)"]]);
 });
 
 test("suggests answering other people's pull requests within a day", () => {
@@ -485,7 +485,7 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
 
   assert.deepEqual([o.authored, o.merged, o.rework.settled, o.rework.followed, o.rework.named], [32, 28, 27, 8, 2]);
   assert.deepEqual(o.rework.examples[0], { repo: "me/app", number: 15, lines: 807, agent: true, by: 16, hours: 6, named: false });
-  assert.deepEqual([group("agent").a, group("agent").b], [{ label: "Agent branches", n: 8, followed: 8 }, { label: "Other branches", n: 19, followed: 0 }]);
+  assert.deepEqual([group("agent").a, group("agent").b], [{ label: "Agent pull requests", n: 8, followed: 8 }, { label: "Other pull requests", n: 19, followed: 0 }]);
   assert.deepEqual([group("size").a.followed, group("size").a.n, group("size").b.followed], [8, 13, 0]);
   // Several comparisons share the 5% bar. The hour-of-day group depends on the local time zone, so its presence is not pinned.
   assert.ok(o.rework.tested >= 3 && Math.abs(o.rework.bar - 0.05 / o.rework.tested) < 1e-12);
@@ -521,12 +521,12 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
   const trace = s.items[0];
   assert.deepEqual(trace.patterns, [{ id: "fixes-follow-merges", title: "8 of your 27 settled merges were followed by a fix within 3 days" }]);
   assert.deepEqual(trace.reading, ["dora-metrics"]);
-  assert.equal(trace.targets[0].text, "me/app #15 (807 lines, agent branch): #16 followed after 6.0 h");
-  assert.match(trace.act[1][0], /^Start with agent branches/);
+  assert.equal(trace.targets[0].text, "me/app #15 (807 lines, agent): #16 followed after 6.0 h");
+  assert.match(trace.act[1][0], /^Start with agent pull requests/);
   assert.match(s.items[1].seen, /^2 pull requests you opened have been open longer than 31 h\. 90% of your 28 merges finished within 31 h/);
   // The agent rule ends in the same advice as the review rule, so it is shown inside it.
   const second = s.items[2];
-  assert.deepEqual(second.folded, ["Review agent branches like a colleague's work"]);
+  assert.deepEqual(second.folded, ["Review agent pull requests like a colleague's work"]);
   assert.equal(second.also.length, 1);
   assert.ok(second.reading.includes("perry-2023") && second.reading.includes("bacchelli-2013"));
   assert.equal(s.checked.find((c) => c.id === "review-agent-branches").status, "folded");
@@ -1033,7 +1033,7 @@ test("agent cards: brief agents fires on closed attempts, route-agents waits on 
   const agents = insights.summarizeAgentOps(info, "me", "2026-12-01T00:00:00Z", null);
   const s = insights.deriveSuggestions({ login: "me", now: "2026-12-01T00:00:00Z", agents });
   const card = s.items.find((i) => i.id === "brief-agents");
-  assert.match(card.seen, /^3 of 5 finished agent-branch pull requests closed without merging \(Codex 3 of 3, Claude 0 of 2\)/);
+  assert.match(card.seen, /^3 of 5 finished agent pull requests closed without merging \(Codex 3 of 3, Claude 0 of 2\)/);
   assert.deepEqual(card.reading, ["watanabe-2025", "gh-agent-instructions"]);
   assert.equal(card.targets[0].text, "me/x #1 (Codex): closed without merging");
   assert.equal(s.checked.find((c) => c.id === "route-agents").status, "short");
@@ -1050,11 +1050,14 @@ test("without agent branches nothing agent-specific appears, and the public view
   assert.deepEqual([agents.operator, agents.total.opened, agents.peak, agents.trend], [false, 0, null, null]);
   const obs = insights.deriveObservations({ agents });
   assert.equal(obs.some((o) => o.source === "Agent work"), false);
-  const pub = insights.deriveSuggestions({ publicView: true, agents });
-  for (const id of ["brief-agents", "auto-merge-agent-work", "route-agents"]) assert.match(pub.checked.find((c) => c.id === id).detail, /^Needs a token\./);
   // Public search records carry no branch name, so none is counted as agent or as yours.
   const searched = insights.summarizeAgentOps({ "me/y#1": { ...info["me/y#1"], headRef: null } }, "me", now, null);
   assert.deepEqual([searched.branchKnown, searched.branchUnknown, searched.share], [0, 1, null]);
+  const pub = insights.deriveSuggestions({ publicView: true, agents: searched });
+  for (const id of ["brief-agents", "auto-merge-agent-work", "route-agents", "work-agent-queue"]) assert.match(pub.checked.find((c) => c.id === id).detail, /^Needs a token\./);
+  // Once the public Events feed has named a branch, the closed-attempts card counts instead of asking for a token.
+  const named = insights.deriveSuggestions({ publicView: true, agents }).checked.find((c) => c.id === "brief-agents");
+  assert.deepEqual([named.status, named.detail], ["short", "Needs 4 finished agent pull requests you opened; 0 loaded."]);
 });
 
 test("agent chance checks join the page's bar only when their best case could clear it", () => {

@@ -216,6 +216,10 @@ input[type="search"] { width: 180px; }
 .bar .track { display: block; height: 8px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
 .bar .fill { display: block; height: 100%; border-radius: 99px; background: var(--accent); }
 .bar.violet .fill { background: var(--violet); }
+.bar.leak .fill { background: var(--warn); }
+.bar.leak .name { font-weight: 600; }
+.pipeline { margin-top: 12px; }
+.kv dd code { margin-left: 4px; }
 .bar .num { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .hours { display: grid; grid-template-columns: 28px repeat(24, minmax(0, 1fr)); gap: 2px; margin-top: 10px; font-size: 10px; color: var(--muted); }
 .hours .h { aspect-ratio: 1; border-radius: 2px; background: var(--l0); }
