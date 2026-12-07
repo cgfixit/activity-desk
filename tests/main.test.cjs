@@ -114,6 +114,19 @@ test("only supported reads from the app frame reach the GitHub transport", async
   assert.doesNotMatch(commits.query, /\b(body|bodyText|bodyHTML|diffHunk|path)\b/);
   assert.doesNotMatch(commits.query.replace(/name: \$r\d+/g, ""), /\b(email|name|message|messageHeadline|mutation)\b/);
   assert.equal((await invoke("github", "pullRequestCommits", Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 })))).status, 400);
+  // The setup read asks each repository what its default branch requires, whether auto-merge can be
+  // turned on, and whether agent instruction files exist, by type only, so no file content comes back.
+  calls.length = 0;
+  assert.equal((await invoke("github", "repoSetup", ["fixture/example", "fixture/other"])).ok, true);
+  const setup = JSON.parse(calls[0].options.body);
+  assert.deepEqual(setup.variables, { o0: "fixture", r0: "example", o1: "fixture", r1: "other" });
+  assert.match(setup.query, /s1: repository\(owner: \$o1, name: \$r1\) \{ autoMergeAllowed/);
+  assert.match(setup.query, /refUpdateRule \{ requiredStatusCheckContexts \} rules\(first: 50\) \{ nodes \{ type \} \}/);
+  assert.match(setup.query, /agentsFile: object\(expression: "HEAD:AGENTS\.md"\) \{ __typename \}/);
+  assert.doesNotMatch(setup.query, /\b(text|byteSize|entries|oid|mutation|parameters)\b/);
+  for (const args of [[], Array.from({ length: 11 }, (_, i) => `fixture/r${i}`), ["fixture/../x"], ["fixture/.."], ["fixture"], [{ repo: "fixture/example" }], "fixture/example"]) {
+    assert.equal((await invoke("github", "repoSetup", args)).status, 400, JSON.stringify(args));
+  }
 });
 
 test("opens the token forms and keeps unsuccessful response bodies in main", async (t) => {

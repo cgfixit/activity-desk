@@ -1274,6 +1274,15 @@ const COMMIT_AUTHORS = "authors(first: 5) { nodes { user { login } } }";
 // What became of each review thread: changed at that line since (outdated), resolved, or neither, and
 // who opened it. No comment text is read.
 const REVIEW_THREADS = "reviewThreads(first: 30) { totalCount nodes { isResolved isOutdated comments(first: 1) { nodes { author { __typename login } } } } }";
+// What a repository's default branch requires, whether auto-merge can be turned on, and whether agent
+// instruction files sit at its root. A file is asked for by type only, so no file content is read.
+const SETUP_FIELDS = `autoMergeAllowed
+  defaultBranchRef { refUpdateRule { requiredStatusCheckContexts } rules(first: 50) { nodes { type } } }
+  agentsFile: object(expression: "HEAD:AGENTS.md") { __typename }
+  claudeFile: object(expression: "HEAD:CLAUDE.md") { __typename }
+  copilotFile: object(expression: "HEAD:.github/copilot-instructions.md") { __typename }
+  cursorRules: object(expression: "HEAD:.cursor/rules") { __typename }`;
+const SETUP_REPOS_MAX = 10;
 const COMMIT_FIELDS = `commits(last: 1) { totalCount nodes { commit { committedDate statusCheckRollup { state } ${COMMIT_AUTHORS} } } }
   firstCommit: commits(first: 1) { nodes { commit { ${COMMIT_AUTHORS} } } }
   ${REVIEW_THREADS}`;
@@ -1424,6 +1433,19 @@ function githubRequest(operation, args) {
         return { route: `/users/${login}/events?per_page=100&page=${page}` };
       }
       break;
+    }
+    case "repoSetup": {
+      if (!Array.isArray(args) || args.length === 0 || args.length > SETUP_REPOS_MAX || !args.every(validRepo)) break;
+      const declarations = [];
+      const fields = [];
+      const variables = {};
+      for (const [i, full] of args.entries()) {
+        const [owner, repo] = full.split("/");
+        declarations.push(`$o${i}: String!, $r${i}: String!`);
+        fields.push(`s${i}: repository(owner: $o${i}, name: $r${i}) { ${SETUP_FIELDS} }`);
+        Object.assign(variables, { [`o${i}`]: owner, [`r${i}`]: repo });
+      }
+      return { route: "/graphql", body: { query: `query (${declarations.join(", ")}) { ${fields.join("\n")} }`, variables } };
     }
     case "pullRequests":
     case "pullRequestCommits": {

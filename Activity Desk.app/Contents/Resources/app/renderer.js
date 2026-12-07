@@ -373,6 +373,55 @@ async function lookupCommitTimes(account, info, login) {
   return out;
 }
 
+// The setup of the repositories your agents merged into most: what the default branch requires, whether
+// auto-merge can be turned on, and which agent instruction files sit at the root. One GraphQL request for
+// up to ten repositories. A field GitHub refused stays null, and with two tokens only those repositories
+// are asked again with the other one.
+const SETUP_REPOS = 10;
+async function lookupRepoSetup(account, info, login) {
+  const me = String(login || "").toLowerCase();
+  const counts = new Map();
+  for (const pr of Object.values(info)) {
+    if (pr?.merged && String(pr.author || "").toLowerCase() === me && I.agentOfPull(pr)) counts.set(pr.repo, (counts.get(pr.repo) || 0) + 1);
+  }
+  const repos = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, SETUP_REPOS).map(([repo]) => repo);
+  const out = { asked: repos.length, total: counts.size, repos: {}, issue: "", second: null };
+  if (!repos.length) return out;
+  const complete = (f) => f && f.autoMerge != null && f.requiredCheck != null && f.copilotReview != null && f.instructions != null;
+  const read = async (list, slot) => {
+    const { data: result, via } = await api(account, "repoSetup", list, slot);
+    const errors = Array.isArray(result?.errors) ? result.errors : [];
+    list.forEach((repo, i) => {
+      const denied = errors.filter((e) => Array.isArray(e?.path) && e.path[0] === `s${i}`).map((e) => e.path.slice(1).filter((p) => typeof p === "string").join("."));
+      const facts = I.setupFacts(result?.data?.[`s${i}`], denied);
+      if (!facts) return;
+      const kept = out.repos[repo];
+      // A second token only fills what the first left unread.
+      out.repos[repo] = kept ? Object.fromEntries(Object.entries(kept).map(([k, v]) => [k, v ?? facts[k]])) : facts;
+    });
+    return via;
+  };
+  let via = null;
+  try {
+    via = await read(repos);
+  } catch (error) {
+    if (error.message === "Session changed.") throw error;
+    out.issue = error.message;
+  }
+  const unread = repos.filter((repo) => !complete(out.repos[repo]));
+  const other = SLOTS.find((slot) => slot !== via);
+  if (unread.length && dual(account) && via) {
+    const before = unread.length;
+    await read(unread, other).catch((error) => { if (error.message === "Session changed.") throw error; });
+    const filled = before - repos.filter((repo) => !complete(out.repos[repo])).length;
+    if (filled) out.second = { slot: other, repos: filled };
+  }
+  // Said only for what is still unread after both tokens had their turn.
+  const left = repos.filter((repo) => out.repos[repo] && !complete(out.repos[repo]));
+  if (left.length && !out.issue) out.issue = `GitHub refused part of the setup read for ${left.slice(0, 2).join(" and ")}${left.length > 2 ? ` and ${left.length - 2} more` : ""}, which can mean the token cannot read files or rules there.`;
+  return out;
+}
+
 async function mapLimit(items, limit, fn) {
   const queue = items.slice();
   await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => {
@@ -821,6 +870,8 @@ async function refresh() {
     const prInfo = { ...lookup.info, ...(mine ? mine.info : {}) };
     const commitTimes = mine && !account.public ? await lookupCommitTimes(account, prInfo, user.login) : null;
     prLookup.commits = commitTimes;
+    prLookup.setup = mine && !account.public ? await lookupRepoSetup(account, prInfo, user.login) : null;
+    if (prLookup.setup?.issue) errors.setup = `Repository setup: ${prLookup.setup.issue}`;
     if (commitTimes && commitTimes.found < commitTimes.asked) {
       errors.commits = `Last-commit times loaded for ${fmt(commitTimes.found)} of ${fmt(commitTimes.asked)} merged pull requests you opened${commitTimes.issue ? `. ${commitTimes.issue}` : "."}`;
     }
@@ -1008,7 +1059,8 @@ function computed() {
   // Outcome findings cover the pull requests the authored search returned, so they wait for it.
   const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
   // Agent work reads the same pull requests you opened, and the follow-up fixes the outcomes found.
-  const agents = a ? memo("agents", [state.prInfo, login, state.refreshedAt, outcomes], () => I.summarizeAgentOps(state.prInfo, login, state.refreshedAt, outcomes)) : null;
+  const setup = state.prLookup.setup?.repos || null;
+  const agents = a ? memo("agents", [state.prInfo, login, state.refreshedAt, outcomes, setup], () => I.summarizeAgentOps(state.prInfo, login, state.refreshedAt, outcomes, setup)) : null;
   const requests = state.requests ? I.summarizeReviewRequests(state.requests.search, state.user && state.user.login, state.refreshedAt) : null;
   const waiting = I.summarizeWaiting({ requests, conversations: state.conversations, prInfo: a ? state.prInfo : null, login: state.user && state.user.login, now: state.refreshedAt });
   // One chance budget across every check on the page, which findings and suggestions both use.
@@ -1061,7 +1113,8 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
   const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
   const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
-  const agents = a ? memo("scoped:agents", [prInfo, login, state.refreshedAt, outcomes], () => I.summarizeAgentOps(prInfo, login, state.refreshedAt, outcomes)) : null;
+  const setup = state.prLookup.setup?.repos || null;
+  const agents = a ? memo("scoped:agents", [prInfo, login, state.refreshedAt, outcomes, setup], () => I.summarizeAgentOps(prInfo, login, state.refreshedAt, outcomes, setup)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
   const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
   const result = I.deriveSuggestions({
@@ -1753,9 +1806,27 @@ function agentCard(a, chance) {
   return `
     ${stats([["Merges from agents", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent merges behind passing checks", t.checksKnown ? `${fmt(t.checksPassed)} / ${fmt(t.checksKnown)}` : "—"], ["Open and waiting on you", q.unknown.length && !q.ready.length ? "—" : `${q.unknown.length ? "≥ " : ""}${fmt(q.ready.length)}`]])}
     ${t.opened ? `${pipeline}${table}` : `<p class="note">None of the ${fmt(a.branchKnown)} pull requests you opened with a known branch was recognised as an agent's.</p>`}
+    ${setupTable(a.setup)}
     ${hints.length ? `<p class="note">${hints.join(" ")}</p>` : ""}
     ${notes.length ? `<p class="note">${notes.join(" ")}</p>` : ""}
     <p class="note">${how}${esc(tokens)}</p>`;
+}
+
+// The setup of each repository agents merged into, beside what merged there. "Unread" is never "no".
+function setupTable(setup) {
+  const s = state.prLookup?.setup;
+  if (!setup || !s?.asked) return "";
+  const yes = (v) => (v == null ? "Unread" : v ? "Yes" : "No");
+  const check = (v) => ({ ruleset: "Ruleset", protection: "Branch protection", none: "None" })[v] || "Unread";
+  const files = (v) => (v == null ? "Unread" : v.length ? v.map((f) => `<code>${esc(f)}</code>`).join(" ") : "None");
+  const rows = setup.rows.filter((r) => r.read);
+  const second = s.second ? ` The ${esc(s.second.slot)} token filled what the other token left unread in ${fmt(s.second.repos)} ${s.second.repos === 1 ? "repository" : "repositories"}.` : "";
+  const more = s.total > s.asked ? ` Read for the ${fmt(s.asked)} repositories with the most agent merges, of ${fmt(s.total)}.` : "";
+  if (!rows.length) return `<p class="note">The setup of the repositories your agents merge into could not be read.${s.issue ? ` ${esc(s.issue)}` : ""}</p>`;
+  return `<table class="compare"><caption class="note">Setup of the repositories your agents merged into</caption>
+    <thead><tr><th scope="col">Repository</th><th scope="col">Agent merges</th><th scope="col">Required check</th><th scope="col">Auto-merge allowed</th><th scope="col">Copilot review ruleset</th><th scope="col">Agent instructions</th></tr></thead>
+    <tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.repo)}</th><td>${fmt(r.merges)}</td><td>${check(r.requiredCheck)}</td><td>${yes(r.autoMerge)}</td><td>${yes(r.copilotReview)}</td><td>${files(r.instructions)}</td></tr>`).join("")}</tbody></table>
+    <p class="note">Read from each default branch now, not as it was at each merge. Agent instructions are looked for at the root only, by name, without reading them. Branch protection does not apply to admins by default, so a check it requires may not hold the owner's merges. Copilot review can also be turned on for your own pull requests outside any ruleset, which this does not see.${more}${second}${s.issue ? ` ${esc(s.issue)}` : ""}</p>`;
 }
 
 // Whether a chance check passed the page's shared bar; without a budget, 5% alone.
@@ -2406,6 +2477,7 @@ function fixList(c) {
   if (!state.public && state.savedHistory?.enabled === false) {
     add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, follow-up fixes, open work, and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
   }
+  if (state.errors.setup) add("tip", "Part of the repository setup is unread", `${state.errors.setup} Where a value is unread, the suggestions do not treat it as missing.`);
   if (state.errors.commits) add("tip", "Some last-commit times are missing", `${state.errors.commits} Working and waiting counts only merges with a commit time. GitHub did not name a missing permission for this read.`);
   for (const r of state.rateLimit?.resources || []) {
     if (r.low) add("fix", `The ${r.label} limit is nearly spent`, `${fmt(r.remaining)} of ${fmt(r.limit)} left. Wait until ${r.resetAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} before refreshing, or reads will start to fail.`);
@@ -2481,7 +2553,7 @@ function coverageCard(c) {
 // Which limit each read draws on. GitHub does not count the rate-limit read itself.
 const OPERATION_BUCKETS = {
   profile: "core", events: "core", notifications: "core", ownedRepos: "core", traffic: "core", stargazers: "core", rateLimit: "free",
-  year: "graphql", contributionHistory: "graphql", pullRequests: "graphql", pullRequestCommits: "graphql", authoredPullRequests: "graphql",
+  year: "graphql", contributionHistory: "graphql", pullRequests: "graphql", pullRequestCommits: "graphql", repoSetup: "graphql", authoredPullRequests: "graphql",
   reviewedPullRequests: "graphql", conversations: "graphql", reviewRequests: "graphql",
 };
 const bucketOf = (op) => (state.public && op === "authoredPullRequests" ? "search" : OPERATION_BUCKETS[op] || "core");
@@ -2513,7 +2585,7 @@ function ledgerSection() {
 
 const OPERATION_LABELS = {
   profile: "Profile", events: "Activity stream", notifications: "Notifications", year: "Contribution year",
-  pullRequests: "Pull request details", pullRequestCommits: "Last-commit times", authoredPullRequests: "Pull requests you opened", reviewedPullRequests: "Pull requests you reviewed",
+  pullRequests: "Pull request details", pullRequestCommits: "Last-commit times", repoSetup: "Repository setup", authoredPullRequests: "Pull requests you opened", reviewedPullRequests: "Pull requests you reviewed",
   conversations: "Conversations", reviewRequests: "Review requests", rateLimit: "Rate-limit budget", contributionHistory: "Contribution history",
   ownedRepos: "Repository list", traffic: "Repository traffic", stargazers: "Star dates",
   dependabotAlerts: "Dependabot alerts", communityProfile: "Community profiles",
