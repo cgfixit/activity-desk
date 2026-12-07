@@ -1,0 +1,255 @@
+const assert = require("node:assert/strict");
+const { test, afterEach } = require("node:test");
+const insights = require("../Activity Desk.app/Contents/Resources/app/insights.js");
+
+// Custom prefixes are module state, so every test starts from the built-in list.
+afterEach(() => insights.setAgentPrefixes([]));
+
+const NOW = "2026-12-01T12:00:00Z";
+const at = (days, hours = 0) => new Date(Date.parse(NOW) - days * 864e5 + hours * 36e5).toISOString();
+
+// A solo operator's pull requests in one repository. `spec` rows: [branch, state, extra].
+function account(spec) {
+  const info = {};
+  spec.forEach(([branch, state, extra = {}], i) => {
+    const n = i + 1;
+    const days = 60 - i;
+    const merged = state === "MERGED";
+    info[insights.prKey("me/app", n)] = {
+      repo: "me/app", number: n, title: `Change ${n}`, author: "me", headRef: branch, state, merged, isDraft: false,
+      createdAt: at(days), mergedAt: merged ? at(days, 10) : null, closedAt: merged ? at(days, 10) : state === "CLOSED" ? at(days, 5) : null,
+      mergedBy: merged ? "me" : null, additions: 100, deletions: 10, reviews: 0, reviewList: [], readyAt: null, requests: [],
+      lastCommitAt: at(days, 0), commitCount: 1, commitAgent: "", ...extra,
+    };
+  });
+  return info;
+}
+function read(info, extra = {}) {
+  const outcomes = insights.summarizeOutcomes(info, "me", NOW);
+  const agents = insights.summarizeAgentOps(info, "me", NOW, outcomes);
+  const prPatterns = insights.summarizePrPatterns(info, NOW, "me");
+  const review = insights.summarizeReviewFlow(info, "me");
+  const chance = insights.chanceBudget({ prs: prPatterns, outcomes, agents });
+  const observations = insights.deriveObservations({ prs: prPatterns, review, outcomes, chance, agents });
+  const suggestions = insights.deriveSuggestions({ login: "me", now: NOW, prPatterns, review, prInfo: info, outcomes, agents, observations, chance, ...extra });
+  const checked = (id) => suggestions.checked.find((c) => c.id === id);
+  const card = (id) => suggestions.items.find((c) => c.id === id);
+  return { outcomes, agents, observations, suggestions, checked, card };
+}
+const rows = (count, make) => Array.from({ length: count }, (_, i) => make(i));
+
+test("agent prefixes the user adds are parsed strictly and read as agent work", () => {
+  const parsed = insights.parseAgentPrefixes("cx/ = Codex, bot- = Builder\nCX/ = Again, nope = X, ok/ = , https://x/ = Y");
+  assert.deepEqual(parsed.list, [["cx/", "Codex"], ["bot-", "Builder"]]);
+  assert.equal(parsed.errors.length, 4, "a repeat, a prefix with no / or -, a missing name, and a URL are each refused");
+  assert.equal(insights.agentOfPull({ headRef: "cx/fix-login" }), "", "unknown until set");
+  assert.equal(insights.setAgentPrefixes(parsed.list), "cx/=Codex,bot-=Builder");
+  assert.equal(insights.agentOfPull({ headRef: "CX/fix-login" }), "Codex");
+  assert.equal(insights.agentOfPull({ headRef: "bot-42" }), "Builder");
+  assert.equal(insights.agentOfPull({ headRef: "claude/x" }), "Claude", "built-in prefixes still win");
+  // Anything that is not a well-formed pair is dropped rather than trusted.
+  assert.equal(insights.setAgentPrefixes([["<b>", "x"], ["ok/", "<script>"], "cx/=Codex", ["fine/", "Fine"]]), "fine/=Fine");
+  assert.equal(insights.setAgentPrefixes(null), "");
+  assert.equal(insights.agentOfPull({ headRef: "cx/fix-login" }), "");
+  assert.equal(insights.parseAgentPrefixes(rows(14, (i) => `p${i}/ = A${i}`).join(",")).list.length, 12);
+});
+
+test("a commit an agent authored marks the pull request when the branch name does not", () => {
+  const node = (logins, rollup, isPrivate = false, first = []) => ({
+    isPrivate,
+    pullRequest: {
+      commits: { totalCount: 3, nodes: [{ commit: { committedDate: "2026-11-01T10:00:00Z", statusCheckRollup: rollup, authors: { nodes: logins.map((login) => ({ user: login ? { login } : null })) } } }] },
+      firstCommit: { nodes: [{ commit: { authors: { nodes: first.map((login) => ({ user: { login } })) } } }] },
+    },
+  });
+  const facts = insights.commitFacts(node(["me", "claude"], { state: "SUCCESS" }));
+  assert.deepEqual(facts, { lastCommitAt: "2026-11-01T10:00:00Z", commitCount: 3, commitAgent: "Claude", checks: "passed", checksBlank: false });
+  assert.equal(insights.commitFacts(node(["me"], { state: "FAILURE" }, false, ["cursoragent"])).commitAgent, "Cursor", "the first commit counts too");
+  assert.equal(insights.commitFacts(node(["me", null, "copilot-swe-agent[bot]"], { state: "ERROR" })).checks, "failed");
+  assert.equal(insights.commitFacts(node(["me"], { state: "EXPECTED" })).checks, "pending");
+  // A person whose login only resembles an agent's is not one.
+  assert.equal(insights.commitFacts(node(["cursor", "copilot", "claude-fan"], null)).commitAgent, "");
+  assert.equal(insights.agentOfPull({ headRef: "fix/login", commitAgent: "Claude" }), "Claude");
+  assert.equal(insights.agentOfPull({ headRef: "codex/x", commitAgent: "Claude" }), "Codex", "the branch prefix is read first");
+  assert.equal(insights.commitFacts({ pullRequest: { commits: { nodes: [] } } }), null);
+  assert.equal(insights.commitFacts(null), null);
+});
+
+test("a missing check result is 'none' only where the token could have read one", () => {
+  const node = (isPrivate, rollup) => ({ isPrivate, pullRequest: { commits: { totalCount: 1, nodes: [{ commit: { committedDate: "2026-11-01T10:00:00Z", statusCheckRollup: rollup } }] } } });
+  assert.equal(insights.commitFacts(node(false, null)).checks, "none", "public repositories serve check results to any token");
+  const blank = insights.commitFacts(node(true, null));
+  assert.deepEqual([blank.checks, blank.checksBlank], [null, true], "a fine-grained token on a private repository proves nothing by silence");
+  assert.equal(insights.commitFacts(node(true, null), { readsPrivateChecks: true }).checks, "none");
+  const denied = insights.commitFacts(node(false, null), { checksDenied: true });
+  assert.deepEqual([denied.checks, denied.checksBlank], [null, false], "a refused field is unknown and stays unknown");
+  assert.equal(insights.commitFacts(node(true, { state: "SUCCESS" })).checks, "passed");
+  // One readable result in a repository shows the token reads checks there, so its blanks are real.
+  const info = {
+    a: { repo: "me/app", checks: "passed" }, b: { repo: "me/app", checks: null, checksBlank: true },
+    c: { repo: "me/other", checks: null, checksBlank: true }, d: { repo: "me/app", checks: null, checksBlank: false },
+  };
+  insights.resolveBlankChecks(info);
+  assert.deepEqual([info.b.checks, info.c.checks, info.d.checks], ["none", null, null]);
+});
+
+test("the public Events feed names branches that the public search leaves out", () => {
+  const info = {
+    [insights.prKey("me/app", 1)]: { repo: "me/app", number: 1, headRef: null },
+    [insights.prKey("me/app", 2)]: { repo: "me/app", number: 2, headRef: "kept" },
+    [insights.prKey("me/app", 3)]: { repo: "me/app", number: 3, headRef: null },
+  };
+  const event = (number, ref, type = "PullRequestEvent") => ({ type, repo: { name: "me/app" }, payload: { number, pull_request: { number, head: { ref } } } });
+  const filled = insights.applyEventBranches(info, [event(1, "claude/a"), event(1, "claude/later"), event(2, "codex/b"), event(9, "claude/c"), event(3, "x", "IssuesEvent"), null]);
+  assert.equal(filled, 1);
+  assert.deepEqual(Object.values(info).map((pr) => pr.headRef), ["claude/a", "kept", null]);
+  assert.equal(insights.applyEventBranches(null, null), 0);
+});
+
+test("solo operator with no checks: the card asks for a required check, not for a colleague", () => {
+  const { agents, observations, checked, card } = read(account([
+    ...rows(8, (i) => [`claude/t${i}`, "MERGED", { checks: "none" }]),
+    ...rows(4, (i) => [`feature-${i}`, "MERGED", { checks: "none" }]),
+  ]));
+  assert.equal(agents.solo.solo, true);
+  assert.deepEqual([agents.checks.known, agents.checks.passed, agents.checks.none, agents.checks.unread], [12, 0, 12, 0]);
+  assert.deepEqual([agents.gate.known, agents.gate.covered], [12, 0]);
+  assert.deepEqual(agents.checks.gaps, [["me/app", 12]]);
+  const gate = card("review-before-merge");
+  assert.equal(gate.title, "Put a required check in front of every merge");
+  assert.equal(gate.metric.label, "Merges with no passing check and no AI review");
+  assert.equal(gate.metric.value, 1);
+  assert.doesNotMatch(JSON.stringify(gate.act), /colleague|another person|second reviewer/i);
+  assert.ok(gate.reading.includes("gh-rulesets"));
+  assert.ok(observations.some((o) => o.id === "merges-without-checks"));
+  // With nobody else to review, cards about other people's reviews say so instead of measuring nothing.
+  for (const id of ["faster-first-review", "spread-reviews"]) {
+    assert.equal(checked(id).status, "short");
+    assert.match(checked(id).detail, /You work alone in this window/);
+  }
+  assert.equal(observations.some((o) => o.id === "unreviewed-lines"), false, "the solo finding already says it");
+});
+
+test("solo operator: passing checks leave AI review as the gap, and both together clear the card", () => {
+  const checksOnly = read(account(rows(10, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }])));
+  assert.deepEqual([checksOnly.agents.gate.covered, checksOnly.agents.gate.known], [10, 10]);
+  assert.equal(checksOnly.checked("review-before-merge").status, "clear", "every merge sat behind a passing check");
+  assert.ok(checksOnly.observations.some((o) => o.title === "Nearly every merge went in behind passing checks"));
+
+  const mixed = read(account(rows(10, (i) => [`claude/t${i}`, "MERGED", { checks: i < 6 ? "passed" : "none" }])));
+  assert.equal(mixed.card("review-before-merge").title, "Put a required check in front of every merge");
+  assert.equal(mixed.card("review-before-merge").metric.value, 0.4);
+
+  const ai = [{ login: "copilot-pull-request-reviewer", at: at(0), state: "commented", bot: true }];
+  const aiOnly = read(account(rows(10, (i) => [`claude/t${i}`, "MERGED", { checks: "none", reviews: 1, reviewList: [{ ...ai[0], at: at(60 - i, 1) }] }])));
+  assert.equal(aiOnly.agents.gate.covered, 10, "an AI review before the merge counts as a gate");
+  assert.equal(aiOnly.checked("review-before-merge").status, "clear");
+});
+
+test("check results that could not be read are never counted as missing checks", () => {
+  const { agents, observations, card, checked } = read(account([
+    ...rows(8, (i) => [`claude/t${i}`, "MERGED", { checks: null, checksBlank: true }]),
+    ...rows(3, (i) => [`claude/o${i}`, "OPEN", { checks: null, checksBlank: true }]),
+  ]));
+  assert.deepEqual([agents.checks.known, agents.checks.unread, agents.checks.none], [0, 8, 0]);
+  assert.deepEqual(agents.checks.unreadRepos, [["me/app", 8]]);
+  assert.equal(observations.some((o) => o.id === "merges-without-checks"), false);
+  const gate = card("review-before-merge");
+  assert.equal(gate.title, "Put an AI review and a required check in front of every merge");
+  assert.equal(gate.metric.label, "Merges with no AI review", "falls back to what it can read");
+  assert.match(gate.seen, /No check result could be read in me\/app/);
+  assert.doesNotMatch(gate.seen, /had no check/);
+  assert.equal(agents.queue.unknown.length, 3);
+  assert.equal(checked("work-agent-queue").status, "unavailable");
+});
+
+test("the operator queue sorts open agent pull requests by what they wait on", () => {
+  const { agents, observations, card } = read(account([
+    ...rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]),
+    ["claude/ready-1", "OPEN", { checks: "passed" }],
+    ["cursor/ready-2", "OPEN", { checks: "passed" }],
+    ["claude/red", "OPEN", { checks: "failed" }],
+    ["claude/running", "OPEN", { checks: "pending" }],
+    ["claude/draft", "OPEN", { checks: "passed", isDraft: true }],
+    ["claude/bare", "OPEN", { checks: "none" }],
+    ["feature-mine", "OPEN", { checks: "passed" }],
+  ]));
+  const q = agents.queue;
+  assert.deepEqual([q.open, q.ready.length, q.failing.length, q.running.length, q.draft.length, q.unchecked.length, q.unknown.length], [6, 2, 1, 1, 1, 1, 0]);
+  assert.ok(observations.some((o) => o.id === "agent-queue"));
+  const queue = card("work-agent-queue");
+  assert.equal(queue.title, "Clear the agent pull requests that are ready before starting more");
+  assert.equal(queue.metric.value, 3);
+  assert.match(queue.targets[0].text, /^me\/app #7 \(Claude\): checks passed, open \d+ days$/);
+  assert.deepEqual(queue.reading, ["dora-wip", "gh-auto-merge"]);
+  // None ready: the card leads with sending the failing ones back.
+  const red = read(account([
+    ...rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]),
+    ["claude/red-1", "OPEN", { checks: "failed" }], ["claude/red-2", "OPEN", { checks: "failed" }], ["claude/wip", "OPEN", { checks: "pending" }],
+  ]));
+  assert.equal(red.card("work-agent-queue").title, "Send failing agent pull requests back with the failing check");
+  // One open pull request is not a queue.
+  assert.equal(read(account([...rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]), ["claude/one", "OPEN", { checks: "passed" }]])).checked("work-agent-queue").status, "clear");
+});
+
+test("agent pull requests that needed commits after opening get the briefing card", () => {
+  const later = (i) => ({ checks: "passed", lastCommitAt: at(60 - i, 6), commitCount: 4 + i });
+  const { agents, observations, card } = read(account([
+    ...rows(5, (i) => [`claude/t${i}`, "MERGED", later(i)]),
+    ["claude/clean", "MERGED", { checks: "passed" }],
+  ]));
+  assert.deepEqual([agents.total.asOpened, agents.total.commitsKnown], [1, 6]);
+  assert.equal(agents.pipeline.stages.find((s) => s.key === "asOpened").n, 1);
+  assert.ok(observations.some((o) => o.id === "agent-rounds"));
+  const brief = card("brief-agents");
+  assert.equal(brief.title, "Brief agents before they start, where their pull requests need another round");
+  assert.match(brief.targets[0].text, /^me\/app #5 \(Claude\): 8 commits, the last after it opened$/);
+  assert.equal(brief.targets.some((t) => /closed without merging/.test(t.text)), false);
+});
+
+test("a branch prefix on a fifth of your pull requests that no agent claims is offered as a hint", () => {
+  const info = account([
+    ...rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]),
+    ...rows(5, (i) => [`cx/job-${i}`, "MERGED", { checks: "passed" }]),
+    ...rows(4, (i) => [`fix/thing-${i}`, "MERGED", { checks: "passed" }]),
+  ]);
+  const before = read(info);
+  assert.deepEqual(before.agents.prefixHints, [{ prefix: "cx/", count: 5 }], "fix/ is a habit of people, not of agents");
+  assert.ok(before.observations.some((o) => /came from cx\/ branches$/.test(o.title)));
+  assert.equal(before.agents.total.merged, 6);
+  insights.setAgentPrefixes(insights.parseAgentPrefixes("cx/ = Codex").list);
+  const after = read(info);
+  assert.deepEqual(after.agents.prefixHints, []);
+  assert.deepEqual(after.agents.agents.map((a) => [a.name, a.merged]), [["Claude", 6], ["Codex", 5]]);
+  assert.equal(after.agents.own.merged, 4);
+});
+
+test("outcomes compare merges with and without a passing check, and agent work by commit", () => {
+  const fix = (n) => ["fix-up", "MERGED", { title: `fix: follow-up for #${n}`, checks: "passed" }];
+  const spec = [];
+  for (let i = 0; i < 6; i += 1) {
+    spec.push(["work", "MERGED", { checks: "none", commitAgent: "Claude" }]);
+    spec.push(fix(spec.length));
+  }
+  for (let i = 0; i < 8; i += 1) spec.push([`plain-${i}`, "MERGED", { checks: "passed" }]);
+  const { outcomes, agents } = read(account(spec));
+  const group = (key) => outcomes.rework.groups.find((g) => g.key === key);
+  assert.equal(group("checks").a.label, "No passing check on the last commit");
+  assert.deepEqual([group("checks").a.n, group("checks").b.label], [6, "Checks passed"]);
+  assert.equal(group("agent").a.n, 6, "recognised by the commit, since the branch says nothing");
+  assert.deepEqual([agents.attribution.branch, agents.attribution.commit], [0, 6]);
+});
+
+test("public view: agent cards that need commits or checks say so, the closed-attempts card reads what the feed named", () => {
+  const info = account([
+    ...rows(3, (i) => [`codex/try-${i}`, "CLOSED"]),
+    ...rows(2, (i) => [`claude/t${i}`, "MERGED"]),
+    ...rows(3, () => [null, "MERGED"]),
+  ]);
+  for (const pr of Object.values(info)) Object.assign(pr, { reviews: null, reviewList: null, lastCommitAt: null, commitCount: null, commitAgent: undefined, mergedBy: null });
+  const agents = insights.summarizeAgentOps(info, "me", NOW, null);
+  assert.deepEqual([agents.branchKnown, agents.branchUnknown], [5, 3]);
+  const pub = insights.deriveSuggestions({ publicView: true, login: "me", now: NOW, agents });
+  assert.equal(pub.items.find((c) => c.id === "brief-agents").title, "Brief agents before they start, where their pull requests get closed");
+  for (const id of ["work-agent-queue", "auto-merge-agent-work", "review-before-merge"]) assert.equal(pub.checked.find((c) => c.id === id).status, "unavailable", id);
+});

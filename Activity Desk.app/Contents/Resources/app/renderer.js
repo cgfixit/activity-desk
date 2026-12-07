@@ -82,6 +82,8 @@ const initialState = {
   hideMinor: true,
   insight: "year",
   busy: false,
+  agentPrefixes: { text: "", list: [], errors: [] }, // branch prefixes the user added for their own agents
+  agentKey: "", // changes with that list, so memoized summaries recompute
 };
 let state = { ...initialState };
 let signingOut = false;
@@ -305,34 +307,67 @@ async function saveWeeklySnapshot(account, mine) {
   }
 }
 
-// When the last commit landed on each merged pull request you opened, newest merges first. A separate
-// read, so a token that cannot see commits loses only the working-and-waiting split. Capped at
-// COMMIT_LOOKUP_LIMIT merges, in batches the main process accepts.
+// What a separate read of commits adds to the pull requests you opened: when the last commit landed, the
+// checks on it, how many commits there are, and whether an agent authored one. A separate read, so a
+// token that cannot see commits loses only what depends on them. Merges come first, newest first, up to
+// COMMIT_LOOKUP_LIMIT; then open pull requests and the newest closed ones, up to COMMIT_OPEN_LIMIT, since
+// what an open agent pull request waits on is read from its checks. With two tokens, whatever the first
+// could not read is asked for again with the other: GitHub serves check results in a private repository
+// to a classic token with the repo scope, not to a fine-grained one.
 const COMMIT_LOOKUP_LIMIT = 120;
+const COMMIT_OPEN_LIMIT = 80;
 async function lookupCommitTimes(account, info, login) {
   const me = String(login || "").toLowerCase();
-  const merged = Object.values(info).filter((pr) => pr.merged && String(pr.author || "").toLowerCase() === me)
-    .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt));
+  const mine = Object.values(info).filter((pr) => String(pr.author || "").toLowerCase() === me);
+  const merged = mine.filter((pr) => pr.merged).sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt));
+  const rest = mine.filter((pr) => !pr.merged)
+    .sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const usable = merged.slice(0, COMMIT_LOOKUP_LIMIT);
-  const out = { total: merged.length, asked: usable.length, found: 0, issue: "" };
-  for (let i = 0; i < usable.length; i += 40) {
-    const list = usable.slice(i, i + 40).map((pr) => ({ repo: pr.repo, number: pr.number }));
-    try {
-      const { data: result } = await api(account, "pullRequestCommits", list);
-      if (result?.errors?.length && !out.issue) out.issue = "GitHub returned errors for some commit reads, which can mean the token cannot read the repository's contents.";
+  const asked = [...usable, ...rest.slice(0, COMMIT_OPEN_LIMIT)];
+  const out = { total: merged.length, asked: usable.length, found: 0, issue: "", checksAsked: asked.length, checks: 0 };
+  const readsPrivateChecks = (slot) => slot === "classic" && Boolean(I.classicScopes(account.tokenMeta?.classic?.scopes)?.scopes.includes("repo"));
+  const read = async (prs, slot) => {
+    let via = null;
+    for (let i = 0; i < prs.length; i += 40) {
+      const list = prs.slice(i, i + 40).map((pr) => ({ repo: pr.repo, number: pr.number }));
+      const { data: result, via: answered } = await api(account, "pullRequestCommits", list, slot);
+      via = answered || via;
+      const errors = Array.isArray(result?.errors) ? result.errors : [];
+      // A denied check result is an error on that field alone; the commit time beside it still counts.
+      const denied = new Set(errors.filter((e) => Array.isArray(e?.path) && e.path.includes("statusCheckRollup")).map((e) => e.path[0]));
+      if (errors.some((e) => !Array.isArray(e?.path) || !e.path.includes("statusCheckRollup")) && !out.issue) {
+        out.issue = "GitHub returned errors for some commit reads, which can mean the token cannot read the repository's contents.";
+      }
       list.forEach((r, j) => {
-        const at = result?.data?.[`p${j}`]?.pullRequest?.commits?.nodes?.[0]?.commit?.committedDate;
-        if (typeof at === "string" && Number.isFinite(Date.parse(at))) {
-          info[I.prKey(r.repo, r.number)].lastCommitAt = at;
-          out.found += 1;
-        }
+        const facts = I.commitFacts(result?.data?.[`p${j}`], { readsPrivateChecks: readsPrivateChecks(answered), checksDenied: denied.has(`p${j}`) });
+        if (!facts) return;
+        const pr = info[I.prKey(r.repo, r.number)];
+        // A second token only adds what the first left unread.
+        const kept = typeof pr.checks === "string" ? { checks: pr.checks, checksBlank: false } : {};
+        Object.assign(pr, facts, kept, { commitAgent: pr.commitAgent || facts.commitAgent });
       });
-    } catch (error) {
-      if (error.message === "Session changed.") throw error;
-      out.issue = error.message;
-      break;
     }
+    return via;
+  };
+  let via = null;
+  try {
+    via = await read(asked);
+  } catch (error) {
+    if (error.message === "Session changed.") throw error;
+    out.issue = error.message;
   }
+  const unread = asked.filter((pr) => !pr.lastCommitAt || typeof pr.checks !== "string");
+  const other = SLOTS.find((slot) => slot !== via);
+  if (unread.length && dual(account) && via) {
+    const readChecks = () => asked.filter((pr) => typeof pr.checks === "string").length;
+    const before = readChecks();
+    await read(unread, other).catch((error) => { if (error.message === "Session changed.") throw error; });
+    // The checks summary joins both tokens, so it says which one added what the first left unread.
+    if (readChecks() > before) out.second = { slot: other, checks: readChecks() - before };
+  }
+  I.resolveBlankChecks(info);
+  out.found = usable.filter((pr) => pr.lastCommitAt).length;
+  out.checks = asked.filter((pr) => typeof pr.checks === "string").length;
   return out;
 }
 
@@ -646,6 +681,8 @@ async function refreshPublic() {
       locked.delete("footprint");
     }
     const mine = authored.value || null;
+    // Search returns no branch names, but public events name the branch of each pull request they mention.
+    if (mine) mine.branches = I.applyEventBranches(mine.info, events);
     if (!mine) errors.authored = `Public pull requests did not load. ${authored.reason?.message || ""}`.trim();
     else {
       const parts = [];
@@ -657,7 +694,7 @@ async function refreshPublic() {
     const count = (n) => (Number.isFinite(n) ? { totalCount: n } : null);
     Object.assign(account, {
       prInfo: mine ? mine.info : {},
-      prLookup: { authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days, public: true },
+      prLookup: { authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days, public: true, branches: mine.branches },
         referenced: { total: 0, covered: 0, asked: 0, found: 0 }, commits: null },
       user, events, liveEventIds: feed.events.map((e) => String(e.id)), errors, locked, footprint: fp, refreshedAt: new Date(),
       viewer: { createdAt: user.createdAt, followers: count(user.followers), repositories: count(user.publicRepos) },
@@ -885,7 +922,19 @@ async function refresh() {
   }
 }
 
+// Branch prefixes the user added for their own agents, kept on this Mac per account like "seen". They are
+// branch names, not credentials, and every summary reads them through the insights module.
+const AGENT_PREFIX_KEY = "desk.agentPrefixes";
+const prefixKey = () => `${AGENT_PREFIX_KEY}.${state.public ? "public." : ""}${state.user.id}`;
+function applyAgentPrefixes(account, text) {
+  const parsed = I.parseAgentPrefixes(text);
+  account.agentPrefixes = { text: String(text || ""), list: parsed.list, errors: parsed.errors };
+  // The key changes when the list does, so the memoized summaries recompute.
+  account.agentKey = I.setAgentPrefixes(parsed.list);
+}
+
 function finishRefresh(account) {
+  applyAgentPrefixes(account, localStorage.getItem(prefixKey()) || "");
   // Keep a repository filter that still matches an event or a conversation after the refresh.
   if (!account.events.some((e) => I.repoName(e) === account.repo) &&
       !account.conversations?.items.some((c) => c.thread.repo === account.repo)) account.repo = "";
@@ -933,7 +982,7 @@ function memo(name, keys, compute) {
 const rowClock = () => new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
 
 function summarizeCurrentEvents() {
-  return memo("events", [state.events, state.liveEventIds, state.lastSeen], () => {
+  return memo("events", [state.events, state.liveEventIds, state.lastSeen, state.agentKey], () => {
     const options = { lastSeen: state.lastSeen };
     if (Array.isArray(state.liveEventIds)) options.liveIds = state.liveEventIds;
     return I.summarizeEvents(state.events, options);
@@ -947,15 +996,15 @@ function computed() {
   const rhythm = state.contributions ? I.summarizeRhythm(state.contributions) : null;
   const sessions = I.summarizeSessions(state.events, state.user && state.user.login);
   const login = state.user && state.user.login;
-  const prPatterns = memo("prPatterns", [state.prInfo, state.refreshedAt, login], () => I.summarizePrPatterns(state.prInfo, state.refreshedAt, login));
+  const prPatterns = memo("prPatterns", [state.prInfo, state.refreshedAt, login, state.agentKey], () => I.summarizePrPatterns(state.prInfo, state.refreshedAt, login));
   const trajectory = state.contributions ? memo("trajectory", [state.contributions], () => I.summarizeTrajectory(state.contributions)) : null;
-  const follow = memo("follow", [state.events, state.prInfo, state.refreshedAt], () => I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt));
-  const review = memo("review", [state.prInfo, login], () => I.summarizeReviewFlow(state.prInfo, login));
+  const follow = memo("follow", [state.events, state.prInfo, state.refreshedAt, state.agentKey], () => I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt));
+  const review = memo("review", [state.prInfo, login, state.agentKey], () => I.summarizeReviewFlow(state.prInfo, login));
   const a = state.prLookup.authored;
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
   const collab = memo("collab", [state.prInfo, state.reviewed?.info, login, complete], () => I.summarizeCollaboration(state.prInfo, state.reviewed?.info, login, { complete }));
   // Outcome findings cover the pull requests the authored search returned, so they wait for it.
-  const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
+  const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
   // Agent work reads the same pull requests you opened, and the follow-up fixes the outcomes found.
   const agents = a ? memo("agents", [state.prInfo, login, state.refreshedAt, outcomes], () => I.summarizeAgentOps(state.prInfo, login, state.refreshedAt, outcomes)) : null;
   const requests = state.requests ? I.summarizeReviewRequests(state.requests.search, state.user && state.user.login, state.refreshedAt) : null;
@@ -973,7 +1022,9 @@ function computed() {
     ? I.summarizeContributionHistory(state.contributionHistory.byYear, localDayKey(new Date()), state.viewer?.createdAt) : null;
   // The classic token is the one whose scopes can allow writes, so it is the one the access check reads.
   const tokenKind = state.public ? "none" : state.tokens.classic || state.tokens["fine-grained"] || null;
-  const token = tokenKind ? { kind: tokenKind, write: I.classicScopes(state.tokenMeta?.classic?.scopes)?.write ?? null, paired: dual(state) } : null;
+  const token = tokenKind ? { kind: tokenKind, write: I.classicScopes(state.tokenMeta?.classic?.scopes)?.write ?? null, paired: dual(state),
+    // Check results the classic token read after the fine-grained one returned none.
+    classicChecks: state.prLookup?.commits?.second?.slot === "classic" ? state.prLookup.commits.second.checks : 0 } : null;
   // Summaries of a source that failed are passed as null, so its suggestions say "source unavailable"
   // instead of "nothing found". Events failed when none loaded and the feed reported an issue.
   const eventsLoaded = state.events.length > 0 || !state.errors.events;
@@ -1002,12 +1053,12 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   const a = state.prLookup.authored;
   // Scoped the same way, keyed by the repository, so the summaries below can reuse their results.
   const prInfo = memo("scoped:prInfo", [state.prInfo, repo], () => I.scopePullRequests(state.prInfo, repo));
-  const prPatterns = memo("scoped:prPatterns", [prInfo, state.refreshedAt, login], () => I.summarizePrPatterns(prInfo, state.refreshedAt, login));
-  const review = memo("scoped:review", [prInfo, login], () => I.summarizeReviewFlow(prInfo, login));
+  const prPatterns = memo("scoped:prPatterns", [prInfo, state.refreshedAt, login, state.agentKey], () => I.summarizePrPatterns(prInfo, state.refreshedAt, login));
+  const review = memo("scoped:review", [prInfo, login, state.agentKey], () => I.summarizeReviewFlow(prInfo, login));
   const reviewed = state.reviewed ? memo("scoped:reviewed", [state.reviewed.info, repo], () => I.scopePullRequests(state.reviewed.info, repo)) : null;
   const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
   const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
-  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
+  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
   const agents = a ? memo("scoped:agents", [prInfo, login, state.refreshedAt, outcomes], () => I.summarizeAgentOps(prInfo, login, state.refreshedAt, outcomes)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
   const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
@@ -1580,7 +1631,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
         ${life.count ? `${fmt(life.count)} ${life.count === 1 ? "branch was" : "branches were"} created and deleted inside the feed, living a median of <strong>${esc(hoursLabel(life.medianHours))}</strong>.` : ""}</p>`;
   }
 
-  const groups = [["Agent-branch PRs", prPatterns.agent], ["Other PRs", prPatterns.other], ["Branch unknown", prPatterns.unknownBranch], ["Smaller half by lines", prPatterns.smaller], ["Larger half by lines", prPatterns.larger]]
+  const groups = [["Agent PRs", prPatterns.agent], ["Other PRs", prPatterns.other], ["Branch unknown", prPatterns.unknownBranch], ["Smaller half by lines", prPatterns.smaller], ["Larger half by lines", prPatterns.larger]]
     .filter(([, g]) => g && g.count);
   // A missing review count or size is unknown. Math.round(null) is 0, so a null median must not be drawn.
   const reviewCell = (g) => (g.reviewsKnown === g.count ? `${fmt(g.unreviewed)} / ${fmt(g.count)}` : "—");
@@ -1592,7 +1643,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
         <thead><tr><th scope="col">Group</th><th scope="col">Merged</th><th scope="col">Median to merge</th><th scope="col">Slowest quarter over</th><th scope="col">Zero reviews</th><th scope="col">Median lines</th></tr></thead>
         <tbody>${groups.map(([name, g]) => `<tr><th scope="row">${esc(name)}</th><td>${fmt(g.count)}</td><td>${esc(hoursLabel(g.medianHours))}</td><td>${g.p75Hours != null ? esc(hoursLabel(g.p75Hours)) : "—"}</td><td>${reviewCell(g)}</td><td>${linesCell(g)}</td></tr>`).join("")}</tbody></table>
       <p class="note">${chanceSummary(prPatterns, chance)}</p>
-      <p class="note">Agent branches are matched by prefix such as <code>claude/</code> or <code>codex/</code>. Size halves appear with six or more merges, the slowest quarter with four in a group, and the size correlation with eight. Chance checks deal the same merges out at random 999 times, and every check on the page shares one bar (see What stands out), so small groups rarely pass.${state.public && blankMeasure ? " GitHub's public search lists pull requests without reviews, sizes, or branch names, so a blank cell is unknown, not zero." : ""}</p>`
+      <p class="note">Agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>, or by an agent's account on a commit. Size halves appear with six or more merges, the slowest quarter with four in a group, and the size correlation with eight. Chance checks deal the same merges out at random 999 times, and every check on the page shares one bar (see What stands out), so small groups rarely pass.${state.public && blankMeasure ? " GitHub's public search lists pull requests without reviews, sizes, or branch names, so a blank cell is unknown, not zero." : ""}</p>`
     : `<p class="note">${pr.total ? "No merged pull requests in the loaded details." : "No pull request details are loaded."}</p>`;
 
   return insightSection("insight-patterns", "Patterns", caption, `
@@ -1619,24 +1670,61 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
 }
 
 // The account as the operator of coding agents: each agent's pull requests from open to merge and after,
+// the steps of that pipeline with the weakest one marked, what each open agent pull request waits on,
 // who reviewed, and how long finished agent work waited. With two tokens, says which one supplied them.
+const PIPELINE_LEAKS = { closed: "merged", checks: "checked", fixes: "held" };
+const LEAK_TEXT = {
+  closed: "the most is lost before the merge: agent pull requests closed without merging",
+  checks: "the weakest step is the check: agent merges without a passing one",
+  fixes: "the most is lost after the merge: agent merges followed by a fix",
+  wait: "the slowest step is the wait for you after the agent's last commit",
+};
+const LEAK_ONE = {
+  closed: "agent pull requests closed without merging",
+  checks: "agent merges without a passing check",
+  fixes: "agent merges followed by a fix",
+  wait: "the wait for you after the agent's last commit",
+};
 function agentCard(a, chance) {
+  const second = state.prLookup?.commits?.second || null;
   if (!a) return noOutcomes();
   if (!a.opened) return `<p class="note">You opened no pull requests in the last ${AUTHORED_DAYS} days that ${dual(state) ? "either token" : "this token"} can read.</p>`;
-  if (!a.branchKnown) return `<p class="note">${state.public ? "Needs a token. GitHub's public search lists pull requests without branch names, so agent work cannot be told apart from yours." : "No branch names loaded for the pull requests you opened, so agent work cannot be told apart from yours."}</p>`;
+  if (!a.branchKnown) return `<p class="note">${state.public ? "Needs a token. GitHub's public search lists pull requests without branch names, and the loaded public events named none of their branches, so agent work cannot be told apart from yours." : "No branch names loaded for the pull requests you opened, so agent work cannot be told apart from yours."}</p>`;
   const t = a.total;
   const ai = a.ai;
+  const ck = a.checks;
   const tokens = onlyNote(state.tokenUse?.authored, "pull request", "pull requests");
+  const frac = (n, of) => (of ? `${fmt(n)} / ${fmt(of)}` : "—");
   const fixes = (r) => (r.followed == null || !r.settled ? "—" : `${fmt(r.followed)} / ${fmt(r.settled)}`);
-  const aiCell = (r) => (r.aiKnown ? `${fmt(r.aiReviewed)} / ${fmt(r.aiKnown)}` : "—");
   const rows = [...a.agents, ...(a.own.opened ? [a.own] : [])];
-  const table = `<table class="compare"><caption class="note">Pull requests you opened, by the agent whose branch prefix they carry</caption>
-      <thead><tr><th scope="col">Branch</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Followed by a fix</th><th scope="col">AI-reviewed</th></tr></thead>
-      <tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.name)}</th><td>${fmt(r.opened)}</td><td>${fmt(r.merged)}</td><td>${fmt(r.closed)}</td><td>${fmt(r.open)}</td><td>${r.merged ? esc(hoursLabel(r.medianHours)) : "—"}</td><td>${fixes(r)}</td><td>${aiCell(r)}</td></tr>`).join("")}</tbody></table>`;
+  const table = `<table class="compare"><caption class="note">Pull requests you opened, by the agent that wrote them</caption>
+      <thead><tr><th scope="col">Opened by</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Median lines</th><th scope="col">No commit after opening</th><th scope="col">Checks passed</th><th scope="col">Followed by a fix</th><th scope="col">AI-reviewed</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.name)}</th><td>${fmt(r.opened)}</td><td>${fmt(r.merged)}</td><td>${fmt(r.closed)}</td><td>${fmt(r.open)}</td><td>${r.merged ? esc(hoursLabel(r.medianHours)) : "—"}</td><td>${r.medianLines == null ? "—" : fmt(Math.round(r.medianLines))}</td><td>${frac(r.asOpened, r.commitsKnown)}</td><td>${frac(r.checksPassed, r.checksKnown)}</td><td>${fixes(r)}</td><td>${frac(r.aiReviewed, r.aiKnown)}</td></tr>`).join("")}</tbody></table>`;
+
+  // The pipeline: each step with its own count, and the one furthest past its line marked.
+  const stages = a.pipeline.stages.filter((st) => st.of > 0);
+  const leak = a.operator ? a.pipeline.leak : null;
+  const pipeline = t.opened && stages.length ? `
+    <ul class="bars pipeline" aria-label="Agent pipeline">${stages.map((st) => `<li class="bar${PIPELINE_LEAKS[leak] === st.key ? " leak" : ""}"><span class="name">${esc(st.label)}</span><span class="track" aria-hidden="true"><span class="fill" style="width:${(st.n / st.of * 100).toFixed(1)}%"></span></span><span class="num">${fmt(st.n)} / ${fmt(st.of)}</span></li>`).join("")}</ul>
+    <p class="note">${a.operator ? (leak ? (a.pipeline.judged.length >= 2 ? `Of the steps Activity Desk can measure for your agents, <strong>${esc(LEAK_TEXT[leak])}</strong>.`
+      : `Only one step had enough to judge here, and it is past its line: <strong>${esc(LEAK_ONE[leak])}</strong>.`) : a.pipeline.judged.length >= 2 ? "No step is past its line: 30% closed unmerged, half without a passing check, 20% followed by a fix, or a day's median wait for you." : "Too few agent pull requests for a step to be judged.") : `The steps are judged once ${fmt(I.AGENT_MIN_MERGES)} agent pull requests have merged.`} Each step counts the agent pull requests that have what it needs: a finished state, a last-commit time, a readable check result, or three days since the merge.</p>` : "";
+
   const notes = [];
+  const q = a.queue;
+  if (q.open) {
+    // Each entry: the list, then its wording for one and for several.
+    const parts = [[q.ready, "passed checks and waits on you", "passed checks and wait on you"],
+      [q.failing, "has a failing check and waits on the agent", "have a failing check and wait on the agent"],
+      [q.running, "still running checks", "still running checks"], [q.draft, "draft", "drafts"],
+      [q.unchecked, "with no check", "with no check"], [q.unknown, "with unreadable checks", "with unreadable checks"]]
+      .filter(([list]) => list.length).map(([list, one, many]) => `<strong>${fmt(list.length)}</strong> ${list.length === 1 ? one : many}`);
+    notes.push(`Open agent pull requests, ${fmt(q.open)}: ${parts.join(", ")}.`);
+  }
+  if (ck.known) notes.push(`Checks on the last commit of your merges: ${fmt(ck.passed)} of ${fmt(ck.known)} passed, ${fmt(ck.none)} had none${ck.failed ? `, ${fmt(ck.failed)} ${ck.failed === 1 ? "shows" : "show"} a failure` : ""}${ck.pending ? `, ${fmt(ck.pending)} had not finished` : ""}${ck.unread ? `; ${fmt(ck.unread)} could not be read` : ""}.`);
+  else if (ck.unread && !state.public) notes.push(`No check result could be read on your ${fmt(ck.unread)} merges${ck.unreadRepos.length ? ` (${esc(ck.unreadRepos.slice(0, 2).map(([repo]) => repo).join(", "))})` : ""}: either no check runs on pull requests there, or the token cannot read them. GitHub serves check results in a private repository to a classic token with the repo scope, which Activity Desk does not ask for.`);
   if (a.solo.known) {
     notes.push(a.solo.solo
-      ? `${a.solo.withPerson ? "Almost no one else reviews your merges" : "You are the only person reviewing"}: ${fmt(a.solo.known - a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had no review from another person, so the review cards look at AI review and required checks instead of asking for a colleague.`
+      ? `${a.solo.withPerson ? "Almost no one else reviews your merges" : "You are the only person reviewing"}: ${fmt(a.solo.known - a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had no review from another person, so the review cards look at required checks and AI review instead of asking for a colleague.`
       : `${fmt(a.solo.withPerson)} of ${fmt(a.solo.known)} merges with readable reviews had a review from another person.`);
   }
   if (ai.known) notes.push(`An AI reviewer read ${fmt(ai.reviewed)} of ${fmt(ai.known)} merges before they merged${ai.reviewers.length ? ` (${esc(ai.reviewers.map(([name, n]) => `${name} ${n}`).join(", "))})` : ""}.`);
@@ -1651,11 +1739,17 @@ function agentCard(a, chance) {
     const v = a.versus;
     notes.push(`Follow-up fixes, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${v.p == null ? "too few merges or fixes for a chance check" : `${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time)`}.`);
   }
+  const hints = a.prefixHints.map((h) => `<strong>${fmt(h.count)}</strong> of your pull requests came from <code>${esc(h.prefix)}</code> branches, a prefix Activity Desk does not know. If an agent opens them, add it under Data &amp; access, Agent branch prefixes.`);
+  const own = (state.agentPrefixes?.list || []).map(([prefix, name]) => `<code>${esc(prefix)}</code> for ${esc(name)}`);
+  const how = state.public
+    ? `Without a token, agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>, for the ${fmt(a.branchKnown)} of ${fmt(a.opened)} public pull requests whose branch a loaded public event named. Commits, checks, and reviews need a token.`
+    : `Agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>${own.length ? `, by your own prefixes (${own.join(", ")})` : ""}, or by an agent's account on the first or last commit${a.attribution.commit ? ` (${fmt(a.attribution.commit)} here)` : ""}. AI reviews are matched by the reviewing app, such as Copilot code review, Codex, Claude, CodeRabbit, or Gemini. A pull request an agent opened under its own account is not one you opened, so it is not counted here.${a.branchUnknown ? ` ${fmt(a.branchUnknown)} of your pull requests had no branch name and are left out.` : ""} Fixes follow the same rule as After the merge. A list cut at 10 reviews with no AI review in it is left out of the AI review count. Check results are read as they stand now on each last commit.${second ? ` The ${esc(second.slot)} token read the check result on ${fmt(second.checks)} pull request${second.checks === 1 ? "" : "s"} where the ${second.slot === "classic" ? "fine-grained" : "classic"} token returned none.` : ""}`;
   return `
-    ${stats([["Merges from agent branches", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent pull requests merged", t.merged + t.closed ? `${fmt(t.merged)} / ${fmt(t.merged + t.closed)}` : "—"], ["Merges with an AI review", ai.known ? `${fmt(ai.reviewed)} / ${fmt(ai.known)}` : "—"]])}
-    ${t.opened ? table : `<p class="note">None of the ${fmt(a.branchKnown)} pull requests you opened with a known branch came from a branch with an agent prefix.</p>`}
+    ${stats([["Merges from agents", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent merges behind passing checks", t.checksKnown ? `${fmt(t.checksPassed)} / ${fmt(t.checksKnown)}` : "—"], ["Open and waiting on you", q.unknown.length && !q.ready.length ? "—" : `${q.unknown.length ? "≥ " : ""}${fmt(q.ready.length)}`]])}
+    ${t.opened ? `${pipeline}${table}` : `<p class="note">None of the ${fmt(a.branchKnown)} pull requests you opened with a known branch was recognised as an agent's.</p>`}
+    ${hints.length ? `<p class="note">${hints.join(" ")}</p>` : ""}
     ${notes.length ? `<p class="note">${notes.join(" ")}</p>` : ""}
-    <p class="note">Agent branches are matched by prefix, such as <code>claude/</code> or <code>codex/</code>, and AI reviews by the reviewing app, such as Copilot code review, Codex, Claude, CodeRabbit, or Gemini. A pull request an agent opened under its own account is not one you opened, so it is not counted here.${a.branchUnknown ? ` ${fmt(a.branchUnknown)} of your pull requests had no branch name and are left out.` : ""} Fixes follow the same rule as After the merge. A list cut at 10 reviews with no AI review in it is left out of the AI review count.${esc(tokens)}</p>`;
+    <p class="note">${how}${esc(tokens)}</p>`;
 }
 
 // Whether a chance check passed the page's shared bar; without a budget, 5% alone.
@@ -1674,11 +1768,11 @@ function chanceSummary(p, chance) {
   const out = [];
   if (p.agentGapP != null) {
     out.push(beyond(chance, "agent-gap", p.agentGapP)
-      ? `Agent-branch merge times differ from the rest beyond chance: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time.`
-      : `Agent-branch merge times: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time, so treat it as unconfirmed.`);
+      ? `Agent merge times differ from the rest beyond chance: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time.`
+      : `Agent merge times: random regroupings match the gap ${oftenPct(p.agentGapP)} of the time, so treat it as unconfirmed.`);
   }
   if (p.agentReviewP != null && p.agent.unreviewed !== p.other.unreviewed) {
-    out.push(`The gap in zero-review merges between agent branches and the rest ${beyond(chance, "agent-review", p.agentReviewP) ? "is beyond chance" : "is within chance"} (random regroupings match it ${oftenPct(p.agentReviewP)} of the time).`);
+    out.push(`The gap in zero-review merges between agent pull requests and the rest ${beyond(chance, "agent-review", p.agentReviewP) ? "is beyond chance" : "is within chance"} (random regroupings match it ${oftenPct(p.agentReviewP)} of the time).`);
   }
   const c = p.sizeVsTime;
   if (c) out.push(`Size against time to merge: rank correlation <strong>ρ ${esc(c.rho.toFixed(2))}</strong> across ${fmt(c.n)} merges, ${beyond(chance, "size-time", c.p) ? "beyond chance" : "within chance"} (shuffles match it ${oftenPct(c.p)} of the time).`);
@@ -2256,6 +2350,7 @@ function renderMeta(c) {
   cards.push(historyCard());
   cards.push(eventsCard());
   cards.push(notesCard());
+  cards.push(agentPrefixCard());
 
   cards.push(`<article class="card"><h3>This session</h3>
     <dl class="kv">
@@ -2855,6 +2950,28 @@ function eventsCard() {
     <div class="actions" role="group" aria-label="Saved events level">${buttons}</div></article>`;
 }
 
+// Which branches count as an agent's. The built-in prefixes cover the agents' defaults; an operator who
+// names agent branches differently adds their own here.
+function agentPrefixCard() {
+  if (!state.user) return "";
+  const p = state.agentPrefixes || { text: "", list: [], errors: [] };
+  return `<article class="card" id="agent-prefix-card"><h3>Agent branch prefixes</h3>
+    <dl class="kv">
+      <dt>Built in</dt><dd><code>claude/</code> <code>codex/</code> <code>cursor/</code> <code>copilot/</code> <code>devin/</code> <code>jules/</code></dd>
+      <dt>Yours</dt><dd>${p.list.length ? p.list.map(([prefix, name]) => `<code>${esc(prefix)}</code> ${esc(name)}`).join(", ") : "None"}</dd>
+    </dl>
+    ${p.errors.length ? `<div class="callout">Left out: ${esc(p.errors.join(" "))}</div>` : ""}
+    <form id="agent-prefix-form" class="token-form">
+      <label for="agent-prefixes">Your own, as prefix = Name, separated by commas</label>
+      <div class="token-row">
+        <input id="agent-prefixes" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="400" placeholder="cx/ = Codex, bot/ = Builder" value="${esc(p.text)}">
+        <button class="btn ghost" type="submit">Save</button>
+      </div>
+    </form>
+    <p class="note">A pull request counts as an agent's when its branch starts with one of these, or when an agent's account is on its first or last commit: Claude Code commits as <code>claude</code> and Cursor's agent as <code>cursoragent</code>. An agent that commits under your name on a branch you named yourself looks like your own work, so add its prefix here. A prefix ends in <code>/</code> or <code>-</code>. Yours are kept on this Mac for this account, and Insights and Suggestions recount as soon as you save.</p>
+  </article>`;
+}
+
 function notesCard() {
   const n = state.notes;
   if (!n) return "";
@@ -2989,6 +3106,7 @@ $("add-token-form").addEventListener("submit", async (event) => {
     // A token ends the public view. The dashboard starts again for the account the token belongs to.
     if (account.public) {
       state = { ...initialState, tokens: result.tokens };
+      I.setAgentPrefixes([]);
       openTexts.clear();
     } else state.tokens = result.tokens;
     tokenMessage(`${result.replaced ? "Replaced" : "Saved"} the ${result.tokens[result.slot]} token for @${result.login}.${result.dropped ? ` GitHub rejected the saved ${result.dropped} token, so it was removed.` : ""}`, false);
@@ -3035,6 +3153,7 @@ async function signOut() {
   const wasPublic = state.public;
   showApp(false);
   state = { ...initialState };
+  I.setAgentPrefixes([]);
   openTexts.clear();
   noteSheetFor = null;
   $("note-text").value = "";
@@ -3127,6 +3246,17 @@ $("meta").addEventListener("click", (event) => {
     $("add-token").scrollIntoView({ block: "center" });
     $("add-token").focus();
   }
+});
+// Agent branch prefixes: saved on this Mac, then every summary recounts without another GitHub read.
+$("meta").addEventListener("submit", (event) => {
+  if (event.target.id !== "agent-prefix-form") return;
+  event.preventDefault();
+  if (!state.user) return;
+  const text = String(event.target.querySelector("#agent-prefixes")?.value || "").slice(0, 400);
+  if (text.trim()) localStorage.setItem(prefixKey(), text);
+  else localStorage.removeItem(prefixKey());
+  applyAgentPrefixes(state, text);
+  renderAll();
 });
 $("insights").addEventListener("click", historyAction);
 document.querySelectorAll(".nav").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));

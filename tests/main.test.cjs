@@ -99,6 +99,18 @@ test("only supported reads from the app frame reach the GitHub transport", async
   const body = JSON.parse(calls[1].options.body);
   assert.match(body.query, /^query \(/);
   assert.deepEqual(body.variables, { o0: "fixture", r0: "example", n0: 1 });
+  // The pull request read asks for nothing about commits. The commit read asks for the last commit's
+  // time and check state, the accounts on the first and last commit, and whether the repository is
+  // private, and for no names, emails, or commit messages.
+  assert.doesNotMatch(body.query, /commits\(|statusCheckRollup|isPrivate/);
+  calls.length = 0;
+  assert.equal((await invoke("github", "pullRequestCommits", [{ repo: "fixture/example", number: 1 }, { repo: "fixture/other", number: 2 }])).ok, true);
+  const commits = JSON.parse(calls[0].options.body);
+  assert.match(commits.query, /p1: repository\(owner: \$o1, name: \$r1\) \{ isPrivate pullRequest\(number: \$n1\)/);
+  assert.match(commits.query, /commits\(last: 1\) \{ totalCount nodes \{ commit \{ committedDate statusCheckRollup \{ state \} authors\(first: 5\) \{ nodes \{ user \{ login \} \} \} \} \} \}/);
+  assert.match(commits.query, /firstCommit: commits\(first: 1\)/);
+  assert.doesNotMatch(commits.query.replace(/name: \$r\d+/g, ""), /\b(email|name|message|messageHeadline|mutation)\b/);
+  assert.equal((await invoke("github", "pullRequestCommits", Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 })))).status, 400);
 });
 
 test("opens the token forms and keeps unsuccessful response bodies in main", async (t) => {
