@@ -1271,8 +1271,12 @@ const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additi
 // what the checks on it say, and the accounts behind the first and last commit, which is how a pull
 // request an agent wrote on an ordinary branch is recognised. Only logins are read, never names or emails.
 const COMMIT_AUTHORS = "authors(first: 5) { nodes { user { login } } }";
+// What became of each review thread: changed at that line since (outdated), resolved, or neither, and
+// who opened it. No comment text is read.
+const REVIEW_THREADS = "reviewThreads(first: 30) { totalCount nodes { isResolved isOutdated comments(first: 1) { nodes { author { __typename login } } } } }";
 const COMMIT_FIELDS = `commits(last: 1) { totalCount nodes { commit { committedDate statusCheckRollup { state } ${COMMIT_AUTHORS} } } }
-  firstCommit: commits(first: 1) { nodes { commit { ${COMMIT_AUTHORS} } } }`;
+  firstCommit: commits(first: 1) { nodes { commit { ${COMMIT_AUTHORS} } } }
+  ${REVIEW_THREADS}`;
 
 // Recent comments on issues and pull requests that involve the user, open or closed.
 // Search finds the threads; each thread's latest comments, reviews, and review comments are read live.

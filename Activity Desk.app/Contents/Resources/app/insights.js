@@ -1097,6 +1097,9 @@ const aiReviewedBeforeMerge = (pr) => Array.isArray(pr.reviewList) &&
   pr.reviewList.some((r) => aiReviewerOf(r) && Date.parse(r.at) <= Date.parse(pr.mergedAt));
 const aiReviewKnown = (pr) => Array.isArray(pr.reviewList) && reviewsKnown(pr) && (aiReviewedBeforeMerge(pr) || pr.reviews <= pr.reviewList.length);
 
+// A merge whose AI review threads were all read and at least one was opened.
+const threadsKnown = (pr) => Boolean(pr.aiThreads) && pr.aiThreads.n > 0 && !pr.aiThreads.capped;
+
 function summarizeOutcomes(prInfo, login, now) {
   const me = String(login || "").toLowerCase();
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
@@ -1156,6 +1159,8 @@ function summarizeOutcomes(prInfo, login, now) {
     compare("review", "No recorded review", "Reviewed", (pr) => !pr.reviews, reviewsKnown),
     // Only for accounts that use an AI reviewer: with none, side b is empty and the group is dropped.
     compare("ai-review", "No AI review before merging", "AI-reviewed before merging", (pr) => !aiReviewedBeforeMerge(pr), aiReviewKnown),
+    // Among merges where an AI reviewer opened a thread: one left open against every one addressed.
+    compare("ai-threads", "An AI review thread left open", "Every AI review thread addressed", (pr) => pr.aiThreads.open > 0, threadsKnown),
     // Only where check results were read, and only when some merges passed and some did not.
     compare("checks", "No passing check on the last commit", "Checks passed", (pr) => pr.checks !== "passed", (pr) => typeof pr.checks === "string"),
     compare("speed", "Faster than your median merge", "Slower or at the median", (pr) => hours(pr) < midHours),
@@ -1334,6 +1339,9 @@ const AGENT_QUEUE_MIN = 2;      // open agent pull requests that are ready or fa
 const CHECK_MIN = 3;            // merges with a readable check result before a check finding
 const CHECK_GAP_SHARE = 0.5;    // and the share merged without a passing check that makes one
 const AS_OPENED_SLACK_MS = 60e3; // a last commit this soon after opening still counts as part of opening
+const THREAD_MIN_MERGES = 5;     // merges with an AI review thread before thread outcomes are a finding
+const THREAD_MIN = 10;          // and AI review threads across them
+const THREAD_OPEN_SHARE = 0.3;  // the share left open that makes a suggestion without outcomes behind it
 const PREFIX_HINT_MIN = 3;      // pull requests under one unlisted branch prefix before it is pointed out
 const PREFIX_HINT_SHARE = 0.2;  // and the share of your pull requests they make up
 // Branch prefixes people use for their own work, which are never pointed out as a possible agent's.
@@ -1562,7 +1570,25 @@ function summarizeAgentOps(prInfo, login, now, outcomes) {
     .sort((a, b) => (b.commitCount || 0) - (a.commitCount || 0) || mergedAt(b) - mergedAt(a)).slice(0, 3)
     .map((pr) => ({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), commits: Number.isInteger(pr.commitCount) ? pr.commitCount : null }));
 
+  // What became of the threads AI reviewers opened on your merges, agent or not. Read with the commit read,
+  // so null when no thread list loaded.
+  const threadRead = mine.filter((pr) => isMerged(pr) && pr.aiThreads);
+  const threaded = threadRead.filter((pr) => pr.aiThreads.n > 0);
+  const sumThreads = (k) => threaded.reduce((n, pr) => n + pr.aiThreads[k], 0);
+  const threadBy = new Map();
+  for (const pr of threaded) for (const [name, k] of Object.entries(pr.aiThreads.by)) threadBy.set(name, (threadBy.get(name) || 0) + k);
+  const threads = threadRead.length ? {
+    read: threadRead.length, merges: threaded.length,
+    n: sumThreads("n"), outdated: sumThreads("outdated"), resolved: sumThreads("resolved"), open: sumThreads("open"),
+    reviewers: [...threadBy].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
+    capped: threaded.filter((pr) => pr.aiThreads.capped).length,
+    withOpen: threaded.filter((pr) => pr.aiThreads.open > 0).length,
+    openList: threaded.filter((pr) => pr.aiThreads.open > 0).sort((a, b) => b.aiThreads.open - a.aiThreads.open || mergedAt(b) - mergedAt(a)).slice(0, 3)
+      .map((pr) => ({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), open: pr.aiThreads.open, n: pr.aiThreads.n })),
+  } : null;
+
   return {
+    threads,
     opened: mine.length, branchKnown: known.length, branchUnknown: mine.length - known.length,
     merged: mergedKnown.length, operator: total.merged >= AGENT_MIN_MERGES,
     share: mergedKnown.length ? total.merged / mergedKnown.length : null,
@@ -2016,6 +2042,17 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
       "agent-share", moved);
   }
   if (agents) {
+    const th = agents.threads;
+    if (th && th.merges >= THREAD_MIN_MERGES && th.n >= THREAD_MIN) {
+      const names = th.reviewers.map(([name, k]) => `${name} ${k}`).join(", ");
+      const settledShare = (th.outdated + th.resolved) / th.n;
+      const title = backedByOutcomes(outcomes, "ai-threads") ? "Merges with an AI review thread left open were followed by fixes more often"
+        : th.open / th.n >= THREAD_OPEN_SHARE ? `${share(th.open / th.n)} of AI review threads on your merges were left open`
+        : settledShare >= 0.7 ? "AI review threads on your merges were mostly settled" : "What became of AI review threads on your merges";
+      const tone = backedByOutcomes(outcomes, "ai-threads") ? "warn" : th.open / th.n >= THREAD_OPEN_SHARE ? "info" : settledShare >= 0.7 ? "good" : "info";
+      add(tone, MINE, title,
+        `Across ${plural(th.merges, "merge")}, AI reviewers opened ${plural(th.n, "thread")} (${names}): ${th.outdated} saw a change at that line afterwards, ${th.resolved} were resolved with no change there, and ${th.open} are still open. ${th.withOpen} of the ${plural(th.merges, "merge")} went in with one open. Each thread is read as it stands now, not as it stood at the merge.${th.capped ? ` ${plural(th.capped, "merge")} had more than 30 threads, and only the first 30 were read.` : ""}${reworkNote(outcomes, "ai-threads")}`, "ai-threads", backedByOutcomes(outcomes, "ai-threads"));
+    }
     const t = agents.total;
     const finished = t.merged + t.closed;
     const leak = agents.operator ? agents.pipeline.leak : null;
@@ -2125,7 +2162,7 @@ function reworkStandout(rework) {
       : `under the ${bar} bar that ${plural(rework.tested, "comparison")} on the same merges must clear`;
     return `${pair(first)} Random regroupings match that gap ${oftenText(first.p)} of the time, ${clears}.${rest.map((g) => ` Also beyond chance: ${pair(g)}`).join("")}`;
   }
-  const names = { agent: "agent work", size: "size", review: "review", "ai-review": "AI review", checks: "checks", speed: "merge speed", late: "hour" };
+  const names = { agent: "agent work", size: "size", review: "review", "ai-review": "AI review", "ai-threads": "AI review threads", checks: "checks", speed: "merge speed", late: "hour" };
   return rework.tested
     ? `No group stood apart beyond chance across ${plural(rework.tested, "comparison")} (${rework.groups.filter((g) => g.p != null).map((g) => names[g.key] || g.key).join(", ")}).`
     : `Groups are compared once each side has ${REWORK_MIN_GROUP} merges.`;
@@ -2198,6 +2235,7 @@ const READING = Object.freeze({
   "gh-copilot-review": { title: "Configuring code review by GitHub Copilot", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-code-review" },
   "gh-agent-instructions": { title: "Adding repository custom instructions for GitHub Copilot", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions" },
   "claude-code-practices": { title: "Best practices for Claude Code", by: "Claude Code Docs", kind: "Guide", url: "https://code.claude.com/docs/en/best-practices" },
+  "gh-conversation-resolution": { title: "About protected branches: require conversation resolution before merging", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-conversation-resolution-before-merging" },
   "watanabe-2025": { title: "On the Use of Agentic Coding: An Empirical Study of Pull Requests on GitHub", by: "Watanabe, Li, Kashiwa, Reid, Iida, and Hassan, 2025", kind: "Study", url: "https://doi.org/10.48550/arXiv.2509.14745" },
 });
 
@@ -2310,6 +2348,7 @@ const SUGGESTION_RULES = [
         size: "Start with the larger ones: split the next large change so each part can be checked on its own.",
         review: "Start with the merges nobody reviewed: put a required status check in front of them and read the whole diff before merging.",
         "ai-review": "Start with the merges no AI reviewer read: turn on automatic AI review for every pull request you open, so the next one gets a second reader before you merge.",
+        "ai-threads": "Start with the merges that went in with an AI review thread still open: answer each thread before you merge, with a change or a reply.",
         checks: "Start with the merges that went in without a passing check: require your tests on the default branch, so the next one cannot merge until they pass.",
         speed: "Start with the quick merges: let the checks finish and reopen the diff once before merging.",
         late: "Start with the late-night merges: open them as drafts and merge the next day.",
@@ -2563,6 +2602,29 @@ const SUGGESTION_RULES = [
         targets: hi.fixed.slice(0, SUGGEST_TARGETS).map((r) => ref(`${prLabel(r)} (${hi.name}): followed by a fix`, r.repo, r.number)),
         seen: `A fix followed ${hi.followed} of ${hi.n} ${hi.name} merges and ${lo.followed} of ${lo.n} ${lo.name} merges.${chanceNote(v.p, ...GROUP_CHANCE, true)} The two may have been given different kinds of work, so this compares their results here, not the agents in general.`,
         act: [[`Open the ${hi.name} merges below and the fixes that followed. Where they share a kind of change, give that kind to ${lo.name} for two weeks, or add the check that would have caught it to the repository's agent instructions, and compare the rates here.`]],
+      };
+    },
+  },
+  {
+    id: "settle-ai-threads", area: "Review", source: "Pull requests you opened", patterns: ["ai-threads"],
+    title: "Answer AI review threads before you merge",
+    check: ({ agents, outcomes, chance }) => {
+      if (!agents) return { unavailable: "The search for pull requests you opened did not load." };
+      const th = agents.threads;
+      if (!th) return { unavailable: "Review threads load with last-commit times, and those did not load." };
+      if (th.merges < THREAD_MIN_MERGES || th.n < THREAD_MIN) return { short: `Needs ${THREAD_MIN_MERGES} merges with an AI review thread and ${THREAD_MIN} threads; ${th.merges} and ${th.n} loaded.` };
+      const backed = backedByOutcomes(outcomes, "ai-threads");
+      if (!backed && th.open / th.n < THREAD_OPEN_SHARE) return null;
+      return {
+        tone: backed ? "warn" : "info", confirmed: backed,
+        basis: `${plural(th.merges, "merged pull request")} you opened with an AI review thread`,
+        targets: th.openList.map((r) => ref(`${prLabel(r)}${r.agent ? ` (${r.agent})` : ""}: merged with ${r.open} of ${plural(r.n, "AI review thread")} open`, r.repo, r.number)),
+        seen: `${th.open} of ${plural(th.n, "AI review thread")} on your merges are still open: no change at that line and not resolved. ${th.withOpen} of ${plural(th.merges, "merge")} went in with at least one.${reworkNote(outcomes, "ai-threads")}`,
+        why: [["GitHub's docs say a protected branch can require conversation resolution before merging, so all comments on the pull request must be resolved first.", "gh-conversation-resolution"]],
+        act: [
+          ["Before you merge, answer each open AI review thread: change the code, or reply with why not and resolve it. For an agent pull request, hand the open threads back to the agent as its next task."],
+          ["On the default branch, require conversation resolution before merging, so an open thread holds the merge."],
+        ],
       };
     },
   },
@@ -3023,6 +3085,7 @@ const SUGGESTION_METRICS = {
   "review-agent-branches": ({ prPatterns: p }) => p && p.agent.count >= SUGGEST_MIN_MERGES && { label: "Agent merges with no recorded review", value: p.agent.unreviewed / p.agent.count, unit: "share" },
   "brief-agents": ({ agents: a }) => a && a.total.merged + a.total.closed >= AGENT_MIN_FINISHED && { label: "Agent pull requests closed without merging", value: a.total.closed / (a.total.merged + a.total.closed), unit: "share" },
   "work-agent-queue": ({ agents: a }) => a?.queue && a.queue.open > a.queue.unknown.length && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.ready.length + a.queue.failing.length, unit: "count" },
+  "settle-ai-threads": ({ agents: a }) => a?.threads?.n >= THREAD_MIN && { label: "AI review threads left open", value: a.threads.open / a.threads.n, unit: "share" },
   "auto-merge-agent-work": ({ agents: a }) => a?.wait && { label: "Median wait after an agent's last commit", value: a.wait.medianHours, unit: "hours" },
   "route-agents": ({ agents: a }) => a?.versus && { label: `Merges followed by a fix, ${a.versus.a.name} and ${a.versus.b.name}`, value: (a.versus.a.followed + a.versus.b.followed) / (a.versus.a.n + a.versus.b.n), unit: "share" },
   "faster-first-review": ({ review: r }) => r && r.withHumanReview >= 3 && r.medianFirstReviewHours != null && { label: "Median wait for a first review", value: r.medianFirstReviewHours, unit: "hours" },
@@ -3216,6 +3279,7 @@ const PUBLIC_NEEDS = {
   "brief-agents": (x) => (x.agents?.branchKnown ? null : `${SEARCH_LACKS("branch names, so agent work cannot be told apart")} The public Events feed named none of their branches either.`),
   "auto-merge-agent-work": SEARCH_LACKS("branch names or commit times"),
   "work-agent-queue": "Needs a token. Check results are read with one.",
+  "settle-ai-threads": "Needs a token. Review threads are read with one.",
   "route-agents": SEARCH_LACKS("branch names, so agent work cannot be told apart"),
   "faster-first-review": SEARCH_LACKS("reviews"), "answer-review-requests": SEARCH_LACKS("your reviews of other people's pull requests"),
   "spread-reviews": SEARCH_LACKS("reviews"), "smaller-prs": SEARCH_LACKS("pull request sizes"), "merge-finished-work": SEARCH_LACKS("commit times"),
@@ -3659,7 +3723,30 @@ function normalizeSearchPullRequest(item) {
 // can read check results in private repositories (GitHub serves those to a classic token with the repo
 // scope, not to a fine-grained one). Otherwise it is left blank for resolveBlankChecks.
 const CHECK_STATES = { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending" };
-function commitFacts(node, { readsPrivateChecks = false, checksDenied = false } = {}) {
+// What became of the review threads AI reviewers opened on a pull request. A thread is outdated when the
+// code at its line changed after it was opened, resolved when someone marked it so, and open when neither.
+// All three are read as they stand now, not as they stood at the merge. Null when the threads were not read;
+// capped when the pull request has more threads than were read.
+function threadFacts(threads) {
+  if (!threads || !Array.isArray(threads.nodes)) return null;
+  const ai = threads.nodes.map((t) => {
+    const author = t?.comments?.nodes?.[0]?.author;
+    const name = aiReviewerOf({ login: author?.login, bot: Boolean(author) && author.__typename !== "User" });
+    return name ? { name, outdated: Boolean(t.isOutdated), resolved: Boolean(t.isResolved) } : null;
+  }).filter(Boolean);
+  const by = {};
+  for (const t of ai) by[t.name] = (by[t.name] || 0) + 1;
+  return {
+    n: ai.length,
+    outdated: ai.filter((t) => t.outdated).length,
+    resolved: ai.filter((t) => !t.outdated && t.resolved).length,
+    open: ai.filter((t) => !t.outdated && !t.resolved).length,
+    by,
+    capped: Number.isInteger(threads.totalCount) && threads.totalCount > threads.nodes.length,
+  };
+}
+
+function commitFacts(node, { readsPrivateChecks = false, checksDenied = false, threadsDenied = false } = {}) {
   const pull = node?.pullRequest;
   const nodes = Array.isArray(pull?.commits?.nodes) ? pull.commits.nodes : [];
   const last = nodes[nodes.length - 1]?.commit;
@@ -3679,6 +3766,7 @@ function commitFacts(node, { readsPrivateChecks = false, checksDenied = false } 
     checks,
     // No result came back and nothing says whether one could have: decided per repository below.
     checksBlank: checks === null && last.statusCheckRollup === null && !checksDenied,
+    aiThreads: threadsDenied ? null : threadFacts(pull.reviewThreads),
   };
 }
 
@@ -4234,6 +4322,7 @@ const api = {
   parseAgentPrefixes,
   setAgentPrefixes,
   commitFacts,
+  threadFacts,
   resolveBlankChecks,
   applyEventBranches,
   titleTag,

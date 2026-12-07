@@ -109,6 +109,9 @@ test("only supported reads from the app frame reach the GitHub transport", async
   assert.match(commits.query, /p1: repository\(owner: \$o1, name: \$r1\) \{ isPrivate pullRequest\(number: \$n1\)/);
   assert.match(commits.query, /commits\(last: 1\) \{ totalCount nodes \{ commit \{ committedDate statusCheckRollup \{ state \} authors\(first: 5\) \{ nodes \{ user \{ login \} \} \} \} \} \}/);
   assert.match(commits.query, /firstCommit: commits\(first: 1\)/);
+  // Review threads: their state and who opened each one, never the comment text.
+  assert.match(commits.query, /reviewThreads\(first: 30\) \{ totalCount nodes \{ isResolved isOutdated comments\(first: 1\) \{ nodes \{ author \{ __typename login \} \} \} \} \}/);
+  assert.doesNotMatch(commits.query, /\b(body|bodyText|bodyHTML|diffHunk|path)\b/);
   assert.doesNotMatch(commits.query.replace(/name: \$r\d+/g, ""), /\b(email|name|message|messageHeadline|mutation)\b/);
   assert.equal((await invoke("github", "pullRequestCommits", Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 })))).status, 400);
 });

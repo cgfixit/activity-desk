@@ -335,15 +335,17 @@ async function lookupCommitTimes(account, info, login) {
       const errors = Array.isArray(result?.errors) ? result.errors : [];
       // A denied check result is an error on that field alone; the commit time beside it still counts.
       const denied = new Set(errors.filter((e) => Array.isArray(e?.path) && e.path.includes("statusCheckRollup")).map((e) => e.path[0]));
-      if (errors.some((e) => !Array.isArray(e?.path) || !e.path.includes("statusCheckRollup")) && !out.issue) {
+      // Review threads are read beside the commits, and a refusal there costs only the threads.
+      const threadsDenied = new Set(errors.filter((e) => Array.isArray(e?.path) && e.path.includes("reviewThreads")).map((e) => e.path[0]));
+      if (errors.some((e) => !Array.isArray(e?.path) || !(e.path.includes("statusCheckRollup") || e.path.includes("reviewThreads"))) && !out.issue) {
         out.issue = "GitHub returned errors for some commit reads, which can mean the token cannot read the repository's contents.";
       }
       list.forEach((r, j) => {
-        const facts = I.commitFacts(result?.data?.[`p${j}`], { readsPrivateChecks: readsPrivateChecks(answered), checksDenied: denied.has(`p${j}`) });
+        const facts = I.commitFacts(result?.data?.[`p${j}`], { readsPrivateChecks: readsPrivateChecks(answered), checksDenied: denied.has(`p${j}`), threadsDenied: threadsDenied.has(`p${j}`) });
         if (!facts) return;
         const pr = info[I.prKey(r.repo, r.number)];
         // A second token only adds what the first left unread.
-        const kept = typeof pr.checks === "string" ? { checks: pr.checks, checksBlank: false } : {};
+        const kept = { ...(typeof pr.checks === "string" ? { checks: pr.checks, checksBlank: false } : {}), ...(pr.aiThreads ? { aiThreads: pr.aiThreads } : {}) };
         Object.assign(pr, facts, kept, { commitAgent: pr.commitAgent || facts.commitAgent });
       });
     }
@@ -356,7 +358,7 @@ async function lookupCommitTimes(account, info, login) {
     if (error.message === "Session changed.") throw error;
     out.issue = error.message;
   }
-  const unread = asked.filter((pr) => !pr.lastCommitAt || typeof pr.checks !== "string");
+  const unread = asked.filter((pr) => !pr.lastCommitAt || typeof pr.checks !== "string" || !pr.aiThreads);
   const other = SLOTS.find((slot) => slot !== via);
   if (unread.length && dual(account) && via) {
     const readChecks = () => asked.filter((pr) => typeof pr.checks === "string").length;
@@ -1734,6 +1736,10 @@ function agentCard(a, chance) {
     const e = a.trend.earlier;
     const l = a.trend.later;
     notes.push(`Agent share of merges: ${pct(e.agent / e.n)} of the earlier ${fmt(e.n)}, ${pct(l.agent / l.n)} of the ${fmt(l.n)} since ${esc(a.trend.split)}, ${a.trend.p == null ? "too few of one kind for a chance check" : `${beyond(chance, "agent-trend", a.trend.p) ? "beyond chance" : "within chance"} (reorderings match it ${oftenPct(a.trend.p)} of the time)`}.`);
+  }
+  if (a.threads?.n) {
+    const th = a.threads;
+    notes.push(`AI review threads on ${fmt(th.merges)} of your merges: ${fmt(th.n)} opened (${th.reviewers.map(([name, k]) => `${esc(name)} ${fmt(k)}`).join(", ")}), ${fmt(th.outdated)} saw a change at that line afterwards, ${fmt(th.resolved)} were resolved with no change there, and <strong>${fmt(th.open)}</strong> are still open, read as they stand now.`);
   }
   if (a.versus) {
     const v = a.versus;
