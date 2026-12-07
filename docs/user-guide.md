@@ -53,7 +53,9 @@ Patterns recombines the loaded sources, and each card and finding names the sour
 
 ![Review partners for fictional accounts](screenshots/review-partners.png)
 
-![Agent work for a fictional account with both tokens saved: the steps agent pull requests pass through with the weakest marked, the per-agent table, an unknown cx/ prefix pointed out, and the classic token named for the check results it added](screenshots/agent-work.png)
+![Agent work for a fictional account with both tokens saved: the steps agent pull requests pass through with the weakest marked, the per-agent table, the setup of each repository the agents merged into, an unknown cx/ prefix pointed out, and the classic token named for the check results and setup it added](screenshots/agent-work.png)
+
+![A Patterns finding for a fictional account: branch protection requires a check in one repository, yet most agent merges there went in without a passing one](screenshots/patterns-agent-setup.png)
 
 ![What stands out for a fictional account: two of your own open pull requests older than two weeks, with a link to the matching suggestion](screenshots/patterns-stale-own.png)
 
@@ -196,9 +198,11 @@ Pull request suggestions use the pull requests you opened in the last 90 days pl
 
 ![Suggestions for a fictional account](screenshots/suggestions.png)
 
-![The review card for a fictional account that works alone: it asks for a required check, naming the repository where no check ran](screenshots/suggestions-solo-check.png)
+![The review card for a fictional account that works alone: it first asks to turn on "Do not allow bypassing the above settings" where branch protection did not hold agent merges, then for a required check where none ran](screenshots/suggestions-solo-check.png)
 
-![The agent queue card for a fictional account: two open agent pull requests passed their checks and wait on you, and one has a failing check](screenshots/suggestions-agent-queue.png)
+![The agent queue card for a fictional account: two open agent pull requests passed their checks and wait on you, and one has a failing check; the card for pull requests past your usual merge time is shown inside it](screenshots/suggestions-agent-queue.png)
+
+![The agent instructions card for a fictional account: a repository with 22 agent merges has no agent instruction file at its root](screenshots/suggestions-agent-instructions.png)
 
 ## What the numbers cover
 
