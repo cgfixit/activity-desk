@@ -253,3 +253,30 @@ test("public view: agent cards that need commits or checks say so, the closed-at
   assert.equal(pub.items.find((c) => c.id === "brief-agents").title, "Brief agents before they start, where their pull requests get closed");
   for (const id of ["work-agent-queue", "auto-merge-agent-work", "review-before-merge"]) assert.equal(pub.checked.find((c) => c.id === id).status, "unavailable", id);
 });
+
+test("open agent pull requests past your usual merge time are settled from the agent queue card, not a second card", () => {
+  const merged = rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]);
+  const { card, checked, suggestions } = read(account([
+    ...merged, ["claude/ready-1", "OPEN", { checks: "passed" }], ["cursor/red", "OPEN", { checks: "failed" }], ["feature-mine", "OPEN", { checks: "passed" }],
+  ]));
+  assert.equal(checked("settle-stale-prs").status, "folded");
+  const queue = card("work-agent-queue");
+  assert.equal(queue.tone, "warn", "an overdue pull request keeps its warning inside the queue card");
+  assert.deepEqual(queue.folded, ["Settle pull requests that have outlived your usual merge time"]);
+  assert.match(queue.also[0], /^3 pull requests you opened have been open longer than/);
+  assert.equal(suggestions.links["open-too-long"].id, "work-agent-queue");
+  // Mostly your own: the settle card stays on its own.
+  const own = read(account([
+    ...merged, ["claude/ready-1", "OPEN", { checks: "passed" }], ["cursor/red", "OPEN", { checks: "failed" }], ["feature-a", "OPEN"], ["feature-b", "OPEN"],
+  ]));
+  assert.equal(own.checked("settle-stale-prs").status, "shown");
+  assert.equal(own.card("work-agent-queue").folded.length, 0);
+});
+
+test("large agent pull requests are split in the brief, your own by concern", () => {
+  const sized = (prefix, slow) => rows(6, (i) => [`${prefix}${i}`, "MERGED", slow
+    ? { additions: 440, mergedAt: at(60 - i, 40), closedAt: at(60 - i, 40) } : { additions: 50 }]);
+  const act = (spec) => read(account(spec)).card("smaller-prs").act.map((a) => a[0]).join(" ");
+  assert.match(act([...sized("claude/t", true), ...sized("feature-", false)]), /^Most of the larger half are agent pull requests\. Give each agent task one concern/);
+  assert.match(act([...sized("big-", true), ...sized("feature-", false)]), /^Split by concern/);
+});

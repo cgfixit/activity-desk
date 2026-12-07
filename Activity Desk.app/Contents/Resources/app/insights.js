@@ -2296,6 +2296,9 @@ function soloGate(agents, outcomes) {
   };
 }
 
+// More than half of these pull requests are agent work.
+const mostlyAgents = (list) => list.filter((r) => r.agent).length * 2 > list.length;
+
 const SUGGESTION_RULES = [
   {
     id: "trace-follow-up-fixes", area: "Quality", source: "Pull requests you opened", patterns: ["fixes-follow-merges", "agent-leak-fixes"],
@@ -2662,12 +2665,17 @@ const SUGGESTION_RULES = [
           ["Google's review guide says small changes are reviewed more quickly and more thoroughly, and are less likely to introduce bugs.", "google-small-cls"],
           ["Across 100 open-source projects, though, pull request size was only weakly related to time to merge, so your own numbers are the better guide.", "kudrjavets-2022"],
         ],
-        act: [["Split by concern: refactors, renames, and generated files in their own pull requests, and dependent changes stacked one on another."]],
+        act: [l.agent * 2 > l.count
+          // An agent's pull request is as large as the task it was given, so the split happens in the brief.
+          ? ["Most of the larger half are agent pull requests. Give each agent task one concern, and ask the agent to put refactors, renames, and generated files in pull requests of their own, stacked one on another where they depend."]
+          : ["Split by concern: refactors, renames, and generated files in their own pull requests, and dependent changes stacked one on another."]],
       };
     },
   },
   {
     id: "settle-stale-prs", area: "Pull requests", source: "Pull requests you opened", patterns: ["open-too-long", "slow-rarely-merge"],
+    // Mostly open agent pull requests: the agent queue card already lists them by what each waits on.
+    fold: ({ outcomes }) => (outcomes?.baseline && mostlyAgents(outcomes.overdue) ? "work-agent-queue" : null),
     title: "Settle pull requests that have been open for weeks",
     check: ({ prInfo, outcomes, chance }, { me, nowTime }) => {
       if (!prInfo) return { unavailable: "The search for pull requests you opened did not load." };
@@ -2677,7 +2685,7 @@ const SUGGESTION_RULES = [
       ];
       const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}`, r.repo, r.number);
       // Mostly agent work: rerunning the task is often cheaper than reviving a stale branch.
-      const agentAct = (list) => (list.filter((r) => r.agent).length * 2 > list.length
+      const agentAct = (list) => (mostlyAgents(list)
         ? [["Most of these are agent pull requests. Close any you would not merge as they are and rerun the task from the current default branch with a sharper brief, instead of rebasing an old attempt."]] : []);
       // With enough merges of your own, "too long" is measured against them, not against a fixed two weeks.
       const b = outcomes?.baseline;
