@@ -1,0 +1,12 @@
+/* The GitHub Pages build serves the public view only, so the token controls stay out of it. */
+.dragbar,
+#token-form,
+.signin-card > .or,
+.signin-card > details.help,
+#forget-token,
+.tokens-card #add-token-form,
+.tokens-card #add-token-msg,
+.tokens-card .actions,
+[data-focus="add-token"] { display: none !important; }
+
+.web-note { margin-top: 12px; }
