@@ -2461,7 +2461,8 @@ function reviewFor(sample) {
   const week = weeks.includes(state.reviewWeek) ? state.reviewWeek : weeks[0];
   const login = state.user.login;
   const review = memo("weekly", [info, login, repo, week, at, state.agentKey], () => I.weeklyReview({ info, login, repo, week, at }));
-  return review && { ...review, weeks };
+  const since = new Date(new Date(at).getTime() - load.days * 864e5).toISOString().slice(0, 10);
+  return review && { ...review, weeks, since };
 }
 
 const reviewLinks = (items) => items.slice(0, 3).map((p) => openLink(p.repo, p.number)).join(" · ");
@@ -2469,7 +2470,7 @@ const reviewLinks = (items) => items.slice(0, 3).map((p) => openLink(p.repo, p.n
 function keepDoing(r) {
   const { reviews, named, unassigned } = r;
   if (reviews.reviewed.length >= 2) {
-    return `Keep asking for a second read. Another account reviewed ${fmt(reviews.reviewed.length)} of ${fmt(reviews.known)} merges with complete review records before merge. This includes bots. ${reviewLinks(reviews.reviewed)}`;
+    return `Another account reviewed ${fmt(reviews.reviewed.length)} of ${fmt(reviews.known)} PRs with complete records by merge time. Bots count too. Check which reviews changed the diff before repeating the practice. ${reviewLinks(reviews.reviewed)}`;
   }
   if (named.length) return `Keep linking fixes to earlier work. ${fmt(named.length)} of ${fmt(named.length + unassigned.length)} fix or revert titles near a merge named one candidate. Verify the link in the diff. ${reviewLinks(named)}`;
   if (!r.example) return "No PRs opened or merged in the loaded week. There is no practice to assess here.";
@@ -2481,14 +2482,16 @@ function keepDoing(r) {
 
 function reconsider(r) {
   const { reviews, context, unassigned } = r;
-  if (reviews.newer.length) return `In ${fmt(reviews.newer.length)} of ${fmt(reviews.timed)} merges with both times, the last commit was dated after the last recorded review by another account. Check the diff for unchecked changes. A later review may have happened elsewhere. ${reviewLinks(reviews.newer)}`;
+  if (reviews.newer.length) return `The last commit came after the last recorded review by another account in ${fmt(reviews.newer.length)} of ${fmt(reviews.timed)} merges with both times. Compare the diffs. A later review may have happened elsewhere. ${reviewLinks(reviews.newer)}`;
   if (unassigned.length) return `${fmt(unassigned.length)} of ${fmt(unassigned.length + r.named.length)} fix or revert titles within 72 hours of a merge lacked a unique match. Timing alone can connect unrelated changes. Check the original PR before assigning a cause. ${reviewLinks(unassigned)}`;
   if (context.gaps.length >= 2) return `Over four weeks, ${fmt(context.gaps.length)} of ${fmt(context.merged)} merge titles suggest missing or incomplete data. These could be preventive changes. Check whether two diffs handle the same failure. ${reviewLinks(context.gaps)}`;
-  return `No recurring correction stands out here. ${reviews.timed ? `The last commit and review could be compared on ${fmt(reviews.timed)} of ${fmt(r.merged)} merges.` : "There are no comparable pre-merge review and commit times in this week’s sample."}`;
+  if (!reviews.timed) return "No comparable review and commit times this week. Check the final diff on GitHub before drawing a conclusion.";
+  return `On ${fmt(reviews.timed)} of ${fmt(r.merged)} merges, both times were available. None of those last commits was dated after the final review. Timestamps alone cannot show what was reviewed.`;
 }
 
 function investigate({ merged, batches, grouped }) {
-  if (!batches.length) return "No overlapping group of three merges was found in the four-week sample. Changes merged farther apart can still affect one another.";
+  if (merged < 3) return "Fewer than three merges loaded in this window. There is too little evidence to check for overlapping work.";
+  if (!batches.length) return "No group of three PRs open together in one repository merged within five minutes in this sample. Changes merged farther apart can still interact.";
   const dates = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
   const rows = batches.map((b) => {
     const seconds = Math.round(b.duration / 1000);
@@ -2577,7 +2580,10 @@ function rateReview(patch, focus) {
 function weeklyPanel(sample) {
   const r = reviewFor(sample);
   if (!r) return '<section class="card"><h3>Weekly retrospective</h3><p class="note">The authored search is unavailable. Refresh or search a repository to review a week.</p></section>';
-  const limited = !I.completePullRequestSearch(sample.load);
+  const from = new Date(r.context.start).toISOString().slice(0, 10);
+  const to = new Date(r.end - 1).toISOString().slice(0, 10);
+  const clipped = from < r.since;
+  const limited = clipped || !I.completePullRequestSearch(sample.load);
   const options = r.weeks.map((week) => `<option value="${week}"${week === r.week ? " selected" : ""}>${esc(weekLabel(week))}</option>`);
   return `<section class="card weekly-review" aria-labelledby="weekly-title">
     <div class="card-head">
@@ -2585,7 +2591,7 @@ function weeklyPanel(sample) {
       <label>Week (UTC) <select id="review-week">${options.join("")}</select></label>
     </div>
     <p class="weekly-counts">${limited ? "<strong>Limited sample</strong> · " : ""}${fmt(r.opened)} opened · ${fmt(r.merged)} merged <span class="muted">in loaded PRs</span></p>
-    <p class="note">Opening and merge dates count separately. Older PRs can fall outside the search. Four-week comparisons end on the selected Sunday.</p>
+    <p class="note">Opening and merge dates count separately. Four-week context runs from ${from} to ${to} UTC. ${clipped ? `This comparison is partial. The search starts with PRs opened on ${r.since}.` : "PRs opened before the search window can be missing."}</p>
     <div class="weekly-grid">
       <div><h4>Keep doing</h4>${keepDoing(r)}</div>
       <div><h4>Reconsider</h4>${reconsider(r)}</div>

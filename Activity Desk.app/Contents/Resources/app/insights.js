@@ -1100,15 +1100,14 @@ const aiReviewKnown = (pr) => Array.isArray(pr.reviewList) && reviewsKnown(pr) &
 // A merge whose AI review threads were all read and at least one was opened.
 const threadsKnown = (pr) => Boolean(pr.aiThreads) && pr.aiThreads.n > 0 && !pr.aiThreads.capped;
 
-// A number or exact quoted title must identify the same single eligible merge.
-// A partial search can make even a lone timing candidate look unambiguous.
 function namedMerge(fix, before) {
   const references = [...fix.title.matchAll(/#(\d+)|"([^"]+)"/g)];
   let target = null;
   for (const ref of references) {
     const [, number, title] = ref;
     if (number) {
-      const prefix = fix.title.slice(0, ref.index).match(/[\w./-]+$/)?.[0];
+      const prefix = fix.title.slice(0, ref.index).match(/[\w./#-]+$/)?.[0];
+      if (/^[\p{L}\p{N}_#]/u.test(fix.title.slice(ref.index + ref[0].length))) return null;
       if (prefix && prefix.toLowerCase() !== fix.repo.toLowerCase()) return null;
     }
     const matches = before.filter((pr) => number ? String(pr.number) === number : pr.title === title);
@@ -1391,10 +1390,11 @@ function bestRateP(nA, nB, k) {
 }
 const testable = (nA, nB, k) => bestRateP(nA, nB, k) < CHANCE_P;
 
-function reviewEvidence(pr, me, before = Infinity) {
+function reviewEvidence(pr, me, through = Infinity) {
   const reviews = pr.reviewList || [];
-  const incomplete = !reviewsKnown(pr) || reviews.length !== pr.reviews || reviews.some((r) => !r.login || !validTime(r.at));
-  const others = reviews.filter((r) => r.login && r.login.toLowerCase() !== me && validTime(r.at) && Date.parse(r.at) < before)
+  const incomplete = !reviewsKnown(pr) || reviews.length !== pr.reviews ||
+    reviews.some((r) => !r.login || !validTime(r.at) || Date.parse(r.at) < Date.parse(pr.createdAt));
+  const others = reviews.filter((r) => r.login && r.login.toLowerCase() !== me && validTime(r.at) && Date.parse(r.at) <= through)
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const verdict = others.find((r) => !r.bot && (r.state === "approved" || r.state === "changes_requested"));
   return {
@@ -3263,7 +3263,7 @@ function weekOf(at) {
 const REVIEW_EXPERIMENTS = {
   integration: "For the next three groups of related PRs, test the combined changes on the latest base. Count groups where that changed a test, the merge order or the code.",
   freshness: "On the next three PRs with a commit after review, compare the reviewed diff with the final one. Count how often you change the code or ask for another review.",
-  evidence: "On the next three reporting changes, test a real zero, an unavailable value and a partial response through calculation and display. Count how often you change the implementation.",
+  evidence: "On the next three reporting changes, test a real zero, an unavailable value and a partial response through calculation, display and recommendations. Count how often you change the implementation.",
   trace: "For the next three fixes, verify the original change before linking it. Count how often reading that change affects the fix or regression test.",
   record: "On your next three PRs, write down one expected behavior and the check that tested it. Count how often that changes what you do before merging.",
 };
@@ -3273,10 +3273,10 @@ const REVIEW_LIMIT = 300;
 const reviewKey = ({ week, source, repo, experiment }) => [week, source, repo.toLowerCase(), experiment].join("|");
 const hasResponse = (item) => item.rating !== null || item.changed !== null;
 
-function updateFeedback(entries, item, keepClear = false) {
+function updateFeedback(entries, item, retainDeletions = false) {
   const key = reviewKey(item);
   const next = entries.filter((e) => reviewKey(e) !== key);
-  if (hasResponse(item) || keepClear) next.unshift(item);
+  if (hasResponse(item) || retainDeletions) next.unshift(item);
   return next.slice(0, REVIEW_LIMIT);
 }
 
@@ -3296,7 +3296,6 @@ const BATCH_WINDOW = 5 * 60 * 1000;
 const BATCH_MIN = 3;
 const reviewRef = ({ repo, number }) => ({ repo, number });
 
-// Each PR belongs to at most one group. All must already be open at the first merge.
 function mergeBatches(merged) {
   const groups = [];
   const byRepo = new Map();
@@ -3337,7 +3336,8 @@ function weeklyReview({ info, login, repo, week, at }) {
   const opened = rows.filter((p) => Date.parse(p.createdAt) >= start);
   const merges = rows.filter((p) => p.merged && Date.parse(p.mergedAt) >= Date.parse(p.createdAt) && Date.parse(p.mergedAt) < end);
   const merged = merges.filter((p) => Date.parse(p.mergedAt) >= start);
-  const context = merges.filter((p) => Date.parse(p.mergedAt) >= end - 4 * REVIEW_WEEK);
+  const contextStart = end - 4 * REVIEW_WEEK;
+  const context = merges.filter((p) => Date.parse(p.mergedAt) >= contextStart);
   const batches = mergeBatches(context);
   const gaps = context.filter((p) => DATA_GAP.test(p.title)).map(reviewRef);
   const { unassigned, linked } = followUpTitles(opened, merges, end);
@@ -3358,7 +3358,7 @@ function weeklyReview({ info, login, repo, week, at }) {
   return {
     week, end, opened: opened.length, merged: merged.length, example: (merged[0] || opened[0]) && reviewRef(merged[0] || opened[0]),
     reviews, unassigned, named: linked.map(({ fix }) => reviewRef(fix)),
-    context: { merged: context.length, gaps, batches, grouped: sum(batches.map((b) => b.members.length)) }, experiment,
+    context: { start: contextStart, merged: context.length, gaps, batches, grouped: sum(batches.map((b) => b.members.length)) }, experiment,
   };
 }
 

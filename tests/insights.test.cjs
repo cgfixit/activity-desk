@@ -477,7 +477,7 @@ test("a fix title needs one unambiguous reference, even when only one earlier me
   const unnamed = read("Fix parsing", [earlier]);
   assert.equal(unnamed.followed, 0);
   assert.equal(unnamed.unassigned[0].candidates, 1);
-  for (const title of ["Fix parsing", "Fix #99", "Fix #1 and #2", "Fix #1 and #99", "Fix other/app#1", 'Revert "Unknown"', 'Fix #2 "Change 1"']) {
+  for (const title of ["Fix parsing", "Fix #99", "Fix #1 and #2", "Fix #1 and #99", "Fix other/app#1", "Fix #1abc", "Fix #1_2", "Fix ##1", "Fix #1 and #2ff", 'Revert "Unknown"', 'Fix #2 "Change 1"']) {
     const r = read(title);
     assert.equal(r.followed, 0, title);
     assert.deepEqual(r.unassigned.map((f) => [f.number, f.candidates]), [[3, 2]]);

@@ -256,18 +256,17 @@ function handle(channel, operation) {
   });
 }
 
-// Capture the verified owner before entering a store queue. A later profile cannot inherit the work or its reply.
 function handleAccount(channel, enqueue, operation) {
   handle(channel, (...args) => {
     if (!sessionUser) return { ok: false, error: signInFirst() };
     const user = sessionUser;
     const { signal } = session;
-    const active = () => !signal.aborted && sessionUser?.id === user.id;
+    const sameSession = () => !signal.aborted && sessionUser?.id === user.id;
     const stale = { ok: false, error: "Session changed." };
     return enqueue(async () => {
-      if (!active()) return stale;
+      if (!sameSession()) return stale;
       const result = await operation({ user, key: String(user.id), signal }, ...args);
-      return active() ? result : stale;
+      return sameSession() ? result : stale;
     });
   });
 }
@@ -830,8 +829,6 @@ handleAccount("note-delete", withNotes, async ({ key, signal }, id) => {
 });
 
 // ---------- Suggestion card states ----------
-// What the user said about each suggestion card: trying it, snoozed until a date, or dismissed. Kept
-// per account, encrypted like notes. Weekly feedback shares the queue and file, with its own keys and limit.
 const CARDS_FILE = "cards.enc";
 const CARDS_VERSION = 1;
 const CARDS_MAX = 300;
@@ -946,10 +943,9 @@ handleAccount("review-feedback", withCards, async ({ key, signal }, input) => {
   if (!item) return { ok: false, error: "Invalid weekly feedback." };
   try {
     const store = await loadCards();
-    // A copy waiting for recovery must not bring back a response the user cleared.
-    const keepClear = asideCopies(CARDS_FILE).length > 0;
+    const hasRecoveryCopies = asideCopies(CARDS_FILE).length > 0;
     const previous = store.feedback[key] || [];
-    const entries = updateFeedback(keepClear ? previous : previous.filter(hasResponse), item, keepClear);
+    const entries = updateFeedback(hasRecoveryCopies ? previous : previous.filter(hasResponse), item, hasRecoveryCopies);
     const feedback = { ...store.feedback, [key]: entries };
     await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, feedback }), signal);
     store.feedback = feedback;

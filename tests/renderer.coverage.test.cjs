@@ -340,6 +340,18 @@ function reviewState() {
     prLookup: { authored: { info: {}, loaded: 0, total: 0, days: 90 } } };
 }
 
+test("weekly review flags the four-week comparison when it reaches beyond the search", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ ...reviewState(), public: true, reviewWeek: "2026-03-16" });
+  const early = desk.suggestionsHtml();
+  assert.match(early, /Limited sample/);
+  assert.match(early, /2026-02-23.*2026-03-22.*2026-03-10/);
+  assert.doesNotMatch(early, /No overlapping group/);
+  desk.setState({ reviewWeek: "2026-04-06" });
+  assert.doesNotMatch(desk.suggestionsHtml(), /Limited sample/);
+});
+
 test("public weekly feedback stays in memory and reports zero changed decisions separately from no result", async () => {
   let writes = 0;
   const desk = loadRenderer({ setReviewFeedback: () => { writes++; } });

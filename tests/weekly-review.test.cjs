@@ -63,6 +63,15 @@ test("weekly review uses complete non-author timelines and ignores reviews after
   assert.deepEqual(r.reviews.newer, [{ repo: "org/tool", number: 1 }]);
 });
 
+test("weekly review counts the final review at merge time and rejects pre-opening review dates", () => {
+  const merged = pr(1, 1, 30, { lastCommitAt: iso(20), reviews: 2, reviewList: [
+    { login: "reader", at: iso(10) }, { login: "reader", at: iso(30) },
+  ] });
+  const invalid = pr(2, 1, 30, { lastCommitAt: iso(20), reviews: 1, reviewList: [{ login: "reader", at: iso(0) }] });
+  const r = review([merged, invalid]);
+  assert.deepEqual([r.reviews.known, r.reviews.timed, r.reviews.newer, r.experiment], [1, 1, [], "record"]);
+});
+
 test("recurring data gaps and unclear references are prompts, not defect counts", () => {
   const context = [
     pr(1, -90000, -86400, { title: "Handle partial results" }),
