@@ -189,6 +189,50 @@ test("rejected suggestion states stay out of memory and later saves", async (t) 
   assert.deepEqual(Object.keys((await restarted.invoke("cards")).cards), Object.keys(account).filter((id) => id !== "rule-1"));
 });
 
+test("repository searches preserve separate suggestion states after relaunch", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke } = await start(t, profile);
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const key = "smaller-prs@org/tool";
+  assert.equal((await invoke("card-set", key, { state: "trying" })).ok, true);
+  assert.equal((await invoke("card-set", key + "@direct", { state: "dismissed" })).ok, true);
+  for (const invalid of [key + "@extra", key + "@direct@direct", "smaller-prs@direct", "smaller-prs@../tool@direct"]) {
+    assert.equal((await invoke("card-set", invalid, { state: "trying" })).ok, false);
+  }
+  const restarted = await start(t, profile);
+  await restarted.invoke("github", "profile");
+  const { cards } = await restarted.invoke("cards");
+  assert.equal(cards[key].state, "trying");
+  assert.equal(cards[key + "@direct"].state, "dismissed");
+});
+
+test("pending suggestion actions belong to a single signed-in session", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const started = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  const { invoke } = await start(t, profile, undefined, {
+    beforeEncrypt: (value) => {
+      if (!value.includes("trying")) return;
+      started.resolve();
+      return write.promise;
+    },
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const saving = invoke("card-set", "first", { state: "trying" });
+  await started.promise;
+  const queued = invoke("card-set", "second", { state: "trying" });
+  const reading = invoke("cards");
+  await invoke("sign-out");
+  write.resolve();
+  const replies = await Promise.all([saving, queued, reading]);
+  assert.equal(fs.existsSync(path.join(profile, "cards.enc")), false);
+  assert.deepEqual(replies.map((r) => r.ok), [false, false, false]);
+});
+
 test("quit waits for a pending suggestion state write", async (t) => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
   t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
@@ -282,6 +326,21 @@ test("conversations search issues and pull requests separately, each with a type
   // GitHub rejects issue searches that name neither is:issue nor is:pr.
   assert.match(variables.issues, /^involves:fixture is:issue updated:>=\d{4}-\d{2}-\d{2} sort:updated-desc$/);
   assert.match(variables.pullRequests, /^involves:fixture is:pr updated:>=\d{4}-\d{2}-\d{2} sort:updated-desc$/);
+});
+
+test("a signed-in repository search binds the author to the loaded profile", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke, calls } = await start(t, profile);
+  await invoke("sign-in", token);
+  const search = (login) => invoke("github", "authoredPullRequests", { login, repo: "org/tool" });
+  assert.equal((await search("fixture")).status, 400);
+  await invoke("github", "profile");
+  const before = calls.length;
+  assert.equal((await search("other")).status, 400);
+  assert.equal(calls.length, before);
+  assert.equal((await search("Fixture")).ok, true);
+  assert.match(JSON.parse(calls.at(-1).options.body).variables.q, /^author:Fixture is:pr .* repo:org\/tool sort:created-desc$/);
 });
 
 test("review requests search open pull requests that ask the user, by name or team", async (t) => {
@@ -489,17 +548,18 @@ test("the public view sends no credential, reads only public routes for one user
   assert.deepEqual(await invoke("status"), { ok: true, signedIn: false, kind: null, tokens: { "fine-grained": null, classic: null }, publicLogin: "fixture" });
   routes();
 
+  assert.equal((await invoke("review-feedback", weeklyResponse)).ok, false);
   const shown = await invoke("github", "profile");
   assert.deepEqual([shown.via, JSON.parse(shown.body)], ["public", { id: 1, login: "fixture", name: "Test account", createdAt: "2020-01-01T00:00:00Z", followers: 4, publicRepos: 2 }]);
   assert.equal((await invoke("github", "events", { login: "fixture", page: 1 })).ok, true);
   assert.deepEqual(JSON.parse((await invoke("github", "ownedRepos")).body), [{
     full_name: "fixture/example", private: false, fork: false, archived: false, stargazers_count: 1, forks_count: 0, pushed_at: "2026-01-01T00:00:00Z",
   }]);
-  assert.equal((await invoke("github", "stargazers", { repo: "fixture/example" })).ok, true);
+  assert.equal((await invoke("github", "stargazers", { repo: "fixture/example" })).status, 400);
   assert.equal((await invoke("github", "rateLimit")).ok, true);
   assert.equal(calls.every((c) => !Object.hasOwn(c.options.headers, "Authorization") && c.options.method === undefined && c.options.redirect === "error"), true);
   assert.deepEqual(routes(), ["/users/fixture", "/users/fixture/events/public?per_page=100&page=1",
-    "/users/fixture/repos?type=owner&sort=pushed&per_page=100", "/repos/fixture/example/stargazers?per_page=100", "/rate_limit"]);
+    "/users/fixture/repos?type=owner&sort=pushed&per_page=100", "/rate_limit"]);
 
   // Public pull requests come from issue search, for this username only, shaped to the fields a record needs.
   const searchStart = calls.length;
@@ -510,7 +570,11 @@ test("the public view sends no credential, reads only public routes for one user
   assert.match(searched.searchParams.get("q"), /^author:fixture is:pr is:public created:>=\d{4}-\d{2}-\d{2}$/);
   assert.deepEqual([searched.searchParams.get("sort"), searched.searchParams.get("per_page"), searched.searchParams.get("page")], ["created", "100", "1"]);
   assert.deepEqual(JSON.parse(found.body), { total: 101, incomplete: false, dropped: 1, items: [] });
-  for (const args of [{ login: "someone", page: 1 }, { login: "fixture", page: 4 }, { login: "fixture" }]) {
+  const direct = await invoke("github", "authoredPullRequests", { login: "fixture", page: 1, repo: "org/tool" });
+  assert.equal(direct.ok, true);
+  assert.match(new URL(calls.at(-1).url).searchParams.get("q"), /^author:fixture is:pr is:public .* repo:org\/tool$/);
+  assert.equal(Object.hasOwn(calls.at(-1).options.headers, "Authorization"), false);
+  for (const args of [{ login: "someone", page: 1, repo: "org/tool" }, { login: "someone", page: 1 }, { login: "fixture", page: 4 }, { login: "fixture" }]) {
     assert.equal((await invoke("github", "authoredPullRequests", args)).ok, false);
   }
   routes();
@@ -846,4 +910,92 @@ test("every catalogued source opens by id, and nothing else does", async (t) => 
   for (const id of Object.keys(READING)) assert.equal((await invoke("open-reading", id)).ok, true, `${id} opens`);
   assert.deepEqual(opened, Object.values(READING).map((r) => new URL(r.url).href));
   assert.equal((await invoke("open-reading", "https://code.claude.com/docs/en/best-practices")).status, 400, "a URL from the window is refused");
+});
+
+const weeklyResponse = { week: "2025-11-03", source: "direct", repo: "org/tool", experiment: "integration", rating: "correct", changed: 1 };
+
+test("weekly feedback accepts only bounded answers for a valid week and scope after profile verification", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke, foreign, calls } = await start(t, profile);
+  const save = (item) => invoke("review-feedback", item);
+  assert.equal((await foreign("review-feedback")).status, 403);
+  assert.equal((await save(weeklyResponse)).ok, false);
+  await invoke("sign-in", token);
+  assert.equal((await save(weeklyResponse)).ok, false);
+  await invoke("github", "profile");
+  const before = calls.length;
+  for (const fields of [
+    { week: "2025-11-04" }, { week: "2025-02-31" }, { week: "9999-01-04" }, { week: null },
+    { source: "public" }, { source: "account" }, { repo: "" }, { repo: "org/.." }, { repo: "a/b/c" },
+    { rating: "constructor" }, { experiment: "__proto__" }, { changed: -1 }, { changed: 4 }, { changed: 1.5 },
+    { changed: "1" }, { text: "never stored" }, { user: 2 },
+  ]) assert.equal((await save({ ...weeklyResponse, ...fields })).ok, false, JSON.stringify(fields));
+  assert.equal(fs.existsSync(path.join(profile, "cards.enc")), false);
+  const saved = await save({ ...weeklyResponse, repo: "Org/Tool" });
+  assert.deepEqual(saved.feedback, [weeklyResponse]);
+  assert.equal(calls.length, before, "no GitHub write or read");
+  const encrypted = fs.readFileSync(path.join(profile, "cards.enc"));
+  assert.equal(encrypted.includes("org/tool"), false);
+  assert.equal(encrypted.includes("correct"), false);
+  assert.equal(fs.statSync(path.join(profile, "cards.enc")).mode & 0o777, 0o600);
+});
+
+test("weekly feedback survives a restart separately from card actions, other accounts and failed writes", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  let fail = false;
+  const { invoke } = await start(t, profile, undefined, {
+    beforeEncrypt: () => { if (fail) throw new Error("write blocked"); },
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const save = (patch) => invoke("review-feedback", { ...weeklyResponse, ...patch });
+  await Promise.all([
+    save({}), invoke("card-set", "one", { state: "trying" }), save({ source: "account", repo: "" }),
+    save({ source: "filtered" }), save({ week: "2025-11-10" }), save({ repo: "org/other" }), save({ experiment: "record" }),
+  ]);
+  const saved = await invoke("cards");
+  assert.equal(saved.cards.one.state, "trying");
+  assert.equal(saved.feedback.length, 6);
+  fail = true;
+  assert.equal((await save({ rating: "incorrect" })).ok, false);
+  assert.deepEqual((await invoke("cards")).feedback, saved.feedback);
+  fail = false;
+  const updated = await save({ rating: "changed", changed: 0 });
+  assert.equal(updated.feedback.length, 6);
+  assert.equal(updated.feedback[0].rating, "changed");
+  assert.equal(updated.feedback[0].changed, 0);
+  const other = await start(t, profile, () => Response.json({ id: 2, login: "other" }));
+  await other.invoke("github", "profile");
+  assert.deepEqual((await other.invoke("cards")).feedback, []);
+  await other.invoke("review-feedback", { ...weeklyResponse, rating: "addressed" });
+  const back = await start(t, profile);
+  await back.invoke("github", "profile");
+  assert.deepEqual((await back.invoke("cards")).feedback, updated.feedback);
+  const cleared = await back.invoke("review-feedback", { ...weeklyResponse, rating: null, changed: null });
+  assert.deepEqual(cleared.feedback, updated.feedback.slice(1));
+  assert.equal((await back.invoke("cards")).cards.one.state, "trying");
+});
+
+test("recovered weekly feedback cannot replace a newer answer or restore one that was cleared", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const copy = path.join(profile, `cards-unreadable-${Date.now()}.enc`);
+  fs.writeFileSync(copy, "unreadable");
+  const { invoke } = await start(t, profile);
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  await invoke("review-feedback", weeklyResponse);
+  await invoke("review-feedback", { ...weeklyResponse, rating: null, changed: null });
+  const newer = { ...weeklyResponse, experiment: "trace", rating: "incorrect" };
+  await invoke("review-feedback", newer);
+  const third = { ...weeklyResponse, source: "filtered" };
+  fs.writeFileSync(copy, mockFile({ version: 1, accounts: {}, feedback: {
+    1: [weeklyResponse, { ...newer, rating: "correct" }, third, { ...third, changed: -1 }, null],
+  } }));
+  const back = await start(t, profile);
+  await back.invoke("github", "profile");
+  assert.deepEqual((await back.invoke("cards")).feedback, [newer, third]);
+  assert.equal(fs.existsSync(copy), false);
 });

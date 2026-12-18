@@ -12,7 +12,8 @@ const TOKEN_PAGES = {
 };
 const API = "https://api.github.com";
 // Suggestions cite sources from this catalogue. The renderer asks for a link by id only.
-const { READING } = require(path.join(__dirname, "insights.js"));
+const { READING, REVIEW_EXPERIMENTS, REVIEW_RATINGS, REVIEW_LIMIT, weekOf, reviewKey, hasResponse, updateFeedback } =
+  require(path.join(__dirname, "insights.js"));
 const archive = require(path.join(__dirname, "archive.js"));
 const READING_HOSTS = new Set(["docs.github.com", "github.com", "google.github.io", "chaoss.community", "doi.org", "dora.dev", "code.claude.com"]);
 
@@ -41,8 +42,9 @@ function readIfPresent(file) {
 }
 
 // Encrypts with safeStorage and replaces the target file in one rename.
-async function writeEncrypted(name, text) {
+async function writeEncrypted(name, text, signal) {
   const encrypted = await safeStorage.encryptStringAsync(text);
+  signal?.throwIfAborted();
   const profile = app.getPath("userData");
   const staging = fs.mkdtempSync(path.join(profile, "credential-"));
   try {
@@ -254,6 +256,21 @@ function handle(channel, operation) {
   });
 }
 
+function handleAccount(channel, enqueue, operation) {
+  handle(channel, (...args) => {
+    if (!sessionUser) return { ok: false, error: signInFirst() };
+    const user = sessionUser;
+    const { signal } = session;
+    const sameSession = () => !signal.aborted && sessionUser?.id === user.id;
+    const stale = { ok: false, error: "Session changed." };
+    return enqueue(async () => {
+      if (!sameSession()) return stale;
+      const result = await operation({ user, key: String(user.id), signal }, ...args);
+      return sameSession() ? result : stale;
+    });
+  });
+}
+
 // Counts changes to the saved tokens. A read notes the count with the tokens it uses, so a feed read
 // that spans a token change never joins pages from two different tokens in one slot.
 let tokenEpoch = 0;
@@ -359,15 +376,11 @@ function repoHistory(account, repo) {
 }
 
 // Snapshot keys and the largest value each may take. Rates and shares are between 0 and 1.
-const SNAPSHOT_LIMITS = { merged: 100000, medianMergeHours: HISTORY_DAYS * 24, reworkRate: 1, averageOpen: 10000, waitingShare: 1 };
+const SNAPSHOT_LIMITS = { merged: 100000, medianMergeHours: HISTORY_DAYS * 24, reworkRate: 1, namedFixRate: 1, averageOpen: 10000, waitingShare: 1 };
 const SNAPSHOT_WEEKS = 60;
 
 // The Monday that starts the current week, in UTC.
-function weekStart() {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
-  return d.toISOString().slice(0, 10);
-}
+const weekStart = () => weekOf(new Date().toISOString());
 
 function cleanSnapshot(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -455,27 +468,27 @@ function recordHistory(user, operation, args, data) {
   });
 }
 
-handle("history", () => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("history", withHistory, async ({ key }) => {
   try {
     const store = await loadHistory();
     await saveHistory();
-    const account = store.accounts[String(sessionUser.id)];
+    const account = store.accounts[key];
     const file = readIfPresent(path.join(app.getPath("userData"), HISTORY_FILE));
     return { ok: true, enabled: historyEnabled(), repos: account ? account.repos : {}, snapshots: account?.snapshots || {}, week: weekStart(), bytes: file ? file.length : 0, note: historyNote };
   } catch {
     return { ok: false, error: "Saved history could not be read or saved." };
   }
-}));
+});
 
 // This week's outcome numbers for the signed-in account, replacing any saved earlier in the same week.
-handle("snapshot", (value) => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("snapshot", withHistory, async ({ user, signal }, value) => {
   if (!historyEnabled()) return { ok: false, error: "Saved history is off." };
   const clean = cleanSnapshot(value);
   if (!clean) return { ok: false, error: "Invalid snapshot." };
   try {
-    const account = accountHistory(await loadHistory(), sessionUser);
+    const store = await loadHistory();
+    signal.throwIfAborted();
+    const account = accountHistory(store, user);
     const week = weekStart();
     (account.snapshots || (account.snapshots = {}))[week] = clean;
     scheduleHistorySave();
@@ -483,11 +496,10 @@ handle("snapshot", (value) => withHistory(async () => {
   } catch {
     return { ok: false, error: "The weekly snapshot could not be saved." };
   }
-}));
+});
 
 // Turning saved history on starts recording. Turning it off deletes it for every account on this Mac.
-handle("history-setting", (enabled) => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("history-setting", withHistory, async (_, enabled) => {
   if (typeof enabled !== "boolean") return { ok: false, error: "Invalid setting." };
   const profile = app.getPath("userData");
   try {
@@ -507,13 +519,12 @@ handle("history-setting", (enabled) => withHistory(async () => {
   } catch {
     return { ok: false, error: "The saved history setting could not be changed." };
   }
-}));
+});
 
-handle("clear-history", () => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("clear-history", withHistory, async ({ key, signal }) => {
   try {
     const store = await loadHistory();
-    const key = String(sessionUser.id);
+    signal.throwIfAborted();
     delete store.accounts[key];
     // An unreadable copy set aside earlier may hold this account too. Remember the clear so the copy
     // does not bring it back if it becomes readable.
@@ -527,7 +538,7 @@ handle("clear-history", () => withHistory(async () => {
   } catch {
     return { ok: false, error: "Saved history could not be removed. Try again." };
   }
-}));
+});
 
 // ---------- Saved events ----------
 // What each refresh read from GitHub's Events feed, kept per account so the dashboard can reach past the
@@ -623,8 +634,7 @@ function recordEvents(user, slot, via, args, events, more, readAt) {
   });
 }
 
-handle("event-archive", (feedReads = []) => withEvents(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("event-archive", withEvents, async ({ key }, feedReads = []) => {
   if (!Array.isArray(feedReads) || feedReads.length > SLOTS.length || !feedReads.every(Number.isSafeInteger)) return { ok: false, error: "Invalid feed read times." };
   const level = eventLevel();
   const limits = archive.LEVELS[level] || null;
@@ -636,16 +646,15 @@ handle("event-archive", (feedReads = []) => withEvents(async () => {
     if (store) await saveEvents();
     let bytes = 0;
     try { bytes = fs.statSync(path.join(app.getPath("userData"), EVENTS_FILE)).size; } catch { /* nothing saved yet */ }
-    return { ok: true, level, limits, levels: archive.LEVELS, ...archive.view(store?.accounts[String(sessionUser.id)], feedReads), bytes, note: eventNote };
+    return { ok: true, level, limits, levels: archive.LEVELS, ...archive.view(store?.accounts[key], feedReads), bytes, note: eventNote };
   } catch {
     return { ok: false, level, error: "Saved events could not be read or saved." };
   }
-}));
+});
 
 // Off deletes saved events for every account on this Mac, including copies set aside as unreadable.
 // A lower level takes effect on the next save, which drops the oldest events beyond it.
-handle("event-archive-level", (level) => withEvents(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("event-archive-level", withEvents, async (_, level) => {
   if (!EVENT_LEVELS.includes(level)) return { ok: false, error: "Invalid setting." };
   const profile = app.getPath("userData");
   try {
@@ -667,7 +676,7 @@ handle("event-archive-level", (level) => withEvents(async () => {
   } catch {
     return { ok: false, error: "The saved events setting could not be changed." };
   }
-}));
+});
 
 // ---------- Notes ----------
 // Sticky notes written in Stream → Notes, kept per account in the app's data folder (userData), not in
@@ -746,11 +755,10 @@ function joinNotes(into, from) {
 
 const noteCopy = (n) => ({ id: n.id, text: n.text, color: n.color, pinned: n.pinned, created: n.created, updated: n.updated });
 
-handle("notes", () => withNotes(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("notes", withNotes, async ({ key }) => {
   try {
     const store = await loadNotes();
-    const account = store.accounts[String(sessionUser.id)];
+    const account = store.accounts[key];
     return {
       ok: true, notes: account ? account.notes.map(noteCopy) : [],
       note: notesNote, colors: NOTE_COLORS, limits: { notes: NOTES_MAX, chars: NOTE_CHARS },
@@ -758,12 +766,11 @@ handle("notes", () => withNotes(async () => {
   } catch {
     return { ok: false, error: "Saved notes could not be opened." };
   }
-}));
+});
 
 // Without an id this creates a note. Text, color, and pinned are each optional. Only a text change
 // moves the edited time, so pinning or recoloring does not reorder the list.
-handle("note-save", (input) => withNotes(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("note-save", withNotes, async ({ key, user, signal }, input) => {
   if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Invalid note." };
   const { id, text, color, pinned } = input;
   if ((id !== undefined && (typeof id !== "string" || !NOTE_ID.test(id))) ||
@@ -778,9 +785,8 @@ handle("note-save", (input) => withNotes(async () => {
   } catch {
     return { ok: false, error: "Saved notes could not be opened." };
   }
-  const key = String(sessionUser.id);
-  const account = store.accounts[key] || (store.accounts[key] = { login: sessionUser.login, notes: [] });
-  account.login = sessionUser.login;
+  const account = store.accounts[key] || (store.accounts[key] = { login: user.login, notes: [] });
+  account.login = user.login;
   let note = id ? account.notes.find((n) => n.id === id) : null;
   if (id && !note) return { ok: false, error: "That note was deleted." };
   const before = account.notes.map(noteCopy);
@@ -794,25 +800,24 @@ handle("note-save", (input) => withNotes(async () => {
   if (color !== undefined) note.color = color;
   if (pinned !== undefined) note.pinned = pinned;
   try {
-    await writeEncrypted(NOTES_FILE, JSON.stringify(store));
+    await writeEncrypted(NOTES_FILE, JSON.stringify(store), signal);
   } catch {
     account.notes = before;
     return { ok: false, error: "The note could not be saved. Your text is still in the editor." };
   }
   return { ok: true, note: noteCopy(note) };
-}));
+});
 
-handle("note-delete", (id) => withNotes(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("note-delete", withNotes, async ({ key, signal }, id) => {
   if (typeof id !== "string" || !NOTE_ID.test(id)) return { ok: false, error: "Invalid note." };
   try {
     const store = await loadNotes();
-    const account = store.accounts[String(sessionUser.id)];
+    const account = store.accounts[key];
     const at = account ? account.notes.findIndex((n) => n.id === id) : -1;
     if (at < 0) return { ok: true };
     const [removed] = account.notes.splice(at, 1);
     try {
-      await writeEncrypted(NOTES_FILE, JSON.stringify(store));
+      await writeEncrypted(NOTES_FILE, JSON.stringify(store), signal);
     } catch (error) {
       account.notes.splice(at, 0, removed);
       throw error;
@@ -821,19 +826,18 @@ handle("note-delete", (id) => withNotes(async () => {
   } catch {
     return { ok: false, error: "The note could not be deleted. Try again." };
   }
-}));
+});
 
 // ---------- Suggestion card states ----------
-// What the user said about each suggestion card: trying it, snoozed until a date, or dismissed. Kept
-// per account, encrypted like notes, and only after the user acts on a card. Rule ids and dates only,
-// plus the one number a card was measured by when the user acted, so "trying" can show then and now.
 const CARDS_FILE = "cards.enc";
 const CARDS_VERSION = 1;
 const CARDS_MAX = 300;
-// A rule id, or a rule id and the repository its card was scoped to: rule@owner/repo.
-const CARD_ID = /^[a-z0-9-]{1,60}(@[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})?$/;
-const validCardId = (id) => typeof id === "string" && CARD_ID.test(id) &&
-  !id.split("@")[1]?.split("/").some((part) => part === "." || part === "..");
+function validCardId(id) {
+  if (typeof id !== "string") return false;
+  const [rule, repo, source, extra] = id.split("@");
+  return /^[a-z0-9-]{1,60}$/.test(rule) && (repo === undefined || validRepo(repo))
+    && (source === undefined || source === "direct") && extra === undefined;
+}
 const CARD_STATES = ["trying", "snoozed", "dismissed"];
 const CARD_UNITS = ["share", "hours", "lines", "count"];
 const SNOOZE_MAX_DAYS = 90;
@@ -869,26 +873,29 @@ function cleanCard(c, now = Date.now()) {
   return out;
 }
 
+function cleanFeedback(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 6) return null;
+  const { week, source, repo, experiment, rating, changed } = item;
+  if (typeof week !== "string" || !/^\d{4}-\d\d-\d\d$/.test(week) || weekOf(week) !== week || week >= weekStart()) return null;
+  if (source === "account" ? repo !== "" : !["filtered", "direct"].includes(source) || !validRepo(repo)) return null;
+  if (typeof experiment !== "string" || !Object.hasOwn(REVIEW_EXPERIMENTS, experiment)) return null;
+  if (rating !== null && !(typeof rating === "string" && Object.hasOwn(REVIEW_RATINGS, rating))) return null;
+  if (changed !== null && !(Number.isInteger(changed) && changed >= 0 && changed <= 3)) return null;
+  return { week, source, repo: repo.toLowerCase(), experiment, rating, changed };
+}
+
 async function loadCards() {
   if (cardsStore) return cardsStore;
-  const store = { version: CARDS_VERSION, accounts: {} };
+  const store = { version: CARDS_VERSION, accounts: {}, feedback: {} };
   let reEncrypt = false;
   const encrypted = readIfPresent(path.join(app.getPath("userData"), CARDS_FILE));
   if (encrypted) {
     const { parsed, shouldReEncrypt } = (await decodeStore(encrypted)) || {};
     reEncrypt = Boolean(shouldReEncrypt);
-    if (parsed?.version === CARDS_VERSION && parsed.accounts && typeof parsed.accounts === "object") {
-      for (const [key, cards] of Object.entries(parsed.accounts)) {
-        if (!/^\d+$/.test(key) || !cards || typeof cards !== "object") continue;
-        const clean = {};
-        for (const [id, c] of Object.entries(cards).slice(0, CARDS_MAX)) {
-          const card = validCardId(id) ? cleanCard(c) : null;
-          if (card) clean[id] = card;
-        }
-        store.accounts[key] = clean;
-      }
+    if (validStore(CARDS_VERSION)(parsed)) {
+      joinCards(store, parsed);
     } else {
-      cardsNote = `Saved suggestion states could not be read, so every card starts fresh. ${keptAs(setAside(CARDS_FILE))}`;
+      cardsNote = `Saved suggestion states and feedback could not be read. ${keptAs(setAside(CARDS_FILE))}`;
     }
   }
   cardsNote = await restoreAside(CARDS_FILE, store, validStore(CARDS_VERSION), joinCards, "Suggestion states") || cardsNote;
@@ -900,6 +907,19 @@ async function loadCards() {
 
 // Adds recovered card states for cards the current file says nothing about.
 function joinCards(into, from) {
+  for (const [key, entries] of Object.entries(from.feedback || {})) {
+    if (!/^\d+$/.test(key) || !Array.isArray(entries)) continue;
+    const target = into.feedback[key] || (into.feedback[key] = []);
+    const seen = new Set(target.map(reviewKey));
+    for (const item of entries.slice(0, REVIEW_LIMIT)) {
+      if (target.length >= REVIEW_LIMIT) break;
+      const clean = cleanFeedback(item);
+      if (clean && !seen.has(reviewKey(clean))) {
+        seen.add(reviewKey(clean));
+        target.push(clean);
+      }
+    }
+  }
   for (const [key, cards] of Object.entries(from.accounts)) {
     if (!/^\d+$/.test(key) || !cards || typeof cards !== "object") continue;
     const target = into.accounts[key] || (into.accounts[key] = {});
@@ -911,21 +931,35 @@ function joinCards(into, from) {
   }
 }
 
-handle("cards", () => withCards(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("cards", withCards, async ({ key }) => {
   try {
     const store = await loadCards();
-    return { ok: true, cards: { ...(store.accounts[String(sessionUser.id)] || {}) }, note: cardsNote };
+    return { ok: true, cards: { ...(store.accounts[key] || {}) }, feedback: (store.feedback[key] || []).filter(hasResponse), note: cardsNote };
   } catch {
     return { ok: false, error: "Saved suggestion states could not be opened." };
   }
-}));
+});
+
+handleAccount("review-feedback", withCards, async ({ key, signal }, input) => {
+  const item = cleanFeedback(input);
+  if (!item) return { ok: false, error: "Invalid weekly feedback." };
+  try {
+    const store = await loadCards();
+    const hasRecoveryCopies = asideCopies(CARDS_FILE).length > 0;
+    const previous = store.feedback[key] || [];
+    const entries = updateFeedback(hasRecoveryCopies ? previous : previous.filter(hasResponse), item, hasRecoveryCopies);
+    const feedback = { ...store.feedback, [key]: entries };
+    await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, feedback }), signal);
+    store.feedback = feedback;
+    return { ok: true, feedback: entries.filter(hasResponse) };
+  } catch {
+    return { ok: false, error: "Feedback could not be saved. Your previous response is unchanged." };
+  }
+});
 
 // Sets one card's state, or clears it with state null. The main process stamps the time itself.
-handle("card-set", (id, input) => withCards(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("card-set", withCards, async ({ key, signal }, id, input) => {
   if (!validCardId(id)) return { ok: false, error: "Invalid card." };
-  const key = String(sessionUser.id);
   let card = null;
   if (input !== null) {
     if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Invalid card state." };
@@ -941,18 +975,18 @@ handle("card-set", (id, input) => withCards(async () => {
     if (card) cards[id] = card; else delete cards[id];
     for (const [old, c] of Object.entries(cards)) if (c.state === "snoozed" && Date.parse(c.until) <= Date.now()) delete cards[old];
     if (Object.keys(cards).length > CARDS_MAX) return { ok: false, error: "Too many saved suggestion states." };
-    await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, accounts: { ...store.accounts, [key]: cards } }));
+    await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, accounts: { ...store.accounts, [key]: cards } }), signal);
     store.accounts[key] = cards;
     cardsNote = "";
     return { ok: true, cards: { ...cards } };
   } catch {
     return { ok: false, error: "The suggestion state could not be saved." };
   }
-}));
+});
 
 // ---------- Public view ----------
 // Without a token, a username shows what GitHub serves to anyone: the profile, public events, public
-// repositories, and star dates. These requests carry no credential and count against GitHub's limit
+// repositories, and public pull requests. Requests carry no credential and count against GitHub’s limits
 // for the network address. Only the username is kept, in a plain file, so the view reopens.
 const PUBLIC_FILE = "public-user";
 
@@ -1011,17 +1045,13 @@ function publicRequest(operation, args, login) {
       break;
     }
     case "ownedRepos": return { route: `/users/${login}/repos?type=owner&sort=pushed&per_page=100` };
-    case "stargazers": {
-      if (!validRepo(args?.repo) || !mine(args.repo.split("/")[0])) break;
-      return { route: `/repos/${args.repo}/stargazers?per_page=100`, accept: "application/vnd.github.star+json" };
-    }
     // Public pull requests the username opened in the authored window, by GitHub's issue search. Search has
     // its own limit without a token, 10 requests a minute, apart from the 60 an hour for other reads.
     case "authoredPullRequests": {
-      const { login: asked, page } = args || {};
-      if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3) break;
+      const { login: asked, page, repo } = args || {};
+      if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3 || (repo !== undefined && !validRepo(repo))) break;
       const since = new Date(Date.now() - AUTHORED_DAYS * 864e5).toISOString().slice(0, 10);
-      const q = encodeURIComponent(`author:${login} is:pr is:public created:>=${since}`);
+      const q = encodeURIComponent(`author:${login} is:pr is:public created:>=${since}${repo ? ` repo:${repo}` : ""}`);
       return { route: `/search/issues?q=${q}&sort=created&order=desc&per_page=100&page=${page}` };
     }
     case "rateLimit": return { route: "/rate_limit" };
@@ -1033,19 +1063,21 @@ function publicRequest(operation, args, login) {
 // branches, or commits, so the window marks those unknown rather than zero.
 function shapePublicSearch(body) {
   const data = JSON.parse(body);
-  if (!Array.isArray(data?.items) || !Number.isInteger(data.total_count) || data.total_count < 0) {
+  if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.total_count) || data.total_count < 0) {
     throw new Error("Invalid public search response.");
   }
   const repoOf = (url) => {
     const match = typeof url === "string" ? /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/.exec(url) : null;
     return match && validRepo(match[1]) ? match[1] : null;
   };
-  const items = data.items.filter((i) => i?.pull_request && Number.isInteger(i.number) && repoOf(i.repository_url)).map((i) => ({
-    repo: repoOf(i.repository_url), number: i.number, title: typeof i.title === "string" ? i.title : "", state: i.state === "open" ? "open" : "closed",
+  const items = data.items.filter((i) => i?.pull_request && Number.isSafeInteger(i.number) && i.number > 0 && repoOf(i.repository_url)
+    && typeof i.title === "string" && (i.state === "open" || (i.state === "closed" && (i.pull_request.merged_at === null
+      || Number.isFinite(Date.parse(i.pull_request.merged_at)))))).map((i) => ({
+    repo: repoOf(i.repository_url), number: i.number, title: i.title, state: i.state,
     draft: Boolean(i.draft), createdAt: i.created_at, closedAt: i.closed_at || null, mergedAt: i.pull_request.merged_at || null,
     author: typeof i.user?.login === "string" ? i.user.login : null, authorType: typeof i.user?.type === "string" ? i.user.type : null,
   }));
-  return JSON.stringify({ total: data.total_count, incomplete: Boolean(data.incomplete_results), dropped: data.items.length - items.length, items });
+  return JSON.stringify({ total: data.total_count, incomplete: data.incomplete_results !== false, dropped: data.items.length - items.length, items });
 }
 
 async function publicRead(operation, args, login, signal) {
@@ -1368,11 +1400,12 @@ function githubRequest(operation, args) {
       return { route: "/graphql", body: { query: CONVERSATIONS_QUERY, variables: { issues: q("is:issue"), pullRequests: q("is:pr") } } };
     }
     case "authoredPullRequests": {
-      const { login, after } = args || {};
+      const { login, after, repo } = args || {};
+      if (repo !== undefined && !validRepo(repo)) break;
       if (typeof login !== "string" || !LOGIN.test(login)) break;
       if (after !== undefined && (typeof after !== "string" || !CURSOR.test(after))) break;
       const since = new Date(Date.now() - AUTHORED_DAYS * 864e5).toISOString().slice(0, 10);
-      return { route: "/graphql", body: { query: AUTHORED_QUERY, variables: { q: `author:${login} is:pr created:>=${since} sort:created-desc`, after: after ?? null } } };
+      return { route: "/graphql", body: { query: AUTHORED_QUERY, variables: { q: `author:${login} is:pr created:>=${since}${repo ? ` repo:${repo}` : ""} sort:created-desc`, after: after ?? null } } };
     }
     case "reviewedPullRequests": {
       const { login, after } = args || {};
@@ -1545,7 +1578,7 @@ function shapeBody(operation, body, { search = false } = {}) {
   }
   if (operation === "stargazers") {
     const stars = JSON.parse(body);
-    return JSON.stringify((Array.isArray(stars) ? stars : []).map((s) => s?.starred_at).filter((t) => typeof t === "string"));
+    return JSON.stringify(Array.isArray(stars) ? stars.map((s) => typeof s?.starred_at === "string" ? s.starred_at : null) : null);
   }
   if (operation === "rateLimit") {
     const resources = JSON.parse(body)?.resources || {};
@@ -1574,6 +1607,9 @@ handle("github", async (operation, args, slot) => {
   if (!SLOTS.some((s) => credential.tokens[s])) {
     const login = slot === undefined ? readPublicLogin() : null;
     return login ? publicRead(operation, args, login, credential.signal) : { ok: false, status: 401, error: "Sign in first." };
+  }
+  if (operation === "authoredPullRequests" && args.repo && args.login.toLowerCase() !== sessionUser?.login.toLowerCase()) {
+    return { ok: false, status: 400, error: "Search your own pull requests after loading your profile." };
   }
   const order = tokenOrder(operation, credential.tokens, slot);
   if (!order.length) {

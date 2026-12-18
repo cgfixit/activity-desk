@@ -30,7 +30,7 @@ function element() {
   });
 }
 
-function loadRenderer() {
+function loadRenderer(bridge = {}) {
   const elements = new Map();
   const document = {
     getElementById(id) {
@@ -44,7 +44,7 @@ function loadRenderer() {
   const window = {
     addEventListener() {},
     removeEventListener() {},
-    desk: { status: async () => ({ ok: true, signedIn: false }) },
+    desk: { status: async () => ({ ok: true, signedIn: false }), ...bridge },
   };
   const context = {
     window,
@@ -62,6 +62,30 @@ function loadRenderer() {
   }
   return context.DESK_TEST;
 }
+
+test("public Footprint needs just the repository list and paginated star dates stay unknown when signed in", async () => {
+  const calls = [];
+  const desk = loadRenderer({
+    github: async (op) => {
+      calls.push(op);
+      const data = op === "ownedRepos" ? [{ full_name: "me/a", stargazers_count: 1, forks_count: 0 }]
+        : op === "stargazers" ? ["2026-01-02T12:00:00Z"] : {};
+      return { ok: true, body: JSON.stringify(data), link: op === "stargazers" ? '<next>; rel="next"' : "" };
+    },
+    history: async () => { calls.push("history"); return { ok: true }; },
+  });
+  desk.setState({ public: true });
+  const { fp, saved } = await desk.footprint();
+  assert.deepEqual(calls, ["ownedRepos"]);
+  assert.equal(saved, null);
+  assert.equal(fp.repos[0].stargazers_count, 1);
+  assert.equal(fp.stars["me/a"], undefined);
+  desk.setState({ public: false });
+  const signed = await desk.footprint();
+  assert.ok(calls.includes("stargazers"));
+  assert.equal(signed.fp.stars["me/a"], undefined);
+  assert.equal(signed.fp.issues.length, 1);
+});
 
 test("a narrowed token shows 0 live private events, the saved count, and the access tip", async () => {
   const desk = loadRenderer();
@@ -193,4 +217,239 @@ test("Patterns shows agent work with the token that supplied it, and says a toke
   pub.setState(state({ public: true, tokens: {}, tokenUse: null, prInfo: searched }));
   const pubHtml = pub.patternsHtml();
   assert.match(pubHtml.slice(pubHtml.indexOf("<h4>Agent work</h4>")), /^<h4>Agent work<\/h4><span class="src">Pull requests you opened<\/span><p class="note">Needs a token\./);
+});
+
+const searchNode = (number, repo = "org/tool") => ({
+  __typename: "PullRequest", repository: { nameWithOwner: repo }, author: { login: "me" }, number,
+  state: "OPEN", merged: false, title: "Add coverage", createdAt: "2026-06-03T12:00:00Z", reviews: { totalCount: 0, nodes: [] },
+});
+const searchResult = (nodes, fields = {}) => ({
+  ok: true, body: JSON.stringify({ data: { search: { nodes, issueCount: nodes.length, pageInfo: { hasNextPage: false }, ...fields } } }),
+});
+
+test("a lost search page, count or token cannot replace a weekly snapshot, even if the joined totals agree", async () => {
+  let answer;
+  let saved = 0;
+  const desk = loadRenderer({ github: (...args) => answer(...args), saveSnapshot: async () => { saved++; return { ok: true }; } });
+  desk.setState({ user: { login: "me" }, savedHistory: { enabled: true }, refreshedAt: new Date("2026-06-04T12:00:00Z") });
+  const one = searchNode(1);
+  for (const [why, response] of [
+    ["missing count", searchResult([one], { issueCount: null })],
+    ["missing page info", searchResult([one], { pageInfo: null })],
+    ["lost cursor", searchResult([one], { pageInfo: { hasNextPage: true } })],
+    ["duplicate", searchResult([one, one], { issueCount: 1 })],
+    ["larger count", searchResult([one], { issueCount: 2 })],
+    ["smaller count", searchResult([one], { issueCount: 0 })],
+    ["wrong author", searchResult([{ ...one, author: { login: "other" } }])],
+  ]) {
+    answer = () => response;
+    await desk.snapshot(await desk.search());
+    assert.equal(saved, 0, why);
+  }
+  desk.setState({ tokens: { classic: {}, "fine-grained": {} } });
+  for (const other of [{ ok: false, status: 403 }, searchResult([searchNode(2)], { issueCount: 2 })]) {
+    answer = (operation, args, slot) => slot === "classic" ? other : searchResult([one]);
+    const load = await desk.search();
+    assert.equal(load.loaded, load.total);
+    await desk.snapshot(load);
+    assert.equal(saved, 0);
+  }
+  answer = () => searchResult([]);
+  await desk.snapshot(await desk.search());
+  assert.equal(saved, 1, "a complete zero is valid");
+});
+
+test("repository searches stay inside the signed-in author and repository on every page", async () => {
+  const calls = [];
+  const desk = loadRenderer({ github: (operation, args) => {
+    calls.push(args);
+    return args.after ? searchResult([searchNode(2), searchNode(3, "org/other")], { issueCount: 3 })
+      : searchResult([searchNode(1)], { issueCount: 3, pageInfo: { hasNextPage: true, endCursor: "second" } });
+  } });
+  desk.setState({ user: { login: "ME" } });
+  const load = await desk.search("org/Tool");
+  assert.deepEqual(calls.map((a) => [a.repo, a.after]), [["org/Tool", undefined], ["org/Tool", "second"]]);
+  assert.deepEqual(Object.keys(load.info), ["org/tool#1", "org/tool#2"]);
+  assert.equal(load.partial, true);
+});
+
+test("public repository reads stop at three pages and disclose unusable rows and interrupted searches", async () => {
+  const calls = [];
+  let failAt;
+  const desk = loadRenderer({ github: (op, args) => {
+    calls.push([args.login, args.repo, args.page]);
+    if (args.page === failAt) return { ok: false, status: 429 };
+    const items = Array.from({ length: 100 }, (_, i) => ({
+      repo: "org/tool", author: "me", number: (args.page - 1) * 100 + i + 1, title: "Sample", state: "open", createdAt: "2026-06-01T12:00:00Z",
+    }));
+    if (args.page === 2) items[0].repo = "org/other";
+    return { ok: true, body: JSON.stringify({ total: 401, items, dropped: 0, incomplete: false }) };
+  } });
+  desk.setState({ public: true, user: { login: "me" } });
+  const first = await desk.search("org/tool");
+  assert.deepEqual(calls, [1, 2, 3].map((page) => ["me", "org/tool", page]));
+  assert.deepEqual([first.loaded, first.total, first.capped, first.partial], [299, 401, true, true]);
+  failAt = 2;
+  const next = await desk.search("org/tool");
+  assert.match(next.issue, /10 searches a minute/);
+  assert.equal(next.loaded, 100);
+  assert.equal(insights.completePullRequestSearch(next), false);
+});
+
+test("Suggestions compares direct and filtered medians without mutating account data or accepting a stale read", async () => {
+  const pr = (number, seconds) => ({
+    repo: "org/tool", author: "me", number, title: "Synthetic", state: "closed",
+    createdAt: "2026-06-01T12:00:00Z", mergedAt: new Date(Date.parse("2026-06-01T12:00:00Z") + seconds * 1000).toISOString(),
+  });
+  const subset = [pr(1, 360), pr(2, 420), pr(3, 510)];
+  const info = Object.fromEntries(subset.map((p) => [insights.prKey(p.repo, p.number), insights.normalizeSearchPullRequest(p)]));
+  const authored = { info, loaded: 3, total: 50, days: 90, capped: true };
+  const all = [...subset, pr(4, 75), pr(5, 96)];
+  const result = { ok: true, via: "public", body: JSON.stringify({ total: all.length, items: all }) };
+  let answer = () => result;
+  const desk = loadRenderer({ github: () => answer() });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ public: true, user: { login: "me" }, refreshedAt: new Date("2026-06-05T12:00:00Z"),
+    suggestScope: "org/tool", prInfo: info, prLookup: { authored }, ledger: { authoredPullRequests: 3 } });
+  assert.match(desk.suggestionsHtml(), /Account filter.*3 of 50 \(capped\)/);
+  assert.match(desk.suggestionsHtml(), /This filter may miss work/);
+  await desk.searchRepository("org/tool");
+  const direct = desk.suggestionsHtml();
+  assert.match(direct, /From account search.*3 opened · 3 merged · 7m 00s/);
+  assert.match(direct, /From repository search.*5 opened · 5 merged · 6m 00s/);
+  assert.equal(desk.getState().prLookup.authored, authored);
+  assert.equal(desk.getState().ledger.authoredPullRequests, 3);
+  assert.match(direct, /Repository searches used 1 Search request/);
+  assert.deepEqual(Object.keys(desk.getState().prInfo), ["org/tool#1", "org/tool#2", "org/tool#3"]);
+  answer = () => ({ ok: false, status: 429, via: "public" });
+  await desk.searchRepository("org/tool");
+  assert.match(desk.suggestionsHtml(), /10 searches a minute/);
+  assert.match(desk.suggestionsHtml(), /Repository searches used 2 Search requests/);
+  assert.match(desk.suggestionsHtml(), /5 opened · 5 merged/);
+  answer = () => ({ ok: true, body: JSON.stringify({ total: 2, items: [] }) });
+  await desk.searchRepository("org/tool");
+  assert.match(desk.suggestionsHtml(), /Keeping the previous repository result/);
+  const pending = Promise.withResolvers();
+  answer = () => pending.promise;
+  const read = desk.searchRepository("org/tool");
+  desk.setState({ suggestScope: "", repoSample: null });
+  pending.resolve(result);
+  await read;
+  assert.equal(desk.getState().repoSample, null);
+  assert.doesNotMatch(desk.suggestionsHtml(), /From repository search/);
+});
+
+test("repository searches keep trial comparisons separate from the account filter", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const repo = "org/tool";
+  const at = new Date("2026-06-08T00:00:00Z");
+  const load = (count, hours) => ({
+    info: Object.fromEntries(Array.from({ length: count }, (_, i) => [insights.prKey(repo, i + 1), {
+      number: i + 1, title: "Synthetic", repo, author: "me", merged: true, state: "MERGED", createdAt: "2026-06-01T00:00:00Z",
+      mergedAt: new Date(Date.parse("2026-06-01") + (i < 6 ? 8 : hours) * 36e5).toISOString(),
+    }])), loaded: count, total: 13, capped: count < 13, days: 90,
+  });
+  const authored = load(6, 8);
+  const saved = { state: "trying", at: "2026-06-02T00:00:00Z", metric: { label: "Median time to merge", unit: "hours", value: 8 } };
+  const key = "limit-open-work@org/tool";
+  desk.setState({ user: { login: "me", id: 1 }, refreshedAt: at, suggestScope: repo,
+    prInfo: authored.info, prLookup: { authored }, cards: { [key]: saved } });
+  assert.match(desk.suggestionsHtml(), /8.0 h → <strong>8.0 h/);
+  desk.setState({ repoSample: { repo, at, load: load(13, 2) } });
+  assert.doesNotMatch(desk.suggestionsHtml(), /trying-panel/);
+  desk.setState({ cards: { [key + "@direct"]: saved } });
+  assert.match(desk.suggestionsHtml(), /8.0 h → <strong>2.0 h/);
+  desk.setState({ repoSample: null });
+  assert.doesNotMatch(desk.suggestionsHtml(), /trying-panel/);
+});
+
+test("weekly review keeps failed, partial and genuinely empty searches distinct and never prints raw titles", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ user: { login: "me" }, public: true, refreshedAt: new Date("2026-06-08T00:00:00Z") });
+  assert.match(desk.suggestionsHtml(), /authored search is unavailable/);
+  const authored = { info: {}, days: 90, loaded: 0, total: 0, public: true };
+  desk.setState({ prLookup: { authored } });
+  const empty = desk.suggestionsHtml();
+  assert.match(empty, /0 opened · 0 merged/);
+  assert.doesNotMatch(empty, /Limited sample/);
+  const info = Object.fromEntries([0, 1, 2].map((n) => ["org/tool#" + (n + 1), insights.normalizeSearchPullRequest({
+    repo: "org/tool", number: n + 1, title: "<i>private detail</i>", author: "me", state: "closed",
+    createdAt: "2026-05-31T12:00:00Z", mergedAt: new Date(Date.parse("2026-06-01") + n * 20000).toISOString(),
+  })]));
+  desk.setState({ prLookup: { authored: { ...authored, info, loaded: 3, total: 3, issue: "Second token failed." } } });
+  const html = desk.suggestionsHtml();
+  assert.match(html, /Limited sample.*0 opened · 3 merged/);
+  assert.match(html, /3 of 3 merges fell into 1 group/);
+  assert.match(html, /data-open-repo="org\/tool" data-open-number="3"/);
+  assert.match(html, /combined changes/);
+  assert.doesNotMatch(html, /private detail/);
+});
+
+function reviewState() {
+  return { user: { login: "me", id: 7 }, refreshedAt: new Date("2026-06-08T00:00:00Z"),
+    prLookup: { authored: { info: {}, loaded: 0, total: 0, days: 90 } } };
+}
+
+test("weekly review flags the four-week comparison when it reaches beyond the search", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ ...reviewState(), public: true, reviewWeek: "2026-03-16" });
+  const early = desk.suggestionsHtml();
+  assert.match(early, /Limited sample/);
+  assert.match(early, /2026-02-23.*2026-03-22.*2026-03-10/);
+  assert.doesNotMatch(early, /No overlapping group/);
+  desk.setState({ reviewWeek: "2026-04-06" });
+  assert.doesNotMatch(desk.suggestionsHtml(), /Limited sample/);
+});
+
+test("public weekly feedback stays in memory and reports zero changed decisions separately from no result", async () => {
+  let writes = 0;
+  const desk = loadRenderer({ setReviewFeedback: () => { writes++; } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ ...reviewState(), public: true, reviewWeek: "2026-05-25" });
+  await desk.rateReview({ rating: "correct" });
+  await desk.rateReview({ changed: 0 });
+  const html = desk.suggestionsHtml();
+  assert.match(html, /Temporary for this visit/);
+  assert.match(html, /data-rating="correct" aria-pressed="true"/);
+  assert.match(html, /value="0" selected>0 of 3/);
+  desk.setState({ reviewWeek: "2026-06-01" });
+  const next = desk.suggestionsHtml();
+  assert.match(next, /Earlier responses.*Correct × 1.*0 of 3 tries/);
+  assert.doesNotMatch(next, /aria-pressed="true"/);
+  await desk.rateReview({ rating: "incorrect" });
+  assert.match(desk.responseList(), /Responses \(2\)/);
+  await desk.rateReview({ rating: null, changed: null });
+  assert.match(desk.responseList(), /Responses \(1\)/);
+  assert.equal(writes, 0);
+  const fresh = loadRenderer();
+  fresh.setState({ ...reviewState(), public: true });
+  assert.match(fresh.responseList(), /No responses/);
+});
+
+test("weekly feedback waits for acknowledgement and a late reply stays on its original week", async () => {
+  const pending = Promise.withResolvers();
+  let next;
+  const desk = loadRenderer({ setReviewFeedback: (item) => { next = item; return pending.promise; } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState(reviewState());
+  const saving = desk.rateReview({ rating: "addressed" });
+  assert.match(desk.suggestionsHtml(), /Saving…/);
+  assert.doesNotMatch(desk.suggestionsHtml(), /aria-pressed="true"/);
+  desk.setState({ reviewWeek: "2026-05-25" });
+  pending.resolve({ ok: true, feedback: [next] });
+  await saving;
+  assert.doesNotMatch(desk.suggestionsHtml(), /aria-pressed="true"/);
+  assert.deepEqual(JSON.parse(JSON.stringify(next)), { week: "2026-06-01", source: "account", repo: "", experiment: "record", rating: "addressed", changed: null });
+  desk.setState({ reviewWeek: "" });
+  assert.match(desk.suggestionsHtml(), /data-rating="addressed" aria-pressed="true"/);
+
+  const denied = loadRenderer({ setReviewFeedback: async () => ({ ok: false, error: "Storage unavailable" }) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  denied.setState({ ...reviewState(), feedback: [next] });
+  await denied.rateReview({ rating: "incorrect" });
+  assert.match(denied.suggestionsHtml(), /data-rating="addressed" aria-pressed="true"/);
+  assert.match(denied.suggestionsHtml(), /Storage unavailable/);
 });

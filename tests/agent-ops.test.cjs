@@ -134,7 +134,7 @@ test("solo operator: passing checks leave AI review as the gap, and both togethe
   const checksOnly = read(account(rows(10, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }])));
   assert.deepEqual([checksOnly.agents.gate.covered, checksOnly.agents.gate.known], [10, 10]);
   assert.equal(checksOnly.checked("review-before-merge").status, "clear", "every merge sat behind a passing check");
-  assert.ok(checksOnly.observations.some((o) => o.title === "Nearly every merge went in behind passing checks"));
+  assert.ok(checksOnly.observations.some((o) => o.title === "Nearly every merge now shows passing checks"));
 
   const mixed = read(account(rows(10, (i) => [`claude/t${i}`, "MERGED", { checks: i < 6 ? "passed" : "none" }])));
   assert.equal(mixed.card("review-before-merge").title, "Put a required check in front of every merge");
@@ -163,6 +163,26 @@ test("check results that could not be read are never counted as missing checks",
   assert.equal(checked("work-agent-queue").status, "unavailable");
 });
 
+test("passing checks do not outrank requested changes, open threads or newer work", () => {
+  const review = { login: "reviewer", bot: false, at: at(50), state: "changes_requested" };
+  const checked = { checks: "passed", lastCommitAt: at(51) };
+  const info = account([
+    ["claude/other", "OPEN", checked],
+    ["codex/newer", "OPEN", { ...checked, reviews: 1, reviewList: [{ ...review, state: "approved" }], lastCommitAt: at(49) }],
+    ["codex/changes", "OPEN", { ...checked, reviews: 1, reviewList: [review], aiThreads: { open: 2, n: 2 } }],
+    ["codex/partial", "OPEN", { ...checked, reviews: 12, reviewList: [review], lastCommitAt: at(49) }],
+  ]);
+  const { card, agents } = read(info);
+  const queue = card("work-agent-queue");
+  assert.equal(queue.targets[0].number, 3);
+  assert.match(queue.targets[0].text, /changes requested.*2 open AI threads/);
+  assert.match(queue.targets[1].text, /commit after review/);
+  assert.match(queue.act[0][0], /requested changes/);
+  assert.doesNotMatch(queue.title + queue.seen, /ready|wait on you/);
+  assert.equal(agents.queue.passed.find((r) => r.number === 4).review.incomplete, true);
+  assert.equal(insights.summarizeWaiting({ prInfo: info, login: "me", now: NOW }).changes[0].number, 3);
+});
+
 test("the operator queue sorts open agent pull requests by what they wait on", () => {
   const { agents, observations, card } = read(account([
     ...rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]),
@@ -175,10 +195,10 @@ test("the operator queue sorts open agent pull requests by what they wait on", (
     ["feature-mine", "OPEN", { checks: "passed" }],
   ]));
   const q = agents.queue;
-  assert.deepEqual([q.open, q.ready.length, q.failing.length, q.running.length, q.draft.length, q.unchecked.length, q.unknown.length], [6, 2, 1, 1, 1, 1, 0]);
+  assert.deepEqual([q.open, q.passed.length, q.failing.length, q.running.length, q.draft.length, q.unchecked.length, q.unknown.length], [6, 2, 1, 1, 1, 1, 0]);
   assert.ok(observations.some((o) => o.id === "agent-queue"));
   const queue = card("work-agent-queue");
-  assert.equal(queue.title, "Clear the agent pull requests that are ready before starting more");
+  assert.equal(queue.title, "Review open agent pull requests with completed checks");
   assert.equal(queue.metric.value, 3);
   assert.match(queue.targets[0].text, /^me\/app #7 \(Claude\): checks passed, open \d+ days$/);
   assert.deepEqual(queue.reading, ["dora-wip", "gh-auto-merge"]);
@@ -285,13 +305,13 @@ test("merges left with an open AI review thread are compared with fully answered
   assert.deepEqual([g.a.n, g.a.followed, g.b.n, g.b.followed], [8, 7, 16, 0]);
   assert.deepEqual([agents.threads.merges, agents.threads.n, agents.threads.open, agents.threads.withOpen], [24, 48, 8, 8]);
   const finding = observations.find((o) => o.id === "ai-threads");
-  assert.equal(finding.title, "Merges with an AI review thread left open were followed by fixes more often");
+  assert.equal(finding.title, "Fix titles more often named merges with an AI review thread open now");
   assert.equal(finding.tone, "warn");
   const c = card("settle-ai-threads");
   assert.equal(c.tone, "warn");
   assert.deepEqual(c.reading, ["gh-conversation-resolution"]);
-  assert.match(c.targets[0].text, /^me\/app #\d+ \(Claude\): merged with 1 of 2 AI review threads open$/);
-  assert.match(card("trace-follow-up-fixes").act.map((a) => a[0]).join(" "), /Start with the merges that went in with an AI review thread still open/);
+  assert.match(c.targets[0].text, /^me\/app #\d+ \(Claude\): 1 of 2 AI review threads open now$/);
+  assert.match(card("trace-follow-up-fixes").act.map((a) => a[0]).join(" "), /Start with merges that still have an open AI review thread/);
 });
 
 test("the AI review thread card waits for enough threads, stays quiet when they are answered, and needs a token in the public view", () => {
@@ -347,7 +367,7 @@ test("repository setup facts say where a required check comes from, and keep wha
   assert.equal(insights.setupFacts(null), null);
 });
 
-test("setup beside outcomes: a required check merges got past, the missing instructions file, and auto-merge to allow", () => {
+test("setup beside outcomes: current checks versus required checks, the missing instructions file, and auto-merge to allow", () => {
   // Twelve agent merges: six in me/app (three without a passing check), six in me/api with no check at all.
   const info = {};
   for (let i = 0; i < 12; i += 1) {
@@ -369,13 +389,13 @@ test("setup beside outcomes: a required check merges got past, the missing instr
   const chance = insights.chanceBudget({ prs: prPatterns, outcomes, agents });
   const observations = insights.deriveObservations({ prs: prPatterns, review, outcomes, chance, agents });
   const finding = observations.find((o) => o.id === "agent-setup");
-  assert.equal(finding.title, "A required check did not hold agent merges in me/app");
+  assert.equal(finding.title, "Check the merge requirements in me/app");
   const s = insights.deriveSuggestions({ login: "me", now: NOW, prPatterns, review, prInfo: info, outcomes, agents, observations, chance });
   const card = (id) => s.items.find((c) => c.id === id);
   const gate = card("review-before-merge");
-  assert.match(gate.act[0][0], /^In me\/app, open the branch protection rule on the default branch and turn on "Do not allow bypassing the above settings"/);
+  assert.match(gate.act[0][0], /^In me\/app, verify the target branch and the required check at merge time/);
   assert.ok(gate.reading.includes("gh-protected-branches"));
-  assert.equal(gate.targets[0].text, "me/app: a check is required by branch protection, yet 3 agent merges went in without a passing one");
+  assert.equal(gate.targets[0].text, "me/app: a check is required today, 3 agent merges without a passing result now");
   assert.match(gate.targets.map((t) => t.text).join("\n"), /me\/api: 6 merges with no check on the last commit, none required on the default branch/);
   const files = card("write-agent-instructions");
   assert.deepEqual(files.targets.map((t) => t.text), ["me/api: 6 agent merges, no agent instructions at the root"]);

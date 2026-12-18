@@ -1,12 +1,12 @@
 # Web version (public view)
 
-The Pages workflow publishes the app's public view as a web page at `https://cgfixit.github.io/activity-desk/`. Enter a GitHub username to see what GitHub serves to anyone: public events, public pull requests found by search, public repositories, and stars.
+[Open the public demo](https://cgfixit.github.io/activity-desk/). Enter a GitHub username to see public events, pull requests and repositories. **Footprint** shows current star and fork totals. The web version skips star dates and traffic.
 
-## What it leaves out
+Open **Suggestions** for the [Weekly retrospective](user-guide.md#weekly-retrospective). Compare an account filter with **Search this repository**, or type `owner/repository` in **All repositories**. Each public search reads up to three pages of 100 pull requests. The account refresh and each repository search share GitHub’s limit of 10 searches a minute. Other public reads share 60 requests an hour per network address.
 
-The web version keeps no token. Signing in, notes, saved history, saved events, and suggestion card states stay in the macOS app. Every account's project pages share the `cgfixit.github.io` origin and its browser storage, so a token saved there could be read by script on any other Pages site in the account. Without a token there is nothing on that origin worth taking. The page stores only the last username, so it can reopen the same view.
+## What stays local
 
-GitHub allows 60 requests an hour without a token, counted for the visitor's network address, plus 10 searches a minute.
+The web version accepts no token. Signing in, notes, saved history, saved events and saved suggestion cards stay in the macOS app. Pages sites under `cgfixit.github.io` share browser storage. This view can remember the last username, seen timestamp and custom agent prefixes. **Sign out** removes the username. Weekly ratings and results stay in memory and disappear on reload or sign-out. Public search does not supply review or commit times, so it cannot assess changes after review.
 
 ## How it is built
 

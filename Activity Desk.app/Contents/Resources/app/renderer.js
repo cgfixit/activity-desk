@@ -14,7 +14,7 @@ const AUTHORED_PAGES = 3; // 100 pull requests per page
 const AUTHORED_DAYS = 90; // matches the authored search window in main.js
 const FOOTPRINT_REPOS = 10; // most recently pushed repositories you own
 const STAR_DATES_MAX = 100;
-const HISTORY_YEARS = 20; // matches the batched year limit in main.js // star dates are read for repositories with at most one page of stars
+const HISTORY_YEARS = 20; // matches the batched year limit in main.js
 const TRAFFIC_CONCURRENCY = 4;
 const GLYPHS = { PushEvent: "↑", PullRequestEvent: "⇄", IssuesEvent: "◉", IssueCommentEvent: "✎", CreateEvent: "+", DeleteEvent: "−", PullRequestReviewEvent: "✓", ReleaseEvent: "◆", WatchEvent: "★", ForkEvent: "⑂" };
 const CHIPS = [["all", "All"], ["push", "Pushes"], ["pr", "Pull requests"], ["issue", "Issues"], ["comment", "Comments"], ["branch", "Branches"], ["agent", "Agents"]];
@@ -23,7 +23,6 @@ const PUSH_BURST_MINUTES = 60; // pushes to one branch this close together read 
 const CONVERSATION_GLYPHS = { comment: "✎", review: "✓", inline: "‹›" };
 const CONVERSATION_LABELS = { comment: "Comment", review: "Review", inline: "Review comment" };
 const TEXT_PREVIEW = 180;
-const PUBLIC_STAR_REPOS = 3; // star dates read without a token, to stay inside 60 requests an hour
 // What the public view cannot load, by the key each view reads its explanation from.
 const NEEDS_TOKEN = {
   year: "The contribution calendar needs a token.",
@@ -32,7 +31,7 @@ const NEEDS_TOKEN = {
   conversations: "Conversations need a token.",
   requests: "Review requests need a token.",
   notifications: "Unread notifications need a classic token.",
-  footprint: "Repository traffic needs a token. Stars and forks are public.",
+  footprint: "Traffic and star dates need a token. Star and fork totals are public.",
   history: "Saved history needs a token.",
   health: "Dependabot alerts and community profiles need a token.",
 };
@@ -57,6 +56,14 @@ const initialState = {
   snapshotSaved: false,
   cards: {},
   suggestScope: "",
+  reviewWeek: "",
+  feedback: [],
+  feedbackPending: "",
+  feedbackError: null,
+  repoSample: null,
+  repoPending: "",
+  repoRequests: 0,
+  repoError: "",
   rateLimit: null,
   tokenMeta: null,
   footprint: null,
@@ -192,7 +199,11 @@ async function api(account, operation, args, slot) {
   const result = await window.desk.github(operation, args, slot);
   if (account !== state) throw new Error("Session changed.");
   // A request the main process refused before sending (status 400 without a response) costs nothing.
-  if (result.via != null || result.status === 0) account.ledger[operation] = (account.ledger[operation] || 0) + 1 + (result.skipped?.length || 0);
+  if (result.via != null || result.status === 0) {
+    const count = 1 + (result.skipped?.length || 0);
+    if (account.repoPending) account.repoRequests += count;
+    else account.ledger[operation] = (account.ledger[operation] || 0) + count;
+  }
   if (result.remaining != null) account.remaining = result.remaining;
   const accepted = recordToken(account, operation, result);
   if (result.ok && SLOTS.includes(result.via)) (account.answered[operation] || (account.answered[operation] = new Set())).add(result.via);
@@ -293,7 +304,7 @@ async function saveWeeklySnapshot(account, mine) {
   account.snapshotSaved = false;
   const h = account.savedHistory;
   if (account.public || !h?.enabled) return;
-  if (!mine || mine.capped || mine.partial || mine.issue || mine.loaded < mine.total) {
+  if (!I.completePullRequestSearch(mine)) {
     account.errors.snapshot = "A weekly snapshot needs a complete search for pull requests you opened. This refresh kept the previously saved weeks.";
     return;
   }
@@ -438,14 +449,13 @@ async function loadFootprint(account) {
   const own = data.filter((r) => !r.fork && !r.archived);
   const repos = own.slice().sort((a, b) => String(b.pushed_at).localeCompare(String(a.pushed_at))).slice(0, FOOTPRINT_REPOS);
   const fp = { repos, listed: own.length, more: data.length >= 100, traffic: {}, stars: {}, denied: "", issues: [] };
+  if (account.public) return { fp: { ...fp, denied: NEEDS_TOKEN.footprint }, saved: null };
   const read = async (repo) => {
     const t = {};
     for (const kind of ["views", "clones", "referrers"]) t[kind] = (await api(account, "traffic", { repo: repo.full_name, kind })).data;
     fp.traffic[repo.full_name] = t;
   };
-  // Traffic is never public. The public view reads the repository list and a few star dates only.
-  if (account.public) fp.denied = NEEDS_TOKEN.footprint;
-  else if (repos.length) {
+  if (repos.length) {
     try {
       await read(repos[0]);
     } catch (error) {
@@ -460,18 +470,18 @@ async function loadFootprint(account) {
     }
   }
   for (const r of repos) if (r.stargazers_count === 0) fp.stars[r.full_name] = [];
-  const small = repos.filter((r) => r.stargazers_count > 0 && r.stargazers_count <= STAR_DATES_MAX)
-    .slice(0, account.public ? PUBLIC_STAR_REPOS : FOOTPRINT_REPOS);
+  const small = repos.filter((r) => r.stargazers_count > 0 && r.stargazers_count <= STAR_DATES_MAX);
   await mapLimit(small, TRAFFIC_CONCURRENCY, async (r) => {
     try {
-      const { data: dates } = await api(account, "stargazers", { repo: r.full_name });
-      if (Array.isArray(dates)) fp.stars[r.full_name] = dates;
+      const { data: dates, more } = await api(account, "stargazers", { repo: r.full_name });
+      if (!more && I.completeStarDates(dates, r.stargazers_count)) fp.stars[r.full_name] = dates;
+      else fp.issues.push(`${r.full_name} has incomplete star dates`);
     } catch (error) {
       if (error.message === "Session changed.") throw error;
       fp.issues.push(`${r.full_name} stars: ${error.message}`);
     }
   });
-  const saved = account.public ? null : await window.desk.history().catch(() => null);
+  const saved = await window.desk.history().catch(() => null);
   return { fp, saved };
 }
 
@@ -548,7 +558,16 @@ async function loadRepoHealth(account, repos) {
 
 // Pull requests from a search over the last AUTHORED_DAYS days: those you opened, or those by others you reviewed.
 // Up to AUTHORED_PAGES pages of 100, newest first. A failure after the first page keeps what loaded.
-async function loadAuthoredPullRequests(account, login, operation = "authoredPullRequests", slot) {
+function matchesSearch(pr, login, repo, operation) {
+  if (!pr?.repo || typeof pr.author !== "string" || !pr.author || pr.number < 1 || !Number.isFinite(Date.parse(pr.createdAt))) return false;
+  if (repo && pr.repo.toLowerCase() !== repo.toLowerCase()) return false;
+  if (!["OPEN", "MERGED", "CLOSED"].includes(pr.state) || pr.merged !== (pr.state === "MERGED")) return false;
+  if (pr.merged && !(Date.parse(pr.mergedAt) >= Date.parse(pr.createdAt))) return false;
+  const mine = pr.author.toLowerCase() === login.toLowerCase();
+  return operation === "reviewedPullRequests" ? !mine : mine;
+}
+
+async function loadAuthoredPullRequests(account, login, operation = "authoredPullRequests", slot, repo) {
   const what = operation === "reviewedPullRequests" ? "Reviewed" : "Authored";
   const info = {};
   let total = null;
@@ -559,7 +578,7 @@ async function loadAuthoredPullRequests(account, login, operation = "authoredPul
   for (let page = 1; page <= AUTHORED_PAGES; page += 1) {
     let search;
     try {
-      const { data } = await api(account, operation, after ? { login, after } : { login }, slot);
+      const { data } = await api(account, operation, { login, after, repo }, slot);
       search = data?.data?.search;
       if (!search || !Array.isArray(search.nodes)) throw new Error("GitHub did not return a usable pull request search.");
       if (data.errors?.length) partial = true;
@@ -568,31 +587,42 @@ async function loadAuthoredPullRequests(account, login, operation = "authoredPul
       issue = `${what} pull requests page ${page} did not load. ${error.message}`;
       break;
     }
-    if (Number.isInteger(search.issueCount)) total = search.issueCount;
+    if (!Number.isSafeInteger(search.issueCount) || search.issueCount < 0) partial = true;
+    else {
+      if (total !== null && search.issueCount !== total) partial = true;
+      total = search.issueCount;
+    }
     for (const node of search.nodes) {
-      const repo = node?.repository?.nameWithOwner;
-      if (!node || node.__typename !== "PullRequest") { partial = true; continue; }
-      const pr = typeof repo === "string" && Number.isInteger(node.number) ? I.normalizePullRequest(node, repo, node.number, "search") : null;
-      if (pr && operation === "reviewedPullRequests") {
+      const name = node?.repository?.nameWithOwner;
+      const pr = node?.__typename === "PullRequest" && typeof name === "string" && Number.isSafeInteger(node.number)
+        ? I.normalizePullRequest(node, name, node.number, "search") : null;
+      if (!matchesSearch(pr, login, repo, operation) || info[I.prKey(name, node.number)]) { partial = true; continue; }
+      if (operation === "reviewedPullRequests") {
         const at = node.myReviews?.nodes?.[0]?.submittedAt;
         pr.myFirstReviewAt = typeof at === "string" ? at : null;
         delete pr.myReviews;
       }
-      if (pr) info[I.prKey(repo, node.number)] = pr; else partial = true;
+      info[I.prKey(name, node.number)] = pr;
     }
-    more = Boolean(search.pageInfo?.hasNextPage && search.pageInfo.endCursor);
+    const pageInfo = search.pageInfo;
+    if (typeof pageInfo?.hasNextPage !== "boolean") partial = true;
+    more = pageInfo?.hasNextPage === true;
     if (!more) break;
-    after = search.pageInfo.endCursor;
+    if (typeof pageInfo.endCursor !== "string" || !pageInfo.endCursor || pageInfo.endCursor === after) {
+      partial = true;
+      break;
+    }
+    after = pageInfo.endCursor;
   }
   const loaded = Object.keys(info).length;
-  return { info, loaded, total: total ?? loaded, capped: more || Boolean(issue), partial, issue, days: AUTHORED_DAYS };
+  return { info, loaded, total, capped: more || Boolean(issue), partial: partial || (!more && loaded !== total), issue, days: AUTHORED_DAYS };
 }
 
 // With two tokens, each runs the search and the results are joined by pull request, since a search
 // returns only what its token can read. One token's failure keeps the other's results.
-async function loadPullRequestSearch(account, login, operation = "authoredPullRequests") {
-  if (!dual(account)) return loadAuthoredPullRequests(account, login, operation);
-  const settled = await Promise.allSettled(SLOTS.map((slot) => loadAuthoredPullRequests(account, login, operation, slot)));
+async function loadPullRequestSearch(account, login, operation = "authoredPullRequests", repo) {
+  if (!dual(account)) return loadAuthoredPullRequests(account, login, operation, undefined, repo);
+  const settled = await Promise.allSettled(SLOTS.map((slot) => loadAuthoredPullRequests(account, login, operation, slot, repo)));
   const loads = SLOTS.map((slot, i) => ({ slot, load: settled[i].value, reason: settled[i].reason }));
   const good = loads.filter((l) => l.load);
   if (!good.length) throw loads[0].reason;
@@ -666,7 +696,7 @@ function tokenPhrase(slots) {
 // without a token. Up to AUTHORED_PAGES pages of 100, newest first. Search has its own limit without a
 // token, 10 requests a minute, so a refresh never spends the 60-an-hour budget on it.
 const PUBLIC_SEARCH_LIMIT = "GitHub's search limit without a token, 10 searches a minute, was reached. Refresh again in a minute.";
-async function loadPublicPullRequests(account, login) {
+async function loadPublicPullRequests(account, login, repo) {
   const info = {};
   let total = 0;
   let issue = "";
@@ -675,7 +705,7 @@ async function loadPublicPullRequests(account, login) {
   for (let page = 1; page <= AUTHORED_PAGES; page += 1) {
     let data;
     try {
-      ({ data } = await api(account, "authoredPullRequests", { login, page }));
+      ({ data } = await api(account, "authoredPullRequests", { login, page, repo }));
       if (!Array.isArray(data?.items)) throw new Error("GitHub did not return a usable pull request search.");
     } catch (error) {
       const message = error.status === 403 || error.status === 429 ? PUBLIC_SEARCH_LIMIT : error.message;
@@ -683,28 +713,27 @@ async function loadPublicPullRequests(account, login) {
       issue = `Public pull requests page ${page} did not load. ${message}`;
       break;
     }
+    if (page > 1 && total !== data.total) partial = true;
     total = data.total;
-    partial = partial || data.incomplete || data.dropped > 0;
+    if (data.incomplete || data.dropped > 0) partial = true;
     for (const item of data.items) {
       const pr = I.normalizeSearchPullRequest(item);
-      if (pr) info[I.prKey(pr.repo, pr.number)] = pr;
-      else partial = true;
+      if (!matchesSearch(pr, login, repo) || info[I.prKey(pr.repo, pr.number)]) { partial = true; continue; }
+      info[I.prKey(pr.repo, pr.number)] = pr;
     }
     more = page * 100 < total;
     if (!more) break;
   }
   const loaded = Object.keys(info).length;
-  return { info, loaded, total: Math.max(total, loaded), capped: more || Boolean(issue), partial: partial || (!more && loaded < total), issue, days: AUTHORED_DAYS, public: true };
+  return { info, loaded, total, capped: more || Boolean(issue), partial: partial || (!more && loaded !== total), issue, days: AUTHORED_DAYS, public: true };
 }
 
-// The public view: a username and no token. It loads what GitHub serves to anyone: the profile, public
-// events, public pull requests by search, public repositories, and a few star dates, and marks the rest
-// as locked.
 async function refreshPublic() {
   const account = state;
   account.tokenMeta = null;
   account.answered = {};
   account.ledger = {};
+  account.repoRequests = 0;
   setBusy("Loading the public profile…");
   try {
     const { data: user } = await api(account, "profile");
@@ -727,9 +756,6 @@ async function refreshPublic() {
     if (!fp) {
       errors.footprint = `Public repositories did not load. ${footprint.reason?.message || ""}`.trim();
       locked.delete("footprint");
-    } else if (fp.issues.length) {
-      errors.footprint = `${NEEDS_TOKEN.footprint} Some star dates did not load: ${fp.issues.slice(0, 3).join("; ")}${fp.issues.length > 3 ? "; …" : ""}`;
-      locked.delete("footprint");
     }
     const mine = authored.value || null;
     // Search returns no branch names, but public events name the branch of each pull request they mention.
@@ -738,14 +764,18 @@ async function refreshPublic() {
     else {
       const parts = [];
       if (mine.issue) parts.push(mine.issue);
-      if (mine.capped) parts.push(`Loaded the newest ${fmt(mine.loaded)} of ${fmt(mine.total)} public pull requests opened in the last ${AUTHORED_DAYS} days.`);
+      if (mine.capped) parts.push(`Loaded ${searchCount(mine)} public pull requests opened in the last ${AUTHORED_DAYS} days.`);
       if (mine.partial) parts.push("Public search results were incomplete or contained unusable records. Some pull requests may be missing.");
       if (parts.length) errors.authored = parts.join(" ");
+    }
+    if (account.user?.id !== user.id) {
+      account.feedback = [];
+      account.feedbackError = null;
     }
     const count = (n) => (Number.isFinite(n) ? { totalCount: n } : null);
     Object.assign(account, {
       prInfo: mine ? mine.info : {},
-      prLookup: { authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days, public: true, branches: mine.branches },
+      prLookup: { authored: mine,
         referenced: { total: 0, covered: 0, asked: 0, found: 0 }, commits: null },
       user, events, liveEventIds: feed.events.map((e) => String(e.id)), errors, locked, footprint: fp, refreshedAt: new Date(),
       viewer: { createdAt: user.createdAt, followers: count(user.followers), repositories: count(user.publicRepos) },
@@ -769,6 +799,7 @@ async function refresh() {
   account.tokenMeta = null;
   account.answered = {};
   account.ledger = {};
+  account.repoRequests = 0;
   setBusy("Loading your profile…");
   try {
     const { data: user } = await api(account, "profile");
@@ -827,12 +858,14 @@ async function refresh() {
     // Suggestion card states belong to the signed-in account; a failed read shows every card.
     const cardRead = cardStates.value;
     account.cards = cardRead?.ok ? cardRead.cards : {};
+    account.feedback = cardRead?.ok ? cardRead.feedback : null;
+    account.feedbackError = null;
     // Read last so the budget reflects this refresh. GitHub does not count this call against the limit.
     const rate = await api(account, "rateLimit").catch(() => null);
     if (account !== state) return;
 
     const errors = {};
-    if (cardRead && !cardRead.ok) errors.cards = cardRead.error;
+    if (!cardRead?.ok) errors.cards = cardRead?.error || "Saved suggestions and feedback did not load.";
     else if (cardRead?.note) errors.cards = cardRead.note;
     if (feed.issue) errors.events = feed.issue;
     // What saved events added is information, not a problem with the feed, so it is kept apart.
@@ -859,12 +892,12 @@ async function refresh() {
     else {
       const parts = [];
       if (mine.issue) parts.push(mine.issue);
-      if (mine.capped) parts.push(`Loaded the newest ${fmt(mine.loaded)} of ${fmt(mine.total)} pull requests you opened in the last ${AUTHORED_DAYS} days.`);
+      if (mine.capped) parts.push(`Loaded ${searchCount(mine)} pull requests you opened in the last ${AUTHORED_DAYS} days.`);
       if (mine.partial) parts.push(`Some pull requests you opened could not be read ${tokenPhrase(mine.partialSlots)}.`);
       if (parts.length) errors.authored = parts.join(" ");
     }
     const prLookup = {
-      authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days },
+      authored: mine,
       referenced: { total: refs.length, covered: refs.length - pendingRefs.length, asked: lookup.asked, found: lookup.found },
     };
     const prInfo = { ...lookup.info, ...(mine ? mine.info : {}) };
@@ -884,7 +917,7 @@ async function refresh() {
     else {
       const parts = [];
       if (theirs.issue) parts.push(theirs.issue);
-      if (theirs.capped) parts.push(`Loaded the newest ${fmt(theirs.loaded)} of ${fmt(theirs.total)} pull requests by others that you reviewed in the last ${AUTHORED_DAYS} days.`);
+      if (theirs.capped) parts.push(`Loaded ${searchCount(theirs)} pull requests by others that you reviewed in the last ${AUTHORED_DAYS} days.`);
       if (theirs.partial) parts.push(`Some pull requests you reviewed could not be read ${tokenPhrase(theirs.partialSlots)}.`);
       if (parts.length) errors.reviewed = parts.join(" ");
     }
@@ -987,6 +1020,9 @@ function applyAgentPrefixes(account, text) {
 }
 
 function finishRefresh(account) {
+  if (account.repoSample || !I.scopeRepos(account.prInfo, account.user.login).some((r) => r.repo === account.suggestScope)) account.suggestScope = "";
+  account.repoSample = null;
+  account.repoError = "";
   applyAgentPrefixes(account, localStorage.getItem(prefixKey()) || "");
   // Keep a repository filter that still matches an event or a conversation after the refresh.
   if (!account.events.some((e) => I.repoName(e) === account.repo) &&
@@ -1054,7 +1090,7 @@ function computed() {
   const follow = memo("follow", [state.events, state.prInfo, state.refreshedAt, state.agentKey], () => I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt));
   const review = memo("review", [state.prInfo, login, state.agentKey], () => I.summarizeReviewFlow(state.prInfo, login));
   const a = state.prLookup.authored;
-  const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
+  const complete = I.completePullRequestSearch(a) && I.completePullRequestSearch(state.reviewed);
   const collab = memo("collab", [state.prInfo, state.reviewed?.info, login, complete], () => I.summarizeCollaboration(state.prInfo, state.reviewed?.info, login, { complete }));
   // Outcome findings cover the pull requests the authored search returned, so they wait for it.
   const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
@@ -1098,35 +1134,37 @@ function computed() {
 
 // Suggestions for one repository: the pull request rules run on that repository's pull requests,
 // with their own chance budget, while feed, calendar, traffic, and token rules stay account-wide.
-// Null in the account view, or when the chosen repository no longer has enough loaded merges.
 function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests }) {
-  const login = state.user && state.user.login;
-  const repos = I.scopeRepos(state.prInfo, login);
   const repo = state.suggestScope;
-  if (!repo || !repos.some((r) => r.repo === repo)) return null;
-  const a = state.prLookup.authored;
-  // Scoped the same way, keyed by the repository, so the summaries below can reuse their results.
-  const prInfo = memo("scoped:prInfo", [state.prInfo, repo], () => I.scopePullRequests(state.prInfo, repo));
-  const prPatterns = memo("scoped:prPatterns", [prInfo, state.refreshedAt, login, state.agentKey], () => I.summarizePrPatterns(prInfo, state.refreshedAt, login));
+  if (!repo) return null;
+  const login = state.user.login;
+  const direct = state.repoSample?.repo === repo ? state.repoSample : null;
+  const local = I.scopeRepos(state.prInfo, login).find((r) => r.repo === repo);
+  if (!direct && !local) return null;
+  const a = direct?.load || state.prLookup.authored;
+  const now = direct?.at || state.refreshedAt;
+  const prInfo = direct?.load.info || memo("scoped:prInfo", [state.prInfo, repo], () => I.scopePullRequests(state.prInfo, repo));
+  const prPatterns = memo("scoped:prPatterns", [prInfo, now, login, state.agentKey], () => I.summarizePrPatterns(prInfo, now, login));
   const review = memo("scoped:review", [prInfo, login, state.agentKey], () => I.summarizeReviewFlow(prInfo, login));
   const reviewed = state.reviewed ? memo("scoped:reviewed", [state.reviewed.info, repo], () => I.scopePullRequests(state.reviewed.info, repo)) : null;
-  const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
+  const complete = !direct && I.completePullRequestSearch(a) && I.completePullRequestSearch(state.reviewed);
   const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
-  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
-  const setup = state.prLookup.setup?.repos || null;
-  const agents = a ? memo("scoped:agents", [prInfo, login, state.refreshedAt, outcomes, setup], () => I.summarizeAgentOps(prInfo, login, state.refreshedAt, outcomes, setup)) : null;
+  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, now, state.agentKey], () => I.summarizeOutcomes(prInfo, login, now)) : null;
+  const setup = (direct ? direct.setup : state.prLookup.setup)?.repos || null;
+  const agents = a ? memo("scoped:agents", [prInfo, login, now, outcomes, setup], () => I.summarizeAgentOps(prInfo, login, now, outcomes, setup)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
   const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
   const result = I.deriveSuggestions({
-    login, now: state.refreshedAt, scope: repo,
+    login, now, scope: repo,
     ev: eventsLoaded ? ev : null, sessions: eventsLoaded ? sessions : null,
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
-    prPatterns: prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
+    prPatterns: a || prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
     trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
     collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public,
     requests: requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) },
   });
-  return { ...I.applyCardStates(result, state.public ? {} : state.cards, state.refreshedAt, repo), chance, repo: repos.find((r) => r.repo === repo) };
+  const cardScope = direct ? `${repo.toLowerCase()}@direct` : repo;
+  return { ...I.applyCardStates(result, state.public ? {} : state.cards, now, cardScope), chance, repo, direct };
 }
 
 const WAITING_ROWS = 5;
@@ -1731,19 +1769,19 @@ const PIPELINE_LEAKS = { closed: "merged", checks: "checked", fixes: "held" };
 const LEAK_TEXT = {
   closed: "the most is lost before the merge: agent pull requests closed without merging",
   checks: "the weakest step is the check: agent merges without a passing one",
-  fixes: "the most is lost after the merge: agent merges followed by a fix",
+  fixes: "the most is lost after the merge: agent merges named in fix titles",
   wait: "the slowest step is the wait for you after the agent's last commit",
 };
 const LEAK_ONE = {
   closed: "agent pull requests closed without merging",
   checks: "agent merges without a passing check",
-  fixes: "agent merges followed by a fix",
+  fixes: "agent merges named in fix titles",
   wait: "the wait for you after the agent's last commit",
 };
 function agentCard(a, chance) {
   const second = state.prLookup?.commits?.second || null;
   if (!a) return noOutcomes();
-  if (!a.opened) return `<p class="note">You opened no pull requests in the last ${AUTHORED_DAYS} days that ${dual(state) ? "either token" : "this token"} can read.</p>`;
+  if (!a.opened) return '<p class="note">No pull requests of yours were found in the loaded sample.</p>';
   if (!a.branchKnown) return `<p class="note">${state.public ? "Needs a token. GitHub's public search lists pull requests without branch names, and the loaded public events named none of their branches, so agent work cannot be told apart from yours." : "No branch names loaded for the pull requests you opened, so agent work cannot be told apart from yours."}</p>`;
   const t = a.total;
   const ai = a.ai;
@@ -1753,7 +1791,7 @@ function agentCard(a, chance) {
   const fixes = (r) => (r.followed == null || !r.settled ? "—" : `${fmt(r.followed)} / ${fmt(r.settled)}`);
   const rows = [...a.agents, ...(a.own.opened ? [a.own] : [])];
   const table = `<table class="compare"><caption class="note">Pull requests you opened, by the agent that wrote them</caption>
-      <thead><tr><th scope="col">Opened by</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Median lines</th><th scope="col">No commit after opening</th><th scope="col">Checks passed</th><th scope="col">Followed by a fix</th><th scope="col">AI-reviewed</th></tr></thead>
+      <thead><tr><th scope="col">Opened by</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Median lines</th><th scope="col">No commit after opening</th><th scope="col">Checks passed</th><th scope="col">Named by a fix title</th><th scope="col">AI-reviewed</th></tr></thead>
       <tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.name)}</th><td>${fmt(r.opened)}</td><td>${fmt(r.merged)}</td><td>${fmt(r.closed)}</td><td>${fmt(r.open)}</td><td>${r.merged ? esc(hoursLabel(r.medianHours)) : "—"}</td><td>${r.medianLines == null ? "—" : fmt(Math.round(r.medianLines))}</td><td>${frac(r.asOpened, r.commitsKnown)}</td><td>${frac(r.checksPassed, r.checksKnown)}</td><td>${fixes(r)}</td><td>${frac(r.aiReviewed, r.aiKnown)}</td></tr>`).join("")}</tbody></table>`;
 
   // The pipeline: each step with its own count, and the one furthest past its line marked.
@@ -1762,18 +1800,25 @@ function agentCard(a, chance) {
   const pipeline = t.opened && stages.length ? `
     <ul class="bars pipeline" aria-label="Agent pipeline">${stages.map((st) => `<li class="bar${PIPELINE_LEAKS[leak] === st.key ? " leak" : ""}"><span class="name">${esc(st.label)}</span><span class="track" aria-hidden="true"><span class="fill" style="width:${(st.n / st.of * 100).toFixed(1)}%"></span></span><span class="num">${fmt(st.n)} / ${fmt(st.of)}</span></li>`).join("")}</ul>
     <p class="note">${a.operator ? (leak ? (a.pipeline.judged.length >= 2 ? `Of the steps Activity Desk can measure for your agents, <strong>${esc(LEAK_TEXT[leak])}</strong>.`
-      : `Only one step had enough to judge here, and it is past its line: <strong>${esc(LEAK_ONE[leak])}</strong>.`) : a.pipeline.judged.length >= 2 ? "No step is past its line: 30% closed unmerged, half without a passing check, 20% followed by a fix, or a day's median wait for you." : "Too few agent pull requests for a step to be judged.") : `The steps are judged once ${fmt(I.AGENT_MIN_MERGES)} agent pull requests have merged.`} Each step counts the agent pull requests that have what it needs: a finished state, a last-commit time, a readable check result, or three days since the merge.</p>` : "";
+      : `Only one step had enough to judge here, and it is past its line: <strong>${esc(LEAK_ONE[leak])}</strong>.`) : a.pipeline.judged.length >= 2 ? "No step is past its line: 30% closed unmerged, half without a passing check, 20% named by a fix title, or a day's median wait for you." : "Too few agent pull requests for a step to be judged.") : `The steps are judged once ${fmt(I.AGENT_MIN_MERGES)} agent pull requests have merged.`} Each step counts the agent pull requests that have what it needs: a finished state, a last-commit time, a readable check result, or three days since the merge.</p>` : "";
 
   const notes = [];
   const q = a.queue;
   if (q.open) {
     // Each entry: the list, then its wording for one and for several.
-    const parts = [[q.ready, "passed checks and waits on you", "passed checks and wait on you"],
+    const parts = [[q.passed, "non-draft passed checks", "non-drafts passed checks"],
       [q.failing, "has a failing check and waits on the agent", "have a failing check and wait on the agent"],
       [q.running, "still running checks", "still running checks"], [q.draft, "draft", "drafts"],
       [q.unchecked, "with no check", "with no check"], [q.unknown, "with unreadable checks", "with unreadable checks"]]
       .filter(([list]) => list.length).map(([list, one, many]) => `<strong>${fmt(list.length)}</strong> ${list.length === 1 ? one : many}`);
     notes.push(`Open agent pull requests, ${fmt(q.open)}: ${parts.join(", ")}.`);
+    const first = q.passed[0];
+    if (first) {
+      const r = first.review;
+      const reason = !r.incomplete && r.request ? "Read the requested changes" : r.openThreads ? "Read the open AI threads"
+        : r.afterReview ? "Check the commit after the last review" : "Check reviews and merge requirements";
+      notes.push(`${reason} on ${openLink(first.repo, first.number)}. Passing checks alone cannot establish mergeability.`);
+    }
   }
   if (ck.known) notes.push(`Checks on the last commit of your merges: ${fmt(ck.passed)} of ${fmt(ck.known)} passed, ${fmt(ck.none)} had none${ck.failed ? `, ${fmt(ck.failed)} ${ck.failed === 1 ? "shows" : "show"} a failure` : ""}${ck.pending ? `, ${fmt(ck.pending)} had not finished` : ""}${ck.unread ? `; ${fmt(ck.unread)} could not be read` : ""}.`);
   else if (ck.unread && !state.public) notes.push(`No check result could be read on your ${fmt(ck.unread)} merges${ck.unreadRepos.length ? ` (${esc(ck.unreadRepos.slice(0, 2).map(([repo]) => repo).join(", "))})` : ""}: either no check runs on pull requests there, or the token cannot read them. GitHub serves check results in a private repository to a classic token with the repo scope, which Activity Desk does not ask for.`);
@@ -1796,7 +1841,7 @@ function agentCard(a, chance) {
   }
   if (a.versus) {
     const v = a.versus;
-    notes.push(`Follow-up fixes, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${v.p == null ? "too few merges or fixes for a chance check" : `${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time)`}.`);
+    notes.push(`Merges named by fix titles, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${v.p == null ? "too few merges or fixes for a chance check" : `${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time)`}.`);
   }
   const hints = a.prefixHints.map((h) => `<strong>${fmt(h.count)}</strong> of your pull requests came from <code>${esc(h.prefix)}</code> branches, a prefix Activity Desk does not know. If an agent opens them, add it under Data &amp; access, Agent branch prefixes.`);
   const own = (state.agentPrefixes?.list || []).map(([prefix, name]) => `<code>${esc(prefix)}</code> for ${esc(name)}`);
@@ -1804,7 +1849,7 @@ function agentCard(a, chance) {
     ? `Without a token, agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>, for the ${fmt(a.branchKnown)} of ${fmt(a.opened)} public pull requests whose branch a loaded public event named. Commits, checks, and reviews need a token.`
     : `Agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>${own.length ? `, by your own prefixes (${own.join(", ")})` : ""}, or by an agent's account on the first or last commit${a.attribution.commit ? ` (${fmt(a.attribution.commit)} here)` : ""}. AI reviews are matched by the reviewing app, such as Copilot code review, Codex, Claude, CodeRabbit, or Gemini. A pull request an agent opened under its own account is not one you opened, so it is not counted here.${a.branchUnknown ? ` ${fmt(a.branchUnknown)} of your pull requests had no branch name and are left out.` : ""} Fixes follow the same rule as After the merge. A list cut at 10 reviews with no AI review in it is left out of the AI review count. Check results are read as they stand now on each last commit.${second ? ` The ${esc(second.slot)} token read the check result on ${fmt(second.checks)} pull request${second.checks === 1 ? "" : "s"} where the ${second.slot === "classic" ? "fine-grained" : "classic"} token returned none.` : ""}`;
   return `
-    ${stats([["Merges from agents", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent merges behind passing checks", t.checksKnown ? `${fmt(t.checksPassed)} / ${fmt(t.checksKnown)}` : "—"], ["Open and waiting on you", q.unknown.length && !q.ready.length ? "—" : `${q.unknown.length ? "≥ " : ""}${fmt(q.ready.length)}`]])}
+    ${stats([["Merges from agents", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent merges showing passing checks", t.checksKnown ? `${fmt(t.checksPassed)} / ${fmt(t.checksKnown)}` : "—"], ["Open non-drafts passing checks", q.unknown.length && !q.passed.length ? "—" : `${q.unknown.length ? "≥ " : ""}${fmt(q.passed.length)}`]])}
     ${t.opened ? `${pipeline}${table}` : `<p class="note">None of the ${fmt(a.branchKnown)} pull requests you opened with a known branch was recognised as an agent's.</p>`}
     ${setupTable(a.setup)}
     ${hints.length ? `<p class="note">${hints.join(" ")}</p>` : ""}
@@ -1868,7 +1913,7 @@ function workWaitCard(o, chance) {
   if (state.public) return `<p class="note">Working and waiting needs a token. ${PUBLIC_PR_GAP}</p>`;
   if (!o) return noOutcomes();
   const c = state.prLookup.commits;
-  if (!o.merged) return `<p class="note">You merged no pull requests in the last ${AUTHORED_DAYS} days that this token can read.</p>`;
+  if (!o.merged) return '<p class="note">No merges of yours were found in the loaded pull requests.</p>';
   const s = o.split;
   const read = c ? `Last-commit times loaded for ${fmt(c.found)} of ${fmt(c.asked)} merges${c.asked < c.total ? ` (the newest ${fmt(c.asked)} of ${fmt(c.total)})` : ""}.` : "Last-commit times were not requested.";
   if (!s) {
@@ -1887,7 +1932,7 @@ function workWaitCard(o, chance) {
 function snapshotCard(snap) {
   const h = state.savedHistory;
   if (state.public) return '<p class="note">Weekly numbers need a token. A username alone does not show whose saved history to open.</p>';
-  if (!h || !h.enabled) return '<p class="note">Turn on saved history in Data &amp; access to keep one snapshot a week of your merge time, follow-up fixes, open work, and waiting. Changes appear from the second week.</p>';
+  if (!h || !h.enabled) return '<p class="note">Turn on saved history in Data &amp; access to keep one snapshot a week of your merge time, merges named in fix titles, open work and waiting. Changes appear from the second week.</p>';
   if (!snap || snap.weeks < 2) {
     const status = snap?.latest ? `First snapshot saved for the week of ${esc(snap.latest)}. Changes appear when a second week is saved.`
       : "The first snapshot will appear after a successful save.";
@@ -1904,21 +1949,21 @@ function snapshotCard(snap) {
 }
 const noOutcomes = () => `<p class="note">${esc(state.errors.authored || "The search for pull requests you opened did not load, so there are no outcomes to compare.")}</p>`;
 
-// Whether merges needed a follow-up fix, and which kind of merge needed one more often.
 function reworkCard(o, budget) {
   if (!o) return noOutcomes();
   const r = o.rework;
-  if (!r.merged) return `<p class="note">You merged no pull requests in the last ${AUTHORED_DAYS} days that this token can read.</p>`;
+  if (!r.merged) return '<p class="note">No merges of yours were found in the loaded pull requests.</p>';
   const ratio = (x) => `${fmt(x.followed)} / ${fmt(x.n)}`;
   const chance = (g) => (g.p == null ? "—" : `${(budget ? beyond(budget, `rework:${g.key}`, g.p) : g.clear) ? "Beyond chance" : "Within chance"} (${oftenPct(g.p)})`);
-  const table = r.groups.length ? `<table class="compare"><caption class="note">Settled merges followed by a fix, by group</caption>
-      <thead><tr><th scope="col">Group</th><th scope="col">Followed</th><th scope="col">Against</th><th scope="col">Followed</th><th scope="col">Random regroupings match</th></tr></thead>
+  const table = r.groups.length ? `<table class="compare"><caption class="note">Settled merges named by fix titles, by group</caption>
+      <thead><tr><th scope="col">Group</th><th scope="col">Named</th><th scope="col">Against</th><th scope="col">Named</th><th scope="col">Random regroupings match</th></tr></thead>
       <tbody>${r.groups.map((g) => `<tr><th scope="row">${esc(g.a.label)}</th><td>${ratio(g.a)}</td><td>${esc(g.b.label)}</td><td>${ratio(g.b)}</td><td>${esc(chance(g))}</td></tr>`).join("")}</tbody></table>` : "";
   return `
-    ${stats([["Followed by a fix", r.settled ? `${fmt(r.followed)} / ${fmt(r.settled)}` : "—"], ["Median until the fix", r.followed ? hoursLabel(r.medianHours) : "—"], ["Fixes naming the merge", r.followed ? `${fmt(r.named)} / ${fmt(r.followed)}` : "—"]])}
+    ${stats([["Named by a fix title", r.settled ? `${fmt(r.followed)} / ${fmt(r.settled)}` : "—"], ["Median until named", r.followed ? hoursLabel(r.medianHours) : "—"], ["Unassigned titles", fmt(r.unassigned.length)]])}
+    ${r.unassigned.length ? `<p class="note">Check the diffs for ${r.unassigned.slice(0, 3).map((f) => `${openLink(f.repo, f.number)} (${fmt(f.candidates)} earlier ${f.candidates === 1 ? "merge" : "merges"})`).join(", ")}. These titles have no single matching reference and do not count against any merge.</p>` : ""}
     ${table}
-    <p class="note">A settled merge is one you opened that merged at least ${I.REWORK_HOURS / 24} days ago${r.merged > r.settled ? `; ${fmt(r.merged - r.settled)} newer ${r.merged - r.settled === 1 ? "one is" : "ones are"} left out` : ""}. It counts as followed when a loaded pull request in the same repository, titled as a fix or revert, opened within ${I.REWORK_HOURS / 24} days of it. A follow-up that names a merge by number or quoted title counts against that merge, any other against the nearest merge before it. Titles are a proxy, and fixes opened by people whose pull requests did not load are missed.
-      ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges and two merges were followed."}</p>`;
+    <p class="note">Settled merges are at least ${I.REWORK_HOURS / 24} days old. A fix or revert title must identify one earlier merge by number or exact quoted title in the same repository within ${I.REWORK_HOURS} hours. Timing alone never assigns a fix. Missing pull requests and unmentioned fixes can change the count. A title cannot prove a regression.
+      ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges and two merges were named."}</p>`;
 }
 
 // How much the user keeps open at once, and how open pull requests compare with their own merges.
@@ -1981,7 +2026,7 @@ function followCard(f) {
 function reviewCard(r, pr) {
   if (state.public) return `<p class="note">Review turnaround needs a token. ${PUBLIC_PR_GAP}</p>`;
   if (!pr.total) return '<p class="note">No pull request details are loaded.</p>';
-  if (!r.authored) return `<p class="note">${state.prLookup.authored ? `You opened no pull requests in the last ${AUTHORED_DAYS} days that this token can read, so there is no review wait to measure.` : "The search for pull requests you opened did not load, and none of the other loaded pull requests were authored by you."}</p>`;
+  if (!r.authored) return `<p class="note">${state.prLookup.authored ? `No pull requests you opened in the last ${AUTHORED_DAYS} days loaded, so there is no review wait to measure.` : "The search for pull requests you opened did not load, and none of the other loaded pull requests were authored by you."}</p>`;
   const people = r.reviewers.slice(0, 5);
   const ratio = (n, d) => (d && n != null ? `${fmt(n)} / ${fmt(d)}` : "—");
   const verdicts = r.states ? stats([["Merges approved by another person", ratio(r.approvedBeforeMerge, r.merged)], ["Median to first approval", r.approved ? hoursLabel(r.medianFirstApprovalHours) : "—"], ["Changes requested", ratio(r.changesRequested, r.withHumanReview)]]) : "";
@@ -2017,12 +2062,12 @@ function partnersCard(c) {
   const r = state.reviewed;
   if (!a && !r) return '<p class="note">Neither pull request search loaded, so there are no review partners to show.</p>';
   if (!c.people.length) {
-    return `<p class="note">No one else reviewed the pull requests you opened, and you reviewed no pull requests by other people, in the last ${AUTHORED_DAYS} days.${a && r ? "" : " One of the two searches did not load."} Bots and your own reviews are left out.</p>`;
+    return `<p class="note">No review partners found in the loaded data.${I.completePullRequestSearch(a) && I.completePullRequestSearch(r) ? "" : " At least one search was incomplete or unavailable."} Bots and your own reviews are left out.</p>`;
   }
   const time = (h, n) => (n ? esc(hoursLabel(h)) : "—");
   const rows = c.people.slice(0, PARTNER_ROWS).map((p) => `<tr><th scope="row">${esc(p.login)}</th><td>${esc(PARTNER_KINDS[p.kind])}</td><td>${fmt(p.in)}</td><td>${time(p.inMedianHours, p.inTimed)}</td><td>${fmt(p.out)}</td><td>${time(p.outMedianHours, p.outTimed)}</td></tr>`).join("");
   const more = c.people.length > PARTNER_ROWS ? ` Showing the ${PARTNER_ROWS} busiest of ${fmt(c.people.length)} people.` : "";
-  const window = (x, noun) => (x ? `${x.capped ? `the newest ${fmt(x.loaded)} of ${fmt(x.total)}` : fmt(x.loaded)} ${noun}` : `no ${noun} (the search did not load)`);
+  const window = (x, noun) => (x ? `${searchCount(x)} ${noun}` : `no ${noun} (the search did not load)`);
   return `
     ${stats([["People", fmt(c.people.length)], ["Both ways", fmt(c.mutual)], ["Reviews received / given", `${a ? fmt(c.received) : "—"} / ${r ? fmt(c.given) : "—"}`]])}
     <table class="compare"><caption class="note">Pull requests in each direction, last ${AUTHORED_DAYS} days</caption>
@@ -2032,11 +2077,17 @@ function partnersCard(c) {
     <p class="note">From ${window(a, "pull requests you opened")} and ${window(r, "pull requests by others that you reviewed")}. Each person counts once per pull request. Each person's first review is timed from the request to them when one came first, else from when the pull request was ready for review, so a late request or a long draft no longer reads as a slow reviewer. ${esc(I.clockText(c.inClocks, "their"))}${more}${c.truncated ? ` ${fmt(c.truncated)} of your pull requests had more than 10 reviews, and only the first 10 are read.` : ""}${c.botAuthored ? ` ${fmt(c.botAuthored)} ${c.botAuthored === 1 ? "pull request by a bot that you reviewed is" : "pull requests by bots that you reviewed are"} left out.` : ""}${c.unmatched ? ` ${fmt(c.unmatched)} reviewed ${c.unmatched === 1 ? "pull request had" : "pull requests had"} no readable review time.` : ""}</p>`;
 }
 
+function searchCount(load) {
+  if (I.completePullRequestSearch(load)) return fmt(load.loaded);
+  const total = load.total > load.loaded ? ` of ${load.only ? "at least " : ""}${fmt(load.total)}` : "";
+  return `${fmt(load.loaded)}${total} (${load.capped && !load.issue ? "capped" : "partial"})`;
+}
+
 // Where the loaded pull requests came from, for captions.
 function pullRequestCaption() {
   const { authored, referenced } = state.prLookup;
   const parts = [];
-  if (authored) parts.push(`${fmt(authored.loaded)}${authored.capped ? ` of ${fmt(authored.total)}` : ""}${authored.public ? " public" : ""} you opened in the last ${authored.days} days`);
+  if (authored) parts.push(`${searchCount(authored)}${authored.public ? " public" : ""} you opened in the last ${authored.days} days`);
   if (referenced.total) {
     const others = referenced.asked ? `, ${fmt(referenced.found)} of ${fmt(referenced.asked)} others loaded` : "";
     parts.push(`${fmt(referenced.total)} referenced in the feed${referenced.covered ? `, ${fmt(referenced.covered)} already among yours` : ""}${others}`);
@@ -2049,8 +2100,8 @@ function authoredCoverage() {
   if (!a) return " among pull requests referenced in recent events";
   const older = Object.values(state.prInfo).filter((p) => p.source === "events" && p.author && state.user &&
     p.author.toLowerCase() === state.user.login.toLowerCase()).length;
-  const window = a.capped ? `the newest ${fmt(a.loaded)} of ${fmt(a.total)} opened in the last ${a.days} days` : `every one opened in the last ${a.days} days that this token can read`;
-  return ` (${window}${older ? `, plus ${fmt(older)} older ${older === 1 ? "one" : "ones"} referenced in recent events` : ""})`;
+  const window = `${searchCount(a)} opened in the last ${a.days} days`;
+  return ` (${window}${older ? `, plus ${fmt(older)} more referenced in recent events` : ""})`;
 }
 
 function historyInsights(h) {
@@ -2097,6 +2148,14 @@ function footprintInsights(f) {
   const notice = [state.errors.footprint, state.errors.history].filter(Boolean).join(" ");
   const noticeHtml = notice ? `<p class="insight-notice">${esc(notice)}</p>` : "";
   if (!f || !fp) return insightSection("insight-footprint", "Footprint", "No repository data loaded", noticeHtml || '<p class="card muted">Repository traffic did not load.</p>');
+  if (state.public) {
+    const caption = `${fmt(f.rows.length)} of ${fmt(fp.listed)}${fp.more ? "+" : ""} public repositories · most recently pushed`;
+    return insightSection("insight-footprint", "Footprint", caption, `
+      <article class="card"><h4>Repositories</h4><p class="note">${esc(NEEDS_TOKEN.footprint)}</p>
+        <table class="compare"><thead><tr><th scope="col">Repository</th><th scope="col">Stars</th><th scope="col">Forks</th></tr></thead>
+        <tbody>${f.rows.map((r) => `<tr><th scope="row">${esc(shortRepo(r.repo))}</th><td>${fmt(r.stars)}</td><td>${fmt(r.forks)}</td></tr>`).join("")}</tbody></table>
+      </article>`);
+  }
   const saved = state.savedHistory;
   const caption = [
     `${fmt(f.totals.withTraffic)} of ${fmt(fp.listed)}${fp.more ? "+" : ""} repositories you own · 14-day traffic`,
@@ -2139,7 +2198,7 @@ function footprintInsights(f) {
       </article>
       <article class="card insight-wide"><h4>Repositories</h4>${sourceTag("Traffic and repository list")}
         ${table}
-        <p class="note">Views, unique visitors, and clones cover the last 14 days. Stars over 30 days come from star dates for repositories with up to ${STAR_DATES_MAX} stars, or from saved daily counts (marked *). Clones can include automated ones such as CI checkouts.</p>
+        <p class="note">Views, unique visitors, and clones cover the last 14 days. Recent stars use complete dates for up to ${STAR_DATES_MAX} current stars. * marks net change from a saved count at least 30 days old. A dash means unavailable. Clones can include automated ones such as CI checkouts.</p>
       </article>
     </div>`);
 }
@@ -2296,47 +2355,313 @@ async function setCardState(key, next, days) {
   if (target) target.focus({ preventScroll: false });
 }
 
-// The repository picker, and what a repository view counts and leaves account-wide.
-function scopeBar(c) {
-  const repos = I.scopeRepos(state.prInfo, state.user && state.user.login);
-  if (!repos.length) return "";
-  const options = [`<option value="">All repositories</option>`, ...repos.map((r) =>
-    `<option value="${esc(r.repo)}"${r.repo === state.suggestScope ? " selected" : ""}>${esc(r.repo)} (${fmt(r.merged)} ${r.merged === 1 ? "merge" : "merges"})</option>`)];
-  const s = c.scoped;
-  const passed = s ? s.chance.entries.filter((t) => t.clear).length : 0;
-  const note = s
-    ? `Pull request suggestions count only the ${fmt(s.repo.opened)} pull ${s.repo.opened === 1 ? "request" : "requests"} you opened in ${esc(s.repo.repo)} that loaded, ${fmt(s.repo.merged)} of them merged, so more cards read Not enough data than in the full view. ${s.chance.tested ? `This view runs its own ${fmt(s.chance.tested)} chance ${s.chance.tested === 1 ? "check" : "checks"} under its own shared bar, and ${fmt(passed)} passed.` : "No chance check has enough merges in this repository."} Cards tagged Account-wide come from the Events feed, the contribution calendar, notifications, conversations, traffic, or the token, and are the same in every view. Trying, snoozing, and dismissing here apply to this repository only, except on Account-wide cards. From Patterns links appear in the All repositories view, since Patterns describes the whole account.`
-    : `Choose a repository with at least ${fmt(I.SUGGEST_MIN_MERGES)} loaded merges of yours to see its suggestions alone.`;
-  return `<div class="card scope-bar"><label for="suggest-scope">Suggestions for</label>
-    <select id="suggest-scope">${options.join("")}</select><p class="note">${note}</p></div>`;
+async function searchRepository(repo) {
+  const account = state;
+  if (account.busy || !account.user) return;
+  const { user, suggestScope, refreshedAt } = account;
+  const current = () => account === state && user === state.user && suggestScope === state.suggestScope && refreshedAt === state.refreshedAt;
+  if (!/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repo) || repo.split("/").some((part) => /^\.+$/.test(part))) {
+    $("repository-status").textContent = "Enter a repository as owner/name.";
+    $("repository-name")?.focus();
+    return;
+  }
+  account.repoPending = repo;
+  account.repoError = "";
+  setBusy("Searching this repository…");
+  renderSuggestions(computed());
+  try {
+    const load = account.public ? await loadPublicPullRequests(account, user.login, repo)
+      : await loadPullRequestSearch(account, user.login, "authoredPullRequests", repo);
+    if (!current()) return;
+    if (account.repoSample && I.completePullRequestSearch(account.repoSample.load) && !I.completePullRequestSearch(load)) {
+      account.repoError = `The new search was incomplete. Keeping the previous repository result. ${load.issue || ""}`;
+      return;
+    }
+    const name = Object.values(load.info)[0]?.repo || repo;
+    if (account.public) I.applyEventBranches(load.info, account.events);
+    const commits = account.public ? null : await lookupCommitTimes(account, load.info, user.login);
+    const setup = account.public ? null : await lookupRepoSetup(account, load.info, user.login);
+    if (!current()) return;
+    account.suggestScope = name;
+    account.repoSample = { repo: name, load, at: new Date(), commits, setup };
+  } catch (error) {
+    if (current()) account.repoError = `Repository search failed. ${error.message} Still showing the previous sample.`;
+  } finally {
+    if (account === state) {
+      account.repoPending = "";
+      setBusy("");
+      renderSuggestions(computed());
+      const budget = $("repository-budget");
+      if (budget) budget.textContent = repositoryBudget();
+      const remaining = $("last-remaining");
+      if (remaining) remaining.textContent = account.remaining ?? "—";
+      $("repository-submit")?.focus();
+    }
+  }
+}
+
+function sampleSummary(info) {
+  const { total, merged, medianHoursToMerge: hours } = I.summarizePullRequests(info);
+  const seconds = Math.round(hours * 3600);
+  const time = hours == null ? "" : hours >= 1 ? hoursLabel(hours)
+    : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+  return `${fmt(total)} opened · ${fmt(merged)} merged${time ? ` · ${time} median to merge` : ""}`;
+}
+
+function suggestionSample(c) {
+  const direct = c.scoped?.direct;
+  const repo = c.scoped?.repo || "";
+  const account = state.prLookup.authored;
+  const load = direct?.load || account;
+  const filtered = repo && account ? memo("sample:filtered", [account.info, repo], () => I.scopePullRequests(account.info, repo)) : null;
+  return { repo, load, filtered, info: direct?.load.info || filtered || load?.info,
+    source: direct ? "direct" : repo ? "filtered" : "account", at: direct?.at || state.refreshedAt };
+}
+
+function repositoryBudget() {
+  const n = state.repoRequests;
+  return n ? `Repository searches used ${fmt(n)} ${state.public ? "Search" : "GraphQL"} ${n === 1 ? "request" : "requests"} since the last refresh.` : "";
+}
+
+function scopeBar(c, sample) {
+  const { repo, load, filtered, source, at } = sample;
+  const direct = c.scoped?.direct;
+  const repos = I.scopeRepos(state.prInfo, state.user.login).map((r) => r.repo);
+  if (repo && !repos.includes(repo)) repos.unshift(repo);
+  const options = repos.map((name) =>
+    `<option value="${esc(name)}"${name === repo ? " selected" : ""}>${esc(name)}</option>`);
+  const disabled = state.repoPending ? " disabled" : "";
+  const scope = direct ? "Repository search" : repo ? "Account filter" : "Account search";
+  const dates = Object.values(load?.info || {}).map((p) => Date.parse(p.createdAt)).filter(Number.isFinite);
+  const range = dates.length ? ` · opened ${dateRange(Math.min(...dates), Math.max(...dates))}` : "";
+  const coverage = load ? `${searchCount(load)}${state.public ? " public" : ""} PRs in the ${load.days}-day search${range}` : "Authored search unavailable";
+  const read = at ? ` · read ${new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : "";
+  const extra = [direct?.commits?.issue, direct?.setup?.issue].filter(Boolean).join(" ");
+  const joined = onlyNote(load?.only, "PR", "PRs");
+  const second = direct?.commits?.second;
+  const checks = second ? ` The ${second.slot} token added ${fmt(second.checks)} check results.` : "";
+  const checked = c.scoped?.chance;
+  const method = checked ? `${fmt(checked.entries.filter((t) => t.clear).length)} of ${fmt(checked.tested)} repository comparisons passed the chance check. Account-wide cards keep their sample and state. Repository filters and searches track trials separately.` : "";
+  return `<div class="card scope-bar">
+    <form id="repository-search">
+      <label for="suggest-scope">Suggestions for</label>
+      <select id="suggest-scope"${disabled}><option value="">All repositories</option>${options.join("")}</select>
+      ${repo ? "" : `<input id="repository-name" aria-label="Repository to search" maxlength="201" placeholder="owner/repository" autocapitalize="none" spellcheck="false" value="${esc(state.repoPending)}"${disabled}>`}
+      <button id="repository-submit" class="btn" type="submit"${disabled}>${state.repoPending ? "Searching…" : direct ? "Search again" : repo ? "Search this repository" : "Search repository"}</button>
+    </form>
+    <p id="repository-status" role="status" class="msg error">${esc(state.repoError)}</p>
+    <p class="sample-line"><strong>${scope}</strong> · ${esc(coverage)}${direct ? esc(read) : ""}</p>
+    ${repo ? `<dl class="sample-comparison">
+      <div><dt>From account search${filtered && !I.completePullRequestSearch(state.prLookup.authored) ? " (limited)" : ""}</dt><dd>${filtered ? esc(sampleSummary(filtered)) : "Unavailable"}</dd></div>
+      ${direct ? `<div><dt>From repository search${!I.completePullRequestSearch(load) ? " (limited)" : ""}</dt><dd>${esc(sampleSummary(load.info))}</dd></div>` : ""}
+    </dl>` : ""}
+    ${source === "filtered" && !I.completePullRequestSearch(load) ? '<p class="note">This filter may miss work. Search this repository for its own sample.</p>' : ""}
+    ${extra ? `<p class="note">${esc(extra)}</p>` : ""}
+    <details class="sample-method"><summary>How this sample works</summary>
+      <p>Filtering uses loaded work. A repository search reads up to ${AUTHORED_PAGES * 100} PRs opened by this account${state.public ? " in public repositories. Public searches share a limit of 10 requests a minute." : " per token and can also read commit and setup details."} ${esc(repositoryBudget())} The result lasts until you change scope or refresh. Different samples and read times can change the median. ${esc(joined)}${esc(checks)} ${esc(method)}</p>
+      <p>The weekly review and medians use authored search results only. Other suggestions can also use PRs mentioned in events. A search by opening date can miss older PRs merged this week.</p>
+    </details>
+  </div>`;
+}
+
+const weekLabel = (week) => {
+  const first = Date.parse(week);
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
+    .formatRange(new Date(first), new Date(first + 6 * 864e5));
+};
+
+function reviewFor(sample) {
+  const { info, repo, at, load } = sample;
+  if (!info || !at || !load) return null;
+  const weeks = I.completedWeeks(at, load.days);
+  const week = weeks.includes(state.reviewWeek) ? state.reviewWeek : weeks[0];
+  const login = state.user.login;
+  const review = memo("weekly", [info, login, repo, week, at, state.agentKey], () => I.weeklyReview({ info, login, repo, week, at }));
+  const since = new Date(new Date(at).getTime() - load.days * 864e5).toISOString().slice(0, 10);
+  return review && { ...review, weeks, since };
+}
+
+const reviewLinks = (items) => items.slice(0, 3).map((p) => openLink(p.repo, p.number)).join(" · ");
+
+function keepDoing(r) {
+  const { reviews, named, unassigned } = r;
+  if (reviews.reviewed.length >= 2) {
+    return `Another account reviewed ${fmt(reviews.reviewed.length)} of ${fmt(reviews.known)} PRs with complete records by merge time. Bots count too. Check which reviews changed the diff before repeating the practice. ${reviewLinks(reviews.reviewed)}`;
+  }
+  if (named.length) return `Keep linking fixes to earlier work. ${fmt(named.length)} of ${fmt(named.length + unassigned.length)} fix or revert titles near a merge named one candidate. Verify the link in the diff. ${reviewLinks(named)}`;
+  if (!r.example) return "No PRs opened or merged in the loaded week. There is no practice to assess here.";
+  const missing = r.merged - reviews.known;
+  return `Pick one check worth repeating from ${openLink(r.example.repo, r.example.number)}. ${missing
+    ? `Review history is incomplete or unavailable for ${fmt(missing)} of ${fmt(r.merged)} merges.`
+    : "Too few repeated reviews to identify a pattern."}`;
+}
+
+function reconsider(r) {
+  const { reviews, context, unassigned } = r;
+  if (reviews.newer.length) return `The last commit came after the last recorded review by another account in ${fmt(reviews.newer.length)} of ${fmt(reviews.timed)} merges with both times. Compare the diffs. A later review may have happened elsewhere. ${reviewLinks(reviews.newer)}`;
+  if (unassigned.length) return `${fmt(unassigned.length)} of ${fmt(unassigned.length + r.named.length)} fix or revert titles within 72 hours of a merge lacked a unique match. Timing alone can connect unrelated changes. Check the original PR before assigning a cause. ${reviewLinks(unassigned)}`;
+  if (context.gaps.length >= 2) return `Over four weeks, ${fmt(context.gaps.length)} of ${fmt(context.merged)} merge titles suggest missing or incomplete data. These could be preventive changes. Check whether two diffs handle the same failure. ${reviewLinks(context.gaps)}`;
+  if (!reviews.timed) return "No comparable review and commit times this week. Check the final diff on GitHub before drawing a conclusion.";
+  return `On ${fmt(reviews.timed)} of ${fmt(r.merged)} merges, both times were available. None of those last commits was dated after the final review. Timestamps alone cannot show what was reviewed.`;
+}
+
+function investigate({ merged, batches, grouped }) {
+  if (merged < 3) return "Fewer than three merges loaded in this window. There is too little evidence to check for overlapping work.";
+  if (!batches.length) return "No group of three PRs open together in one repository merged within five minutes in this sample. Changes merged farther apart can still interact.";
+  const dates = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  const rows = batches.map((b) => {
+    const seconds = Math.round(b.duration / 1000);
+    const span = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+    return `<li>${esc(dates.format(b.start))} · ${span} · ${b.members.map((m) => openLink(m.repo, m.number)).join(" · ")}</li>`;
+  });
+  return `Over four weeks, ${fmt(grouped)} of ${fmt(merged)} merges fell into ${fmt(batches.length)} ${batches.length === 1 ? "group" : "groups"} of at least three PRs in one repository, open together and merged within five minutes. A release queue can group unrelated work. Check for shared files or tests.
+    <details class="sample-method"><summary>Inspect grouped PRs · UTC</summary><ul>${rows.join("")}</ul></details>`;
+}
+
+function responseFor(sample, review) {
+  const identity = { week: review.week, experiment: review.experiment, source: sample.source, repo: sample.repo.toLowerCase() };
+  const key = I.reviewKey(identity);
+  return state.feedback.find((row) => I.reviewKey(row) === key) || { ...identity, rating: null, changed: null };
+}
+
+function previousResults(item) {
+  const prior = state.feedback.filter((row) => row.week < item.week && row.source === item.source && row.repo === item.repo && row.experiment === item.experiment);
+  if (!prior.length) return "";
+  const measured = prior.filter((row) => row.changed !== null);
+  const decisions = measured.reduce((sum, row) => sum + row.changed, 0);
+  const ratings = Object.entries(I.REVIEW_RATINGS).map(([value, label]) => {
+    const count = prior.filter((row) => row.rating === value).length;
+    return count ? `${label} × ${count}` : "";
+  }).filter(Boolean);
+  if (measured.length) ratings.push(`You reported a changed decision in ${fmt(decisions)} of ${fmt(measured.length * 3)} tries`);
+  return `<p class="note prior-results">Earlier responses to this experiment in this view · ${esc(ratings.join(" · "))}</p>`;
+}
+
+function feedbackPanel(sample, r) {
+  if (!state.feedback) return '<p class="note">Feedback is unavailable. Refresh to reopen your saved responses.</p>';
+  const item = responseFor(sample, r);
+  const key = I.reviewKey(item);
+  const pending = state.feedbackPending === key;
+  const error = state.feedbackError?.key === key ? state.feedbackError.message : "";
+  const buttons = Object.entries(I.REVIEW_RATINGS).map(([value, label]) =>
+    `<button class="btn" type="button" id="review-${value}" data-rating="${value}" aria-pressed="${item.rating === value}">${esc(label)}</button>`);
+  const outcomes = [0, 1, 2, 3].map((n) => `<option value="${n}"${n === item.changed ? " selected" : ""}>${n} of 3</option>`);
+  const where = state.public ? "Temporary for this visit. Reloading or signing out clears it." : "Encrypted on this Mac. Manage responses in Data & access.";
+  return `<fieldset class="weekly-feedback"${state.feedbackPending ? " disabled" : ""}>
+    <legend>Was this useful?</legend>
+    <div class="answer-row">${buttons.join("")}
+      ${I.hasResponse(item) ? '<button class="link" type="button" data-rating="">Clear response</button>' : ""}
+    </div>
+    <label>After three tries, how often did you change a decision?
+      <select id="review-result"><option value="">No result yet</option>${outcomes.join("")}</select>
+    </label>
+    <p role="status" class="note${error ? " feedback-error" : ""}">${esc(error || (pending ? "Saving…" : where))}</p>
+    ${previousResults(item)}
+  </fieldset>`;
+}
+
+async function saveResponse(item, focus) {
+  const account = state;
+  if (account.feedbackPending || !account.feedback || account.busy) return;
+  const key = I.reviewKey(item);
+  const user = account.user.id;
+  account.feedbackPending = key;
+  account.feedbackError = null;
+  let result;
+  if (account.public) result = { ok: true, feedback: I.updateFeedback(account.feedback, item) };
+  else {
+    renderSuggestions(computed());
+    try {
+      result = await window.desk.setReviewFeedback(item);
+    } catch {
+      result = { ok: false, error: "Could not save feedback. Try again." };
+    }
+  }
+  if (account !== state || user !== state.user?.id) return;
+  account.feedbackPending = "";
+  if (result.ok) account.feedback = result.feedback;
+  else account.feedbackError = { key, message: result.error };
+  renderSuggestions(computed());
+  const history = $("review-responses");
+  if (history) history.innerHTML = responseList();
+  if (focus) $(focus)?.focus({ preventScroll: true });
+}
+
+function rateReview(patch, focus) {
+  const sample = suggestionSample(computed());
+  const review = reviewFor(sample);
+  if (review && state.feedback) return saveResponse({ ...responseFor(sample, review), ...patch }, focus);
+}
+
+function weeklyPanel(sample) {
+  const r = reviewFor(sample);
+  if (!r) return '<section class="card"><h3>Weekly retrospective</h3><p class="note">The authored search is unavailable. Refresh or search a repository to review a week.</p></section>';
+  const from = new Date(r.context.start).toISOString().slice(0, 10);
+  const to = new Date(r.end - 1).toISOString().slice(0, 10);
+  const clipped = from < r.since;
+  const limited = clipped || !I.completePullRequestSearch(sample.load);
+  const options = r.weeks.map((week) => `<option value="${week}"${week === r.week ? " selected" : ""}>${esc(weekLabel(week))}</option>`);
+  return `<section class="card weekly-review" aria-labelledby="weekly-title">
+    <div class="card-head">
+      <h3 id="weekly-title">Weekly retrospective</h3>
+      <label>Week (UTC) <select id="review-week">${options.join("")}</select></label>
+    </div>
+    <p class="weekly-counts">${limited ? "<strong>Limited sample</strong> · " : ""}${fmt(r.opened)} opened · ${fmt(r.merged)} merged <span class="muted">in loaded PRs</span></p>
+    <p class="note">Opening and merge dates count separately. Four-week context runs from ${from} to ${to} UTC. ${clipped ? `This comparison is partial. The search starts with PRs opened on ${r.since}.` : "PRs opened before the search window can be missing."}</p>
+    <div class="weekly-grid">
+      <div><h4>Keep doing</h4>${keepDoing(r)}</div>
+      <div><h4>Reconsider</h4>${reconsider(r)}</div>
+      <div><h4>Investigate</h4>${investigate(r.context)}</div>
+      <div class="experiment"><h4>Try next week</h4>${esc(I.REVIEW_EXPERIMENTS[r.experiment])}</div>
+    </div>
+    ${feedbackPanel(sample, r)}
+  </section>`;
 }
 
 function renderSuggestions(c) {
   const view = c.scoped || c.suggestions;
   const { items, checked } = view;
   $("suggestion-count").textContent = items.length ? String(items.length) : "";
-  $("suggestions-caption").textContent = items.length
-    ? `${items.length} ${items.length === 1 ? "change" : "changes"} to try, each triggered by a pattern in the loaded data. Event counts and sessions are observations from that data. Private events a token did not return are absent. Each card says what it saw and what to try. Where it gives a reason, each claim links to its source. Warnings rest on an outcome in your own data or on access. Advice about review stays a note unless your merges back it.`
-    : "Nothing in the loaded data calls for a change. Event counts and sessions are observations, and private events a token did not return are absent. Each suggestion needs a minimum sample before it appears.";
-  const notice = [state.errors.refresh, state.errors.events, state.errors.authored, state.errors.prs, state.errors.year,
-    state.errors.conversations, state.errors.footprint].filter(Boolean).join(" ");
+  const sample = suggestionSample(c);
+  const limited = checked.filter((r) => r.status === "unavailable" || r.status === "short").length;
+  $("suggestions-caption").textContent = `${items.length ? `${fmt(items.length)} rule-based ${items.length === 1 ? "suggestion" : "suggestions"}` : "No rule-based suggestions"} · ${fmt(limited)} of ${fmt(checked.length)} rules need more data or access.`;
+  const notice = ["events", "prs", "year", "conversations", "footprint"].filter((key) => !state.locked?.has(key))
+    .map((key) => state.errors[key]).filter(Boolean).join(" ");
+  const error = state.errors.refresh || (!sample.load && state.errors.authored) || sample.load?.issue;
   const rows = checked.map((r) => {
     const [mark, cls, label] = SUGGESTION_STATUS[r.status];
     return `<li><span class="${cls}" aria-hidden="true">${mark}</span><div><div>${esc(r.title)} <span class="muted small">· ${esc(label)}</span></div>${r.detail ? `<div class="d">${esc(r.detail)}</div>` : ""}</div></li>`;
   }).join("");
   $("suggestions").innerHTML = `
-    ${notice ? `<p class="insight-notice">${esc(notice)}</p>` : ""}
+    ${error ? `<p class="insight-notice">${esc(error)}</p>` : ""}
     <p class="msg error" id="reading-status" role="status"></p>
     ${state.errors.cards ? `<p class="insight-notice">${esc(state.errors.cards)}</p>` : ""}
-    ${scopeBar(c)}
+    ${scopeBar(c, sample)}
+    ${weeklyPanel(sample)}
+    ${notice ? `<details class="sample-method"><summary>Other data limits</summary><p>${esc(notice)}</p></details>` : ""}
     ${tryingPanel(view.trying || [], view.scope)}
     ${items.length ? `<div class="grid suggestion-grid">${items.map(suggestionCard).join("")}</div>` : ""}
     ${setAsideList(view.snoozed || [], view.dismissed || [])}
     <details class="card checked">
       <summary>What was checked: ${fmt(items.length)} of ${fmt(checked.length)} suggested</summary>
       <ul class="cap">${rows}</ul>
-      <p class="note">Suggestions describe patterns in the loaded samples, not their causes. A branch with no pull request here is missing a matching one in the loaded data. Pull request suggestions cover the pull requests you opened in the last ${AUTHORED_DAYS} days plus those referenced in recent events. Sources open in your browser.</p>
+      <p class="note">Suggestions describe patterns in the loaded samples, not their causes. A branch with no pull request here is missing a matching one in the loaded data. Sources open in your browser.</p>
     </details>`;
+}
+
+function responseList() {
+  if (!state.feedback) return '<p class="note">Responses unavailable. Refresh to try again.</p>';
+  const rows = state.feedback.map((item) => {
+    const label = item.source === "account" ? "All repositories" : `${item.repo} · ${item.source === "direct" ? "repository search" : "account filter"}`;
+    const answer = [I.REVIEW_RATINGS[item.rating], item.changed !== null && `${item.changed} of 3 decisions changed`].filter(Boolean);
+    return `<li><strong>${esc(weekLabel(item.week))} · ${esc(label)}</strong>
+      <p>${esc(I.REVIEW_EXPERIMENTS[item.experiment])}</p>${esc(answer.join(" · "))}
+      <button class="link" type="button" data-clear-response="${esc(I.reviewKey(item))}">Clear response</button></li>`;
+  });
+  const note = state.public ? "Responses stay in memory for this visit." : `Up to ${I.REVIEW_LIMIT} responses are kept in the encrypted suggestion file for this account, separately from saved history.`;
+  return `<h3>Weekly feedback</h3><p class="note">${note}</p>
+    ${state.feedbackError ? `<p role="status" class="feedback-error">${esc(state.feedbackError.message)}</p>` : ""}
+    ${rows.length ? `<details id="response-details"><summary>Responses (${fmt(rows.length)})</summary><ul>${rows.join("")}</ul></details>` : '<p class="note">No responses yet.</p>'}`;
 }
 
 function renderMeta(c) {
@@ -2403,7 +2728,7 @@ function renderMeta(c) {
   if (state.errors.account) caps.push(["part", "Account details", esc(state.errors.account)]);
   const kinds = savedSlots(state).map((slot) => `a <strong>${esc(state.tokens[slot])}</strong> token`);
   cards.push(`<article class="card"><h3>${state.public ? "What the public view can see" : both ? "What these tokens can see" : "What this token can see"}</h3>
-    <p class="big">${state.public ? `Showing <strong>@${esc(state.user?.login)}</strong> without a token. GitHub allows 60 requests an hour without one, counted for your network address, and a refresh uses up to ${5 + PUBLIC_STAR_REPOS}. Public pull requests come from search, which has its own limit of 10 requests a minute, and a refresh uses up to ${AUTHORED_PAGES}.` : `Signed in with ${kinds.join(" and ") || "a <strong>GitHub</strong> token"}.`}${both ? " Activity, pull requests, and conversations are read with both and joined. Other sources use the fine-grained token first." : ""}</p>
+    <p class="big">${state.public ? `Showing <strong>@${esc(state.user?.login)}</strong> without a token. GitHub allows 60 requests an hour without one, counted for your network address, and a refresh uses up to ${2 + EVENT_PAGES}. Public pull requests come from search, which has its own limit of 10 requests a minute, and a refresh uses up to ${AUTHORED_PAGES}.` : `Signed in with ${kinds.join(" and ") || "a <strong>GitHub</strong> token"}.`}${both ? " Activity, pull requests, and conversations are read with both and joined. Other sources use the fine-grained token first." : ""}</p>
     <ul class="cap">${caps.map(([s, t, d]) => `<li><span class="${s}">${s === "ok" ? "✓" : s === "no" ? "✕" : "!"}</span><div><div>${esc(t)}</div><div class="d">${d}</div></div></li>`).join("")}</ul>
   </article>`);
 
@@ -2427,6 +2752,7 @@ function renderMeta(c) {
   cards.push(historyCard());
   cards.push(eventsCard());
   cards.push(notesCard());
+  cards.push(`<article class="card" id="review-responses" tabindex="-1">${responseList()}</article>`);
   cards.push(agentPrefixCard());
 
   cards.push(`<article class="card"><h3>This session</h3>
@@ -2434,7 +2760,7 @@ function renderMeta(c) {
       <dt>Last refreshed</dt><dd>${state.refreshedAt ? esc(state.refreshedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })) : "—"}</dd>
       <dt>New since marked seen</dt><dd>${fmt(ev.fresh)} events, ${fmt(freshConversations())} comments from others</dd>
       <dt>Marked seen at</dt><dd>${state.lastSeen ? esc(new Date(state.lastSeen).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })) : "—"}</dd>
-      <dt>Last response's remaining limit</dt><dd>${esc(state.remaining ?? "—")}</dd>
+      <dt>Last response's remaining limit</dt><dd id="last-remaining">${esc(state.remaining ?? "—")}</dd>
     </dl>
     <p class="note">From whichever GitHub response arrived last, REST or GraphQL. See <strong>Rate-limit budget</strong> for both.</p>
   </article>`);
@@ -2475,7 +2801,7 @@ function fixList(c) {
   const privateAccess = I.privateEventAccess(c.ev, { publicView: state.public, fineGrained: fine, hasEvents: Boolean(c.ev?.total) });
   if (privateAccess.tip) add("tip", privateAccess.tipTitle, privateAccess.tipDetail, { page: "fine-grained", label: "Create a fine-grained token" });
   if (!state.public && state.savedHistory?.enabled === false) {
-    add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, follow-up fixes, open work, and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
+    add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, merges named in fix titles, open work and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
   }
   if (state.errors.setup) add("tip", "Part of the repository setup is unread", `${state.errors.setup} Where a value is unread, the suggestions do not treat it as missing.`);
   if (state.errors.commits) add("tip", "Some last-commit times are missing", `${state.errors.commits} Working and waiting counts only merges with a commit time. GitHub did not name a missing permission for this read.`);
@@ -2512,8 +2838,8 @@ function coverageRows(c) {
   const year = c.year;
   if (year?.days?.length) row("Contribution year", Date.parse(`${year.days[0].date}T00:00:00Z`), now, `GitHub's rolling year, ${fmt(year.total)} contributions`);
   const a = state.prLookup.authored;
-  if (a) row(a.public ? "Public pull requests" : "Pull requests you opened", days(a.days), now, `${fmt(a.loaded)}${a.capped ? ` of ${fmt(a.total)}` : ""} opened in the last ${a.days} days`, a.capped);
-  if (state.reviewed) row("Pull requests you reviewed", days(state.reviewed.days), now, `${fmt(state.reviewed.loaded)} by others, opened in the last ${state.reviewed.days} days`, state.reviewed.capped);
+  if (a) row(a.public ? "Public pull requests" : "Pull requests you opened", days(a.days), now, `${searchCount(a)} opened in the last ${a.days} days`, !I.completePullRequestSearch(a));
+  if (state.reviewed) row("Pull requests you reviewed", days(state.reviewed.days), now, `${searchCount(state.reviewed)} by others, opened in the last ${state.reviewed.days} days`, !I.completePullRequestSearch(state.reviewed));
   if (c.ev.total) row("Recent events", c.ev.oldest, c.ev.newest, `${fmt(c.ev.total)} events observed, ${span(c.ev.oldest, c.ev.newest)}${state.errors.events ? ". GitHub's feed stops at 300 events or 30 days" : ""}`, Boolean(state.errors.events));
   if (state.conversations) row("Conversations", days(30), now, `${fmt(state.conversations.threads)} threads updated in the last 30 days`);
   const asked = c.requests?.items || [];
@@ -2580,7 +2906,8 @@ function ledgerSection() {
   return `<h4>This refresh</h4>
     <table class="compare ledger"><thead><tr><th scope="col">Read</th><th scope="col">Limit</th><th scope="col">Requests</th></tr></thead>
     <tbody>${entries.map(([op, n]) => `<tr><th scope="row">${esc(OPERATION_LABELS[op] || op)}</th><td>${esc(BUCKET_LABELS[bucketOf(op)])}</td><td>${fmt(n)}</td></tr>`).join("")}</tbody></table>
-    <p class="note">${esc(lines.join(" "))} A read retried with the other token counts twice.</p>`;
+    <p class="note">${esc(lines.join(" "))} A read retried with the other token counts twice.</p>
+    <p class="note" id="repository-budget">${esc(repositoryBudget())}</p>`;
 }
 
 const OPERATION_LABELS = {
@@ -2601,6 +2928,8 @@ function tokenNote(operation) {
 // With two tokens: how many items of a merged source only one of them returned.
 function onlyNote(only, one, many) {
   if (!only) return "";
+  const answered = SLOTS.filter((slot) => Object.hasOwn(only, slot));
+  if (answered.length === 1) return ` Only the ${answered[0]} token returned a result.`;
   const parts = SLOTS.filter((slot) => only[slot]).map((slot) => `${fmt(only[slot])} ${only[slot] === 1 ? one : many} came only from the ${slot} token`);
   return parts.length ? ` ${parts.join(", and ")}.` : " Both tokens returned the same set.";
 }
@@ -2690,7 +3019,7 @@ function historyCard() {
   const head = '<article class="card"><h3>Saved history</h3>';
   if (!h) return `${head}<p class="note">${esc(state.errors.history || "Saved history loads with repository traffic.")}</p></article>`;
   if (h.enabled === false) {
-    return `${head}<p class="big">Off. Nothing is saved on this Mac.</p>
+    return `${head}<p class="big">Off. New traffic and weekly snapshots are not being saved.</p>
       <p class="note">Footprint shows only the 14 days GitHub keeps. Turning this on saves daily traffic, star and fork counts, and referring sites for repositories you own, encrypted, for up to 400 days. Turning it on refreshes so today's traffic is saved.</p>
       <button class="btn ghost" type="button" data-action="history-on">Turn on saved history</button></article>`;
   }
@@ -3232,6 +3561,7 @@ async function signOut() {
   showApp(false);
   state = { ...initialState };
   I.setAgentPrefixes([]);
+  memoized.clear();
   openTexts.clear();
   noteSheetFor = null;
   $("note-text").value = "";
@@ -3295,6 +3625,15 @@ async function historyAction(event) {
   if (action === "history-on") refresh();
 }
 $("meta").addEventListener("click", historyAction);
+$("meta").addEventListener("click", async (event) => {
+  const clear = event.target.closest("[data-clear-response]");
+  if (!clear) return;
+  const item = state.feedback?.find((row) => I.reviewKey(row) === clear.dataset.clearResponse);
+  if (!item) return;
+  await saveResponse({ ...item, changed: null, rating: null }, "review-responses");
+  const details = $("response-details");
+  if (details) details.open = true;
+});
 $("meta").addEventListener("click", async (event) => {
   const button = event.target.closest("[data-events-level]");
   if (!button || state.busy || button.getAttribute("aria-pressed") === "true") return;
@@ -3367,6 +3706,12 @@ function jumpTo(selector) {
 $("insights").addEventListener("click", (event) => {
   const button = event.target.closest("[data-suggestion]");
   if (!button) return;
+  if (state.suggestScope) {
+    state.suggestScope = "";
+    state.repoSample = null;
+    state.repoError = "";
+    renderSuggestions(computed());
+  }
   showTab("suggestions");
   jumpTo(`#suggestion-${CSS.escape(button.dataset.suggestion)}`);
 });
@@ -3383,13 +3728,36 @@ $("content").addEventListener("click", async (event) => {
   const status = $(statusId);
   if (status) status.textContent = opened ? "" : `Could not open ${page.textContent} in your browser.`;
 });
+$("suggestions").addEventListener("submit", async (event) => {
+  if (event.target.id !== "repository-search") return;
+  event.preventDefault();
+  await searchRepository(state.suggestScope || $("repository-name").value.trim());
+});
 $("suggestions").addEventListener("change", (event) => {
+  if (event.target.id === "review-result") {
+    rateReview({ changed: event.target.value ? Number(event.target.value) : null }, "review-result");
+    return;
+  }
+  if (event.target.id === "review-week") {
+    state.reviewWeek = event.target.value;
+    renderSuggestions(computed());
+    $("review-week")?.focus();
+    return;
+  }
   if (event.target.id !== "suggest-scope") return;
   state.suggestScope = event.target.value;
-  renderAll();
+  state.repoSample = null;
+  state.repoError = "";
+  renderSuggestions(computed());
   $("suggest-scope")?.focus();
 });
 $("suggestions").addEventListener("click", async (event) => {
+  const answer = event.target.closest("[data-rating]");
+  if (answer) {
+    const rating = answer.dataset.rating;
+    await rateReview(rating ? { rating } : { rating: null, changed: null }, `review-${rating || "correct"}`);
+    return;
+  }
   const card = event.target.closest("[data-card]");
   if (card) {
     await setCardState(card.dataset.card, card.dataset.state, Number(card.dataset.days) || 0);
@@ -3509,6 +3877,17 @@ document.addEventListener("keydown", (event) => {
 // Test harness only. The page never sets DESK_TEST; production leaves these functions private.
 if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
+  Object.assign(globalThis.DESK_TEST, {
+    getState: () => state,
+    footprint: () => loadFootprint(state),
+    searchRepository,
+    rateReview,
+    responseList,
+    search: (repo) => state.public
+      ? loadPublicPullRequests(state, state.user.login, repo)
+      : loadPullRequestSearch(state, state.user.login, "authoredPullRequests", repo),
+    snapshot: (load) => saveWeeklySnapshot(state, load),
+  });
   globalThis.DESK_TEST.archiveNote = archiveNote;
   globalThis.DESK_TEST.chanceSummary = chanceSummary;
   globalThis.DESK_TEST.streamHtml = () => {

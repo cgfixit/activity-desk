@@ -341,7 +341,7 @@ input[type="search"] { width: 180px; }
 /* Suggestions */
 .nav .count { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .suggestions { display: grid; gap: 12px; min-width: 0; }
-.suggestions > .msg:empty { min-height: 0; margin: 0; }
+.suggestions > .msg:empty, #repository-budget:empty { display: none; }
 .suggestion-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .suggestion { border-left: 3px solid var(--accent); }
 .suggestion.warn { border-left-color: var(--warn); }
@@ -389,10 +389,51 @@ input[type="search"] { width: 180px; }
 .set-aside > summary { cursor: pointer; }
 .trying-panel h4 { margin-top: 0; }
 .targets .where-link { color: var(--accent); padding: 0; font: inherit; }
-.scope-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 14px; }
+.scope-bar { display: grid; gap: 8px; font-size: 13px; }
+.scope-bar form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .scope-bar label { font-weight: 600; }
-.scope-bar select { font: inherit; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel, transparent); color: var(--text); }
-.scope-bar .note { flex-basis: 100%; margin: 0; }
+.scope-bar select, .scope-bar input, .weekly-review select {
+  height: 34px; min-width: 0; max-width: 100%; padding: 4px 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--text);
+}
+.scope-bar select { flex: 1 1 180px; }
+.scope-bar input { flex: 1 1 150px; }
+.scope-bar p, .sample-comparison, .sample-comparison dd { margin: 0; }
+.scope-bar .msg:empty { display: none; }
+.sample-line, .sample-method { color: var(--muted); }
+.sample-line strong { color: var(--text); }
+.sample-method summary { cursor: pointer; font-size: 12px; }
+.sample-method p { margin-top: 6px; }
+.sample-comparison { display: flex; gap: 8px 24px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.sample-comparison dt { color: var(--muted); font-size: 12px; }
+.weekly-review { font-size: 13px; overflow-wrap: anywhere; }
+.weekly-review .card-head { align-items: center; }
+.weekly-review h3 { margin: 0; font-size: 17px; }
+.weekly-review h4 { margin: 0 0 4px; font-size: 14px; }
+.weekly-review .note { margin-top: 3px; }
+.weekly-counts { margin: 6px 0 0; font-variant-numeric: tabular-nums; }
+.weekly-counts strong { color: var(--warn); }
+.weekly-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; margin: 14px 0 0; }
+.weekly-grid > div { padding: 12px 0 0; border-top: 1px solid var(--line); }
+.weekly-grid .experiment { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); padding: 12px; border: 0; border-radius: 8px; }
+.weekly-grid .experiment h4 { color: var(--accent); }
+.weekly-grid .sample-method { margin-top: 5px; }
+.weekly-grid ul { max-height: 180px; overflow: auto; list-style: none; padding: 0; margin: 6px 0 0; }
+.weekly-grid .open-link { font-size: inherit; }
+.weekly-feedback { margin: 16px 0 0; padding: 0; min-width: 0; border: 0; }
+.weekly-feedback legend { padding: 0; font-size: 14px; font-weight: 600; }
+.weekly-feedback .answer-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 12px; }
+.weekly-feedback .btn { padding: 0 10px; }
+.weekly-feedback .btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.weekly-feedback label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.weekly-feedback .feedback-error, .feedback-error { color: var(--bad); }
+.weekly-feedback .prior-results { color: var(--text); margin-top: 8px; }
+#review-responses details { font-size: 13px; margin-top: 8px; }
+#review-responses ul { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; }
+#review-responses li { border-top: 1px solid var(--line); padding: 12px 0; overflow-wrap: anywhere; }
+#review-responses p { margin: 4px 0; }
+#review-responses summary { cursor: pointer; }
+@media (max-width: 900px) { .weekly-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Overview: what waits on you */
 .waiting { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 20px; margin-top: 8px; }
