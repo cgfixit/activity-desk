@@ -406,6 +406,21 @@ input[type="search"] { width: 180px; }
 .sample-method p { margin-top: 6px; }
 .sample-comparison { display: flex; gap: 8px 24px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 .sample-comparison dt { color: var(--muted); font-size: 12px; }
+.weekly-review { font-size: 13px; overflow-wrap: anywhere; }
+.weekly-review .card-head { align-items: center; }
+.weekly-review h3 { margin: 0; font-size: 17px; }
+.weekly-review h4 { margin: 0 0 4px; font-size: 14px; }
+.weekly-review .note { margin-top: 3px; }
+.weekly-counts { margin: 6px 0 0; font-variant-numeric: tabular-nums; }
+.weekly-counts strong { color: var(--warn); }
+.weekly-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; margin: 14px 0 0; }
+.weekly-grid > div { padding: 12px 0 0; border-top: 1px solid var(--line); }
+.weekly-grid .experiment { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); padding: 12px; border: 0; border-radius: 8px; }
+.weekly-grid .experiment h4 { color: var(--accent); }
+.weekly-grid .sample-method { margin-top: 5px; }
+.weekly-grid ul { max-height: 180px; overflow: auto; list-style: none; padding: 0; margin: 6px 0 0; }
+.weekly-grid .open-link { font-size: inherit; }
+@media (max-width: 900px) { .weekly-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Overview: what waits on you */
 .waiting { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 20px; margin-top: 8px; }

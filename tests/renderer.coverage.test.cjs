@@ -311,3 +311,26 @@ test("Suggestions compares direct and filtered medians without mutating account 
   assert.equal(desk.getState().repoSample, null);
   assert.doesNotMatch(desk.suggestionsHtml(), /From repository search/);
 });
+
+test("weekly review keeps failed, partial and genuinely empty searches distinct and never prints raw titles", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ user: { login: "me" }, public: true, refreshedAt: new Date("2026-06-08T00:00:00Z") });
+  assert.match(desk.suggestionsHtml(), /authored search is unavailable/);
+  const authored = { info: {}, days: 90, loaded: 0, total: 0, public: true };
+  desk.setState({ prLookup: { authored } });
+  const empty = desk.suggestionsHtml();
+  assert.match(empty, /0 opened · 0 merged/);
+  assert.doesNotMatch(empty, /Limited sample/);
+  const info = Object.fromEntries([0, 1, 2].map((n) => ["org/tool#" + (n + 1), insights.normalizeSearchPullRequest({
+    repo: "org/tool", number: n + 1, title: "<i>private detail</i>", author: "me", state: "closed",
+    createdAt: "2026-05-31T12:00:00Z", mergedAt: new Date(Date.parse("2026-06-01") + n * 20000).toISOString(),
+  })]));
+  desk.setState({ prLookup: { authored: { ...authored, info, loaded: 3, total: 3, issue: "Second token failed." } } });
+  const html = desk.suggestionsHtml();
+  assert.match(html, /Limited sample.*0 opened · 3 merged/);
+  assert.match(html, /3 of 3 merges fell into 1 group/);
+  assert.match(html, /data-open-repo="org\/tool" data-open-number="3"/);
+  assert.match(html, /combined changes/);
+  assert.doesNotMatch(html, /private detail/);
+});

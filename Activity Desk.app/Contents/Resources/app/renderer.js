@@ -57,6 +57,7 @@ const initialState = {
   snapshotSaved: false,
   cards: {},
   suggestScope: "",
+  reviewWeek: "",
   repoSample: null,
   repoPending: "",
   repoError: "",
@@ -2392,7 +2393,7 @@ function suggestionSample(c) {
   const repo = c.scoped?.repo || "";
   const account = state.prLookup.authored;
   const load = direct?.load || account;
-  const filtered = repo && account ? I.scopePullRequests(account.info, repo) : null;
+  const filtered = repo && account ? memo("sample:filtered", [account.info, repo], () => I.scopePullRequests(account.info, repo)) : null;
   return { repo, load, filtered, info: direct?.load.info || filtered || load?.info,
     source: direct ? "direct" : repo ? "filtered" : "account", at: direct?.at || state.refreshedAt };
 }
@@ -2438,6 +2439,78 @@ function scopeBar(c, sample) {
   </div>`;
 }
 
+const weekLabel = (week) => {
+  const first = Date.parse(week);
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
+    .formatRange(new Date(first), new Date(first + 6 * 864e5));
+};
+
+function reviewFor(sample) {
+  const { info, repo, at, load } = sample;
+  if (!info || !at || !load) return null;
+  const weeks = I.completedWeeks(at, load.days);
+  const week = weeks.includes(state.reviewWeek) ? state.reviewWeek : weeks[0];
+  const login = state.user.login;
+  const review = memo("weekly", [info, login, repo, week, at, state.agentKey], () => I.weeklyReview({ info, login, repo, week, at }));
+  return review && { ...review, weeks };
+}
+
+const reviewLinks = (items) => items.slice(0, 3).map((p) => openLink(p.repo, p.number)).join(" · ");
+
+function keepDoing(r) {
+  const { reviews, named, unassigned } = r;
+  if (reviews.reviewed.length >= 2) {
+    return `Keep asking for a second read. Another account reviewed ${fmt(reviews.reviewed.length)} of ${fmt(reviews.known)} merges with complete review records before merge. This includes bots. ${reviewLinks(reviews.reviewed)}`;
+  }
+  if (named.length) return `Keep linking fixes to earlier work. ${fmt(named.length)} of ${fmt(named.length + unassigned.length)} fix or revert titles near a merge named one candidate. Verify the link in the diff. ${reviewLinks(named)}`;
+  if (!r.example) return "No PRs opened or merged in the loaded week. There is no practice to assess here.";
+  const missing = r.merged - reviews.known;
+  return `Pick one check worth repeating from ${openLink(r.example.repo, r.example.number)}. ${missing
+    ? `Review history is incomplete or unavailable for ${fmt(missing)} of ${fmt(r.merged)} merges.`
+    : "Too few repeated reviews to identify a pattern."}`;
+}
+
+function reconsider(r) {
+  const { reviews, context, unassigned } = r;
+  if (reviews.newer.length) return `In ${fmt(reviews.newer.length)} of ${fmt(reviews.timed)} merges with both times, the last commit was dated after the last recorded review by another account. Check the diff for unchecked changes. A later review may have happened elsewhere. ${reviewLinks(reviews.newer)}`;
+  if (unassigned.length) return `${fmt(unassigned.length)} of ${fmt(unassigned.length + r.named.length)} fix or revert titles within 72 hours of a merge lacked a unique match. Timing alone can connect unrelated changes. Check the original PR before assigning a cause. ${reviewLinks(unassigned)}`;
+  if (context.gaps.length >= 2) return `Over four weeks, ${fmt(context.gaps.length)} of ${fmt(context.merged)} merge titles suggest missing or incomplete data. These could be preventive changes. Check whether two diffs handle the same failure. ${reviewLinks(context.gaps)}`;
+  return `No recurring correction stands out here. ${reviews.timed ? `The last commit and review could be compared on ${fmt(reviews.timed)} of ${fmt(r.merged)} merges.` : "There are no comparable pre-merge review and commit times in this week’s sample."}`;
+}
+
+function investigate({ merged, batches, grouped }) {
+  if (!batches.length) return "No overlapping group of three merges was found in the four-week sample. Changes merged farther apart can still affect one another.";
+  const dates = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  const rows = batches.map((b) => {
+    const seconds = Math.round(b.duration / 1000);
+    const span = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+    return `<li>${esc(dates.format(b.start))} · ${span} · ${b.members.map((m) => openLink(m.repo, m.number)).join(" · ")}</li>`;
+  });
+  return `Over four weeks, ${fmt(grouped)} of ${fmt(merged)} merges fell into ${fmt(batches.length)} ${batches.length === 1 ? "group" : "groups"} of at least three PRs in one repository, open together and merged within five minutes. A release queue can group unrelated work. Check for shared files or tests.
+    <details class="sample-method"><summary>Inspect grouped PRs · UTC</summary><ul>${rows.join("")}</ul></details>`;
+}
+
+function weeklyPanel(sample) {
+  const r = reviewFor(sample);
+  if (!r) return '<section class="card"><h3>Weekly retrospective</h3><p class="note">The authored search is unavailable. Refresh or search a repository to review a week.</p></section>';
+  const limited = !I.completePullRequestSearch(sample.load);
+  const options = r.weeks.map((week) => `<option value="${week}"${week === r.week ? " selected" : ""}>${esc(weekLabel(week))}</option>`);
+  return `<section class="card weekly-review" aria-labelledby="weekly-title">
+    <div class="card-head">
+      <h3 id="weekly-title">Weekly retrospective</h3>
+      <label>Week (UTC) <select id="review-week">${options.join("")}</select></label>
+    </div>
+    <p class="weekly-counts">${limited ? "<strong>Limited sample</strong> · " : ""}${fmt(r.opened)} opened · ${fmt(r.merged)} merged <span class="muted">in loaded PRs</span></p>
+    <p class="note">Opening and merge dates count separately. Older PRs can fall outside the search. Four-week comparisons end on the selected Sunday.</p>
+    <div class="weekly-grid">
+      <div><h4>Keep doing</h4>${keepDoing(r)}</div>
+      <div><h4>Reconsider</h4>${reconsider(r)}</div>
+      <div><h4>Investigate</h4>${investigate(r.context)}</div>
+      <div class="experiment"><h4>Try next week</h4>${esc(I.REVIEW_EXPERIMENTS[r.experiment])}</div>
+    </div>
+  </section>`;
+}
+
 function renderSuggestions(c) {
   const view = c.scoped || c.suggestions;
   const { items, checked } = view;
@@ -2457,6 +2530,7 @@ function renderSuggestions(c) {
     <p class="msg error" id="reading-status" role="status"></p>
     ${state.errors.cards ? `<p class="insight-notice">${esc(state.errors.cards)}</p>` : ""}
     ${scopeBar(c, sample)}
+    ${weeklyPanel(sample)}
     ${notice ? `<details class="sample-method"><summary>Other data limits</summary><p>${esc(notice)}</p></details>` : ""}
     ${tryingPanel(view.trying || [], view.scope)}
     ${items.length ? `<div class="grid suggestion-grid">${items.map(suggestionCard).join("")}</div>` : ""}
@@ -3363,6 +3437,7 @@ async function signOut() {
   showApp(false);
   state = { ...initialState };
   I.setAgentPrefixes([]);
+  memoized.clear();
   openTexts.clear();
   noteSheetFor = null;
   $("note-text").value = "";
@@ -3526,6 +3601,12 @@ $("suggestions").addEventListener("submit", async (event) => {
   await searchRepository(state.suggestScope || $("repository-name").value.trim());
 });
 $("suggestions").addEventListener("change", (event) => {
+  if (event.target.id === "review-week") {
+    state.reviewWeek = event.target.value;
+    renderSuggestions(computed());
+    $("review-week")?.focus();
+    return;
+  }
   if (event.target.id !== "suggest-scope") return;
   state.suggestScope = event.target.value;
   state.repoSample = null;

@@ -1118,6 +1118,30 @@ function namedMerge(fix, before) {
   return target;
 }
 
+function followUpTitles(rows, merged, nowTime) {
+  const mergedAt = (pr) => Date.parse(pr.mergedAt);
+  const byRepo = new Map();
+  for (const pr of merged) {
+    if (!byRepo.has(pr.repo)) byRepo.set(pr.repo, []);
+    byRepo.get(pr.repo).push(pr);
+  }
+  const unassigned = [];
+  const linked = [];
+  for (const f of rows) {
+    const opened = Date.parse(f.createdAt);
+    if (!FIX_TITLE.test(f.title) || !(opened <= nowTime)) continue;
+    const before = (byRepo.get(f.repo) || []).filter((m) => m !== f && mergedAt(m) < opened && opened - mergedAt(m) <= REWORK_HOURS * 36e5);
+    if (!before.length) continue;
+    const target = namedMerge(f, before);
+    if (!target) {
+      unassigned.push({ repo: f.repo, number: f.number, createdAt: f.createdAt, candidates: before.length });
+      continue;
+    }
+    linked.push({ target, fix: f, hours: (opened - mergedAt(target)) / 36e5 });
+  }
+  return { linked, unassigned };
+}
+
 function summarizeOutcomes(prInfo, login, now) {
   const me = String(login || "").toLowerCase();
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
@@ -1129,26 +1153,11 @@ function summarizeOutcomes(prInfo, login, now) {
   const merged = mine.filter((pr) => pr.merged && mergedAt(pr) <= nowTime && mergedAt(pr) >= start(pr));
   const hours = (pr) => (mergedAt(pr) - start(pr)) / 36e5;
 
-  const byRepo = new Map();
-  for (const pr of merged) {
-    if (!byRepo.has(pr.repo)) byRepo.set(pr.repo, []);
-    byRepo.get(pr.repo).push(pr);
-  }
-  const unassigned = [];
+  const { unassigned, linked } = followUpTitles(rows, merged, nowTime);
   const hit = new Map();
-  for (const f of rows) {
-    const opened = start(f);
-    if (!FIX_TITLE.test(f.title) || !(opened <= nowTime)) continue;
-    const before = (byRepo.get(f.repo) || []).filter((m) => m !== f && mergedAt(m) < opened && opened - mergedAt(m) <= REWORK_HOURS * 36e5);
-    if (!before.length) continue;
-    const target = namedMerge(f, before);
-    if (!target) {
-      unassigned.push({ repo: f.repo, number: f.number, createdAt: f.createdAt, candidates: before.length });
-      continue;
-    }
+  for (const { target, fix, hours } of linked) {
     const key = prKey(target.repo, target.number);
-    const found = { number: f.number, hours: (opened - mergedAt(target)) / 36e5 };
-    if (!hit.has(key) || found.hours < hit.get(key).hours) hit.set(key, found);
+    if (!hit.has(key) || hours < hit.get(key).hours) hit.set(key, { number: fix.number, hours });
   }
   // A merge younger than the window has not had its chance to be followed, so it is left out.
   const settled = merged.filter((pr) => nowTime - mergedAt(pr) >= REWORK_HOURS * 36e5);
@@ -1382,14 +1391,15 @@ function bestRateP(nA, nB, k) {
 }
 const testable = (nA, nB, k) => bestRateP(nA, nB, k) < CHANCE_P;
 
-function reviewEvidence(pr, me) {
+function reviewEvidence(pr, me, before = Infinity) {
   const reviews = pr.reviewList || [];
   const incomplete = !reviewsKnown(pr) || reviews.length !== pr.reviews || reviews.some((r) => !r.login || !validTime(r.at));
-  const others = reviews.filter((r) => r.login && r.login.toLowerCase() !== me && validTime(r.at))
+  const others = reviews.filter((r) => r.login && r.login.toLowerCase() !== me && validTime(r.at) && Date.parse(r.at) < before)
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const verdict = others.find((r) => !r.bot && (r.state === "approved" || r.state === "changes_requested"));
   return {
     incomplete,
+    reviewed: !incomplete && others.length > 0,
     request: verdict?.state === "changes_requested" ? verdict : null,
     afterReview: !incomplete && others.length && validTime(pr.lastCommitAt)
       ? Date.parse(pr.lastCommitAt) > Date.parse(others[0].at) : null,
@@ -3249,6 +3259,99 @@ function weekOf(at) {
   d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
   return d.toISOString().slice(0, 10);
 }
+
+const REVIEW_EXPERIMENTS = {
+  integration: "For the next three groups of related PRs, test the combined changes on the latest base. Count groups where that changed a test, the merge order or the code.",
+  freshness: "On the next three PRs with a commit after review, compare the reviewed diff with the final one. Count how often you change the code or ask for another review.",
+  evidence: "On the next three reporting changes, test a real zero, an unavailable value and a partial response through calculation and display. Count how often you change the implementation.",
+  trace: "For the next three fixes, verify the original change before linking it. Count how often reading that change affects the fix or regression test.",
+  record: "On your next three PRs, write down one expected behavior and the check that tested it. Count how often that changes what you do before merging.",
+};
+const REVIEW_RATINGS = { correct: "Correct", incorrect: "Incorrect", addressed: "Already addressed", changed: "Changed my behavior" };
+const REVIEW_WEEK = 7 * DAY_MS;
+
+function completedWeeks(at, days) {
+  const time = new Date(at).getTime();
+  if (!Number.isFinite(time) || !Number.isInteger(days) || days < 7) return [];
+  const since = (Math.floor(time / DAY_MS) - days) * DAY_MS;
+  const weeks = [];
+  const monday = Date.parse(weekOf(new Date(time).toISOString()));
+  for (let start = monday - REVIEW_WEEK; start >= since; start -= REVIEW_WEEK) {
+    weeks.push(new Date(start).toISOString().slice(0, 10));
+  }
+  return weeks;
+}
+
+const BATCH_WINDOW = 5 * 60 * 1000;
+const BATCH_MIN = 3;
+const reviewRef = ({ repo, number }) => ({ repo, number });
+
+// Each PR belongs to at most one group. All must already be open at the first merge.
+function mergeBatches(merged) {
+  const groups = [];
+  const byRepo = new Map();
+  for (const pr of merged) {
+    if (Date.parse(pr.createdAt) >= Date.parse(pr.mergedAt)) continue;
+    if (!byRepo.has(pr.repo)) byRepo.set(pr.repo, []);
+    byRepo.get(pr.repo).push(pr);
+  }
+  for (let rows of byRepo.values()) {
+    rows.sort((a, b) => Date.parse(a.mergedAt) - Date.parse(b.mergedAt) || a.number - b.number);
+    while (rows.length >= BATCH_MIN) {
+      const start = Date.parse(rows[0].mergedAt);
+      const group = rows.filter((p) => Date.parse(p.createdAt) < start && Date.parse(p.mergedAt) - start <= BATCH_WINDOW);
+      if (group.length < BATCH_MIN) { rows.shift(); continue; }
+      groups.push({ start, duration: Date.parse(group.at(-1).mergedAt) - start, members: group.map(reviewRef) });
+      const used = new Set(group);
+      rows = rows.filter((p) => !used.has(p));
+    }
+  }
+  return groups.sort((a, b) => b.start - a.start);
+}
+
+const DATA_GAP = /\b(?:partial|incomplete|unknown|missing|unavailable|stale|empty)\b.{0,55}\b(?:data|counts?|results?|values?|pages?|responses?|refresh(?:es)?|snapshots?|search|feeds?|records?|reviews?|reports?)\b/i;
+
+function weeklyReview({ info, login, repo, week, at }) {
+  const start = Date.parse(week);
+  const end = start + REVIEW_WEEK;
+  const asOf = new Date(at).getTime();
+  if (!info || !login || weekOf(week) !== week || !(end <= asOf)) return null;
+  const me = login.toLowerCase();
+  const unique = new Map();
+  for (const pr of Object.values(info)) {
+    if (pr?.author?.toLowerCase() !== me || !pr.repo || (repo && repo.toLowerCase() !== pr.repo.toLowerCase())) continue;
+    if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !(Date.parse(pr.createdAt) < end)) continue;
+    unique.set(prKey(pr.repo, pr.number), pr);
+  }
+  const rows = [...unique.values()];
+  const opened = rows.filter((p) => Date.parse(p.createdAt) >= start);
+  const merges = rows.filter((p) => p.merged && Date.parse(p.mergedAt) >= Date.parse(p.createdAt) && Date.parse(p.mergedAt) < end);
+  const merged = merges.filter((p) => Date.parse(p.mergedAt) >= start);
+  const context = merges.filter((p) => Date.parse(p.mergedAt) >= end - 4 * REVIEW_WEEK);
+  const batches = mergeBatches(context);
+  const gaps = context.filter((p) => DATA_GAP.test(p.title)).map(reviewRef);
+  const { unassigned, linked } = followUpTitles(opened, merges, end);
+  const reviews = { known: 0, reviewed: [], timed: 0, newer: [] };
+  for (const pr of merged) {
+    const merge = Date.parse(pr.mergedAt);
+    const evidence = reviewEvidence(pr, me, merge);
+    if (evidence.incomplete) continue;
+    reviews.known++;
+    if (!evidence.reviewed) continue;
+    reviews.reviewed.push(reviewRef(pr));
+    if (evidence.afterReview == null || !(Date.parse(pr.lastCommitAt) <= merge)) continue;
+    reviews.timed++;
+    if (evidence.afterReview) reviews.newer.push(reviewRef(pr));
+  }
+  const experiment = reviews.newer.length ? "freshness" : batches.some((b) => b.start >= start) ? "integration"
+    : unassigned.length ? "trace" : gaps.length >= 2 ? "evidence" : batches.length ? "integration" : "record";
+  return {
+    week, end, opened: opened.length, merged: merged.length, example: (merged[0] || opened[0]) && reviewRef(merged[0] || opened[0]),
+    reviews, unassigned, named: linked.map(({ fix }) => reviewRef(fix)),
+    context: { merged: context.length, gaps, batches, grouped: sum(batches.map((b) => b.members.length)) }, experiment,
+  };
+}
+
 // The weekly series for a trial: the last saved week at or before the trial started, then every week
 // since. Null unless at least two weeks are known, so a single number never reads as a trend. Long
 // series keep the start and the latest weeks.
@@ -4527,6 +4630,10 @@ const api = {
   trialSeries,
   TRIAL_SNAPSHOTS,
   scopeRepos,
+  completedWeeks,
+  weeklyReview,
+  REVIEW_EXPERIMENTS,
+  REVIEW_RATINGS,
   SUGGEST_MIN_MERGES,
   AGENT_MIN_MERGES,
   scopePullRequests,
