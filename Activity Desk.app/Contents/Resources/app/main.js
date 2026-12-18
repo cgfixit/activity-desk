@@ -832,10 +832,12 @@ handleAccount("note-delete", withNotes, async ({ key, signal }, id) => {
 const CARDS_FILE = "cards.enc";
 const CARDS_VERSION = 1;
 const CARDS_MAX = 300;
-// A rule id, or a rule id and the repository its card was scoped to: rule@owner/repo.
-const CARD_ID = /^[a-z0-9-]{1,60}(@[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})?$/;
-const validCardId = (id) => typeof id === "string" && CARD_ID.test(id) &&
-  !id.split("@")[1]?.split("/").some((part) => part === "." || part === "..");
+function validCardId(id) {
+  if (typeof id !== "string") return false;
+  const [rule, repo, source, extra] = id.split("@");
+  return /^[a-z0-9-]{1,60}$/.test(rule) && (repo === undefined || validRepo(repo))
+    && (source === undefined || source === "direct") && extra === undefined;
+}
 const CARD_STATES = ["trying", "snoozed", "dismissed"];
 const CARD_UNITS = ["share", "hours", "lines", "count"];
 const SNOOZE_MAX_DAYS = 90;

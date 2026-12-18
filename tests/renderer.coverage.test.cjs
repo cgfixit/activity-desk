@@ -312,6 +312,31 @@ test("Suggestions compares direct and filtered medians without mutating account 
   assert.doesNotMatch(desk.suggestionsHtml(), /From repository search/);
 });
 
+test("repository searches keep trial comparisons separate from the account filter", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const repo = "org/tool";
+  const at = new Date("2026-06-08T00:00:00Z");
+  const load = (count, hours) => ({
+    info: Object.fromEntries(Array.from({ length: count }, (_, i) => [insights.prKey(repo, i + 1), {
+      number: i + 1, title: "Synthetic", repo, author: "me", merged: true, state: "MERGED", createdAt: "2026-06-01T00:00:00Z",
+      mergedAt: new Date(Date.parse("2026-06-01") + (i < 6 ? 8 : hours) * 36e5).toISOString(),
+    }])), loaded: count, total: 13, capped: count < 13, days: 90,
+  });
+  const authored = load(6, 8);
+  const saved = { state: "trying", at: "2026-06-02T00:00:00Z", metric: { label: "Median time to merge", unit: "hours", value: 8 } };
+  const key = "limit-open-work@org/tool";
+  desk.setState({ user: { login: "me", id: 1 }, refreshedAt: at, suggestScope: repo,
+    prInfo: authored.info, prLookup: { authored }, cards: { [key]: saved } });
+  assert.match(desk.suggestionsHtml(), /8.0 h → <strong>8.0 h/);
+  desk.setState({ repoSample: { repo, at, load: load(13, 2) } });
+  assert.doesNotMatch(desk.suggestionsHtml(), /trying-panel/);
+  desk.setState({ cards: { [key + "@direct"]: saved } });
+  assert.match(desk.suggestionsHtml(), /8.0 h → <strong>2.0 h/);
+  desk.setState({ repoSample: null });
+  assert.doesNotMatch(desk.suggestionsHtml(), /trying-panel/);
+});
+
 test("weekly review keeps failed, partial and genuinely empty searches distinct and never prints raw titles", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));

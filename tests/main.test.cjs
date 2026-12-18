@@ -189,6 +189,25 @@ test("rejected suggestion states stay out of memory and later saves", async (t) 
   assert.deepEqual(Object.keys((await restarted.invoke("cards")).cards), Object.keys(account).filter((id) => id !== "rule-1"));
 });
 
+test("repository searches preserve separate suggestion states after relaunch", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke } = await start(t, profile);
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const key = "smaller-prs@org/tool";
+  assert.equal((await invoke("card-set", key, { state: "trying" })).ok, true);
+  assert.equal((await invoke("card-set", key + "@direct", { state: "dismissed" })).ok, true);
+  for (const invalid of [key + "@extra", key + "@direct@direct", "smaller-prs@direct", "smaller-prs@../tool@direct"]) {
+    assert.equal((await invoke("card-set", invalid, { state: "trying" })).ok, false);
+  }
+  const restarted = await start(t, profile);
+  await restarted.invoke("github", "profile");
+  const { cards } = await restarted.invoke("cards");
+  assert.equal(cards[key].state, "trying");
+  assert.equal(cards[key + "@direct"].state, "dismissed");
+});
+
 test("pending suggestion actions belong to a single signed-in session", async (t) => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
   t.after(() => fs.rmSync(profile, { recursive: true, force: true }));

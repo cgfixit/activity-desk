@@ -1164,7 +1164,8 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
     collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public,
     requests: requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) },
   });
-  return { ...I.applyCardStates(result, state.public ? {} : state.cards, now, repo), chance, repo, direct };
+  const cardScope = direct ? `${repo.toLowerCase()}@direct` : repo;
+  return { ...I.applyCardStates(result, state.public ? {} : state.cards, now, cardScope), chance, repo, direct };
 }
 
 const WAITING_ROWS = 5;
@@ -2425,7 +2426,7 @@ function scopeBar(c, sample) {
   const second = direct?.commits?.second;
   const checks = second ? ` The ${second.slot} token added ${fmt(second.checks)} check results.` : "";
   const checked = c.scoped?.chance;
-  const method = checked ? `${fmt(checked.entries.filter((t) => t.clear).length)} of ${fmt(checked.tested)} repository comparisons passed the chance check. Account-wide cards keep their original sample and state.` : "";
+  const method = checked ? `${fmt(checked.entries.filter((t) => t.clear).length)} of ${fmt(checked.tested)} repository comparisons passed the chance check. Account-wide cards keep their sample and state. Repository filters and searches track trials separately.` : "";
   return `<div class="card scope-bar">
     <form id="repository-search">
       <label for="suggest-scope">Suggestions for</label>
