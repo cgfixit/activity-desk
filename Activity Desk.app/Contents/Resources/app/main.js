@@ -986,7 +986,7 @@ handleAccount("card-set", withCards, async ({ key, signal }, id, input) => {
 
 // ---------- Public view ----------
 // Without a token, a username shows what GitHub serves to anyone: the profile, public events, public
-// repositories, and star dates. These requests carry no credential and count against GitHub's limit
+// repositories, and public pull requests. Requests carry no credential and count against GitHub’s limits
 // for the network address. Only the username is kept, in a plain file, so the view reopens.
 const PUBLIC_FILE = "public-user";
 
@@ -1045,10 +1045,6 @@ function publicRequest(operation, args, login) {
       break;
     }
     case "ownedRepos": return { route: `/users/${login}/repos?type=owner&sort=pushed&per_page=100` };
-    case "stargazers": {
-      if (!validRepo(args?.repo) || !mine(args.repo.split("/")[0])) break;
-      return { route: `/repos/${args.repo}/stargazers?per_page=100`, accept: "application/vnd.github.star+json" };
-    }
     // Public pull requests the username opened in the authored window, by GitHub's issue search. Search has
     // its own limit without a token, 10 requests a minute, apart from the 60 an hour for other reads.
     case "authoredPullRequests": {
@@ -1582,7 +1578,7 @@ function shapeBody(operation, body, { search = false } = {}) {
   }
   if (operation === "stargazers") {
     const stars = JSON.parse(body);
-    return JSON.stringify((Array.isArray(stars) ? stars : []).map((s) => s?.starred_at).filter((t) => typeof t === "string"));
+    return JSON.stringify(Array.isArray(stars) ? stars.map((s) => typeof s?.starred_at === "string" ? s.starred_at : null) : null);
   }
   if (operation === "rateLimit") {
     const resources = JSON.parse(body)?.resources || {};

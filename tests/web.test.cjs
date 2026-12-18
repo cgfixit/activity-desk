@@ -34,6 +34,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value ?? null));
 
 test("the web build allows exactly the public reads main.js allows", () => {
   const login = "Fixture";
+  assert.equal(web.publicRequest("stargazers", { repo: "Fixture/app" }, login), null);
   const cases = [
     ["profile"], ["ownedRepos"], ["rateLimit"],
     ["events", { login: "fixture", page: 1 }], ["events", { login: "fixture", page: 3 }], ["events", { login: "fixture", page: 4 }],
@@ -52,14 +53,18 @@ test("the web build allows exactly the public reads main.js allows", () => {
   }
 });
 
+test("signed-in star dates omit user details and preserve missing dates", () => {
+  const stars = JSON.stringify([{ starred_at: "2026-01-01T00:00:00Z", user: { login: "x" } }, {}, null]);
+  assert.deepEqual(JSON.parse(main.shapeBody("stargazers", stars)), ["2026-01-01T00:00:00Z", null, null]);
+});
+
 test("the web build shapes public responses as main.js does", () => {
   const repos = JSON.stringify([
     { full_name: "fixture/app", private: false, fork: true, archived: false, stargazers_count: 3, forks_count: 1, pushed_at: "2026-01-01T00:00:00Z", owner: { login: "fixture" } },
     { full_name: "bad/../name" }, null,
   ]);
-  const stars = JSON.stringify([{ starred_at: "2026-01-01T00:00:00Z", user: { login: "x" } }, {}, null]);
   const rate = JSON.stringify({ resources: { core: { limit: 60, remaining: 1, used: 59, reset: 9 }, search: { limit: 10, remaining: 9, used: 1, reset: 9 }, graphql: { limit: "x" } } });
-  for (const [operation, body] of [["ownedRepos", repos], ["stargazers", stars], ["rateLimit", rate], ["events", "[1]"]]) {
+  for (const [operation, body] of [["ownedRepos", repos], ["rateLimit", rate], ["events", "[1]"]]) {
     assert.equal(web.shapeBody(operation, body), main.shapeBody(operation, body, { search: true }), operation);
   }
   const search = JSON.stringify({ total_count: 3, incomplete_results: true, items: [

@@ -3052,7 +3052,7 @@ const SUGGESTION_RULES = [
   },
   {
     id: "readme-first-screen", area: "Visibility", source: "Repository traffic",
-    title: "Make the README's first screen do the work",
+    title: "Can a new visitor get started from the README?",
     check: ({ footprint }) => {
       if (!footprint) return { unavailable: "Repository traffic did not load." };
       const known = footprint.rows.filter((r) => r.uniques != null && r.stars14 != null);
@@ -3064,10 +3064,10 @@ const SUGGESTION_RULES = [
       return {
         tone: "info",
         basis: `14-day traffic for ${plural(known.length, "repository", "repositories")}`,
-        targets: quiet.slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.repo}: ${r.uniques.toLocaleString()} unique visitors, no new stars`, r.repo)),
-        seen: `${o.repo} had ${o.uniques.toLocaleString()} unique visitors in 14 days and no new stars${quiet.length > 1 ? `, and so did ${plural(quiet.length - 1, "other repository", "other repositories")}` : ""}.`,
+        targets: quiet.slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.repo}: ${r.uniques.toLocaleString()} unique visitors, 0 current stars from these 14 days`, r.repo)),
+        seen: `${o.repo} had ${o.uniques.toLocaleString()} unique visitors in 14 days. None of its current stars date to that period. These counts cannot tell us who tried the project.`,
         why: [["A README is often the first item a visitor will see.", "gh-readme"], ["Topics help other people find and contribute to a project.", "gh-topics"]],
-        act: [["Open the README with what the project does, a screenshot or example of it working, and how to start. Then add topics and, for a public repository, a social preview image.", "gh-social-preview"]],
+        act: [["Ask three newcomers to try the first step using only the README. Count how many succeed unaided and fix the first point of confusion. Consider a demo link, example, topics or a public social preview.", "gh-social-preview"]],
       };
     },
   },
@@ -4277,6 +4277,11 @@ const sumKnown = (values) => {
 // fp: { repos, traffic: { repo: { views, clones, referrers } }, stars: { repo: [starred_at] } }
 // saved: the main process's saved history for this account, { repos: { repo: { views, clones, counts, referrers } } }
 const TRAFFIC_WINDOW_DAYS = 14; // GitHub's traffic endpoints return the last 14 days
+function completeStarDates(times, count, nowTime = Date.now()) {
+  return Array.isArray(times) && times.length === count &&
+    times.every((at) => validTime(at) && /^\d{4}-\d\d-\d\dT/.test(at) && Date.parse(at) <= nowTime);
+}
+
 function summarizeFootprint(fp, saved, now) {
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
   const dayKey = (offset) => new Date(nowTime - offset * DAY_MS).toISOString().slice(0, 10);
@@ -4290,8 +4295,8 @@ function summarizeFootprint(fp, saved, now) {
     let stars14 = null;
     let stars30 = null;
     let starSource = null;
-    if (Array.isArray(times)) {
-      const ages = times.map((at) => (nowTime - Date.parse(at)) / DAY_MS).filter(Number.isFinite);
+    if (completeStarDates(times, r.stargazers_count, nowTime)) {
+      const ages = times.map((at) => (nowTime - Date.parse(at)) / DAY_MS);
       stars14 = ages.filter((a) => a >= 0 && a < 14).length;
       stars30 = ages.filter((a) => a >= 0 && a < 30).length;
       starSource = "timestamps";
@@ -4411,13 +4416,13 @@ function summarizeFootprint(fp, saved, now) {
   const starVisitors = sum(starred.map((r) => r.uniques));
   if (starVisitors >= FOOTPRINT_MIN_VISITORS) {
     const gained = sum(starred.map((r) => r.stars14));
-    add("info", `${(gained / starVisitors * 100).toFixed(1)} new stars per 100 unique visitors`,
-      `${gained} stars in the last 14 days against ${starVisitors.toLocaleString()} unique visitors, summed per repository, across ${starred.length} ${starred.length === 1 ? "repository" : "repositories"} with star dates. A person who visits two repositories counts twice.`);
+    add("info", `${(gained / starVisitors * 100).toFixed(1)} recent stars per 100 unique visitors`,
+      `${gained} current stars dated in the last 14 days against ${starVisitors.toLocaleString()} unique visitors, summed per repository, across ${starred.length} ${starred.length === 1 ? "repository" : "repositories"} with star dates. People can count once per repository. Visitors and stars cannot be matched.`);
   }
   for (const r of rows) {
     if (r.uniques >= FOOTPRINT_MIN_VISITORS && r.stars14 === 0) {
-      add("warn", `${r.repo} had ${r.uniques} unique visitors and no new stars`,
-        "Visitors arrived in the last 14 days but none starred it. The README and first screen are what they saw.");
+      add("info", `${r.repo} had ${r.uniques} unique visitors in 14 days`,
+        "None of its current stars date to that period. These counts cannot tell us whether visitors saw the README or tried the project.");
     }
     if (r.cloners != null && r.uniques != null && r.cloners >= 10 && r.cloners > r.uniques * 2) {
       add("info", `${r.repo} has more cloners than visitors`,
@@ -4675,6 +4680,7 @@ const api = {
   mergeConversationData,
   pickContributionYear,
   summarizeRateLimit,
+  completeStarDates,
   summarizeFootprint,
   summarizeContributionHistory,
   summarizeCollaboration,

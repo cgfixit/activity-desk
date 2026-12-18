@@ -1,6 +1,6 @@
 # Web version (public view)
 
-[Open the public demo](https://cgfixit.github.io/activity-desk/). Enter a GitHub username to see public events, pull requests, repositories and stars.
+[Open the public demo](https://cgfixit.github.io/activity-desk/). Enter a GitHub username to see public events, pull requests and repositories. **Footprint** shows current star and fork totals. The web version skips star dates and traffic.
 
 Open **Suggestions** for the [Weekly retrospective](user-guide.md#weekly-retrospective). Compare an account filter with **Search this repository**, or type `owner/repository` in **All repositories**. Each public search reads up to three pages of 100 pull requests. The account refresh and each repository search share GitHub’s limit of 10 searches a minute. Other public reads share 60 requests an hour per network address.
 

@@ -14,7 +14,7 @@ const AUTHORED_PAGES = 3; // 100 pull requests per page
 const AUTHORED_DAYS = 90; // matches the authored search window in main.js
 const FOOTPRINT_REPOS = 10; // most recently pushed repositories you own
 const STAR_DATES_MAX = 100;
-const HISTORY_YEARS = 20; // matches the batched year limit in main.js // star dates are read for repositories with at most one page of stars
+const HISTORY_YEARS = 20; // matches the batched year limit in main.js
 const TRAFFIC_CONCURRENCY = 4;
 const GLYPHS = { PushEvent: "↑", PullRequestEvent: "⇄", IssuesEvent: "◉", IssueCommentEvent: "✎", CreateEvent: "+", DeleteEvent: "−", PullRequestReviewEvent: "✓", ReleaseEvent: "◆", WatchEvent: "★", ForkEvent: "⑂" };
 const CHIPS = [["all", "All"], ["push", "Pushes"], ["pr", "Pull requests"], ["issue", "Issues"], ["comment", "Comments"], ["branch", "Branches"], ["agent", "Agents"]];
@@ -23,7 +23,6 @@ const PUSH_BURST_MINUTES = 60; // pushes to one branch this close together read 
 const CONVERSATION_GLYPHS = { comment: "✎", review: "✓", inline: "‹›" };
 const CONVERSATION_LABELS = { comment: "Comment", review: "Review", inline: "Review comment" };
 const TEXT_PREVIEW = 180;
-const PUBLIC_STAR_REPOS = 3; // star dates read without a token, to stay inside 60 requests an hour
 // What the public view cannot load, by the key each view reads its explanation from.
 const NEEDS_TOKEN = {
   year: "The contribution calendar needs a token.",
@@ -32,7 +31,7 @@ const NEEDS_TOKEN = {
   conversations: "Conversations need a token.",
   requests: "Review requests need a token.",
   notifications: "Unread notifications need a classic token.",
-  footprint: "Repository traffic needs a token. Stars and forks are public.",
+  footprint: "Traffic and star dates need a token. Star and fork totals are public.",
   history: "Saved history needs a token.",
   health: "Dependabot alerts and community profiles need a token.",
 };
@@ -450,14 +449,13 @@ async function loadFootprint(account) {
   const own = data.filter((r) => !r.fork && !r.archived);
   const repos = own.slice().sort((a, b) => String(b.pushed_at).localeCompare(String(a.pushed_at))).slice(0, FOOTPRINT_REPOS);
   const fp = { repos, listed: own.length, more: data.length >= 100, traffic: {}, stars: {}, denied: "", issues: [] };
+  if (account.public) return { fp: { ...fp, denied: NEEDS_TOKEN.footprint }, saved: null };
   const read = async (repo) => {
     const t = {};
     for (const kind of ["views", "clones", "referrers"]) t[kind] = (await api(account, "traffic", { repo: repo.full_name, kind })).data;
     fp.traffic[repo.full_name] = t;
   };
-  // Traffic is never public. The public view reads the repository list and a few star dates only.
-  if (account.public) fp.denied = NEEDS_TOKEN.footprint;
-  else if (repos.length) {
+  if (repos.length) {
     try {
       await read(repos[0]);
     } catch (error) {
@@ -472,18 +470,18 @@ async function loadFootprint(account) {
     }
   }
   for (const r of repos) if (r.stargazers_count === 0) fp.stars[r.full_name] = [];
-  const small = repos.filter((r) => r.stargazers_count > 0 && r.stargazers_count <= STAR_DATES_MAX)
-    .slice(0, account.public ? PUBLIC_STAR_REPOS : FOOTPRINT_REPOS);
+  const small = repos.filter((r) => r.stargazers_count > 0 && r.stargazers_count <= STAR_DATES_MAX);
   await mapLimit(small, TRAFFIC_CONCURRENCY, async (r) => {
     try {
-      const { data: dates } = await api(account, "stargazers", { repo: r.full_name });
-      if (Array.isArray(dates)) fp.stars[r.full_name] = dates;
+      const { data: dates, more } = await api(account, "stargazers", { repo: r.full_name });
+      if (!more && I.completeStarDates(dates, r.stargazers_count)) fp.stars[r.full_name] = dates;
+      else fp.issues.push(`${r.full_name} has incomplete star dates`);
     } catch (error) {
       if (error.message === "Session changed.") throw error;
       fp.issues.push(`${r.full_name} stars: ${error.message}`);
     }
   });
-  const saved = account.public ? null : await window.desk.history().catch(() => null);
+  const saved = await window.desk.history().catch(() => null);
   return { fp, saved };
 }
 
@@ -730,9 +728,6 @@ async function loadPublicPullRequests(account, login, repo) {
   return { info, loaded, total, capped: more || Boolean(issue), partial: partial || (!more && loaded !== total), issue, days: AUTHORED_DAYS, public: true };
 }
 
-// The public view: a username and no token. It loads what GitHub serves to anyone: the profile, public
-// events, public pull requests by search, public repositories, and a few star dates, and marks the rest
-// as locked.
 async function refreshPublic() {
   const account = state;
   account.tokenMeta = null;
@@ -760,9 +755,6 @@ async function refreshPublic() {
     const fp = footprint.value?.fp || null;
     if (!fp) {
       errors.footprint = `Public repositories did not load. ${footprint.reason?.message || ""}`.trim();
-      locked.delete("footprint");
-    } else if (fp.issues.length) {
-      errors.footprint = `${NEEDS_TOKEN.footprint} Some star dates did not load: ${fp.issues.slice(0, 3).join("; ")}${fp.issues.length > 3 ? "; …" : ""}`;
       locked.delete("footprint");
     }
     const mine = authored.value || null;
@@ -2156,6 +2148,14 @@ function footprintInsights(f) {
   const notice = [state.errors.footprint, state.errors.history].filter(Boolean).join(" ");
   const noticeHtml = notice ? `<p class="insight-notice">${esc(notice)}</p>` : "";
   if (!f || !fp) return insightSection("insight-footprint", "Footprint", "No repository data loaded", noticeHtml || '<p class="card muted">Repository traffic did not load.</p>');
+  if (state.public) {
+    const caption = `${fmt(f.rows.length)} of ${fmt(fp.listed)}${fp.more ? "+" : ""} public repositories · most recently pushed`;
+    return insightSection("insight-footprint", "Footprint", caption, `
+      <article class="card"><h4>Repositories</h4><p class="note">${esc(NEEDS_TOKEN.footprint)}</p>
+        <table class="compare"><thead><tr><th scope="col">Repository</th><th scope="col">Stars</th><th scope="col">Forks</th></tr></thead>
+        <tbody>${f.rows.map((r) => `<tr><th scope="row">${esc(shortRepo(r.repo))}</th><td>${fmt(r.stars)}</td><td>${fmt(r.forks)}</td></tr>`).join("")}</tbody></table>
+      </article>`);
+  }
   const saved = state.savedHistory;
   const caption = [
     `${fmt(f.totals.withTraffic)} of ${fmt(fp.listed)}${fp.more ? "+" : ""} repositories you own · 14-day traffic`,
@@ -2198,7 +2198,7 @@ function footprintInsights(f) {
       </article>
       <article class="card insight-wide"><h4>Repositories</h4>${sourceTag("Traffic and repository list")}
         ${table}
-        <p class="note">Views, unique visitors, and clones cover the last 14 days. Stars over 30 days come from star dates for repositories with up to ${STAR_DATES_MAX} stars, or from saved daily counts (marked *). Clones can include automated ones such as CI checkouts.</p>
+        <p class="note">Views, unique visitors, and clones cover the last 14 days. Recent stars use complete dates for up to ${STAR_DATES_MAX} current stars. * marks net change from a saved count at least 30 days old. A dash means unavailable. Clones can include automated ones such as CI checkouts.</p>
       </article>
     </div>`);
 }
@@ -2728,7 +2728,7 @@ function renderMeta(c) {
   if (state.errors.account) caps.push(["part", "Account details", esc(state.errors.account)]);
   const kinds = savedSlots(state).map((slot) => `a <strong>${esc(state.tokens[slot])}</strong> token`);
   cards.push(`<article class="card"><h3>${state.public ? "What the public view can see" : both ? "What these tokens can see" : "What this token can see"}</h3>
-    <p class="big">${state.public ? `Showing <strong>@${esc(state.user?.login)}</strong> without a token. GitHub allows 60 requests an hour without one, counted for your network address, and a refresh uses up to ${5 + PUBLIC_STAR_REPOS}. Public pull requests come from search, which has its own limit of 10 requests a minute, and a refresh uses up to ${AUTHORED_PAGES}.` : `Signed in with ${kinds.join(" and ") || "a <strong>GitHub</strong> token"}.`}${both ? " Activity, pull requests, and conversations are read with both and joined. Other sources use the fine-grained token first." : ""}</p>
+    <p class="big">${state.public ? `Showing <strong>@${esc(state.user?.login)}</strong> without a token. GitHub allows 60 requests an hour without one, counted for your network address, and a refresh uses up to ${2 + EVENT_PAGES}. Public pull requests come from search, which has its own limit of 10 requests a minute, and a refresh uses up to ${AUTHORED_PAGES}.` : `Signed in with ${kinds.join(" and ") || "a <strong>GitHub</strong> token"}.`}${both ? " Activity, pull requests, and conversations are read with both and joined. Other sources use the fine-grained token first." : ""}</p>
     <ul class="cap">${caps.map(([s, t, d]) => `<li><span class="${s}">${s === "ok" ? "✓" : s === "no" ? "✕" : "!"}</span><div><div>${esc(t)}</div><div class="d">${d}</div></div></li>`).join("")}</ul>
   </article>`);
 
@@ -3879,6 +3879,7 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
   Object.assign(globalThis.DESK_TEST, {
     getState: () => state,
+    footprint: () => loadFootprint(state),
     searchRepository,
     rateReview,
     responseList,

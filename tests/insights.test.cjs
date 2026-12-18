@@ -706,6 +706,27 @@ test("a contribution year that did not load is not a break", () => {
     { days: 10, start: "2024-02-29", end: "2024-03-11" });
 });
 
+test("star dates need to cover every current star before suggesting a README check", () => {
+  const now = "2026-11-26T12:00:00Z";
+  const old = "2026-10-01T00:00:00Z";
+  const recent = "2026-11-25T12:00:00Z";
+  const read = (dates, count = 2, saved) => {
+    const fp = { repos: [{ full_name: "me/a", stargazers_count: count }], stars: { "me/a": dates },
+      traffic: { "me/a": { views: { count: 30, uniques: 20 }, clones: {}, referrers: [] } } };
+    const footprint = insights.summarizeFootprint(fp, saved, now);
+    const card = insights.deriveSuggestions({ login: "me", now, footprint }).checked.find((x) => x.id === "readme-first-screen");
+    const r = footprint.rows[0];
+    return [r.stars14, r.stars30, card.status];
+  };
+  for (const bad of [undefined, [], [old], [old, null], [old, "bad"], [old, "2027-01-01T00:00:00Z"], [old, old, old]]) {
+    assert.deepEqual(read(bad), [null, null, "unavailable"]);
+  }
+  assert.deepEqual(read([], 2, { repos: { "me/a": { counts: { "2026-10-26": [1, 0] } } } }), [null, 1, "unavailable"]);
+  assert.deepEqual(read([], 0), [0, 0, "shown"]);
+  assert.deepEqual(read([old, old]), [0, 0, "shown"]);
+  assert.deepEqual(read([old, recent]), [1, 1, "clear"]);
+});
+
 test("traffic days no refresh read stay unknown and hold back the four-week trend", () => {
   const now = "2026-11-26T12:00:00Z";
   const day = (o) => new Date(Date.parse(now) - o * 864e5).toISOString().slice(0, 10);

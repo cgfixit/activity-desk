@@ -55,10 +55,6 @@ function publicRequest(operation, args, login) {
       break;
     }
     case "ownedRepos": return { route: `/users/${login}/repos?type=owner&sort=pushed&per_page=100` };
-    case "stargazers": {
-      if (!validRepo(args?.repo) || !mine(args.repo.split("/")[0])) break;
-      return { route: `/repos/${args.repo}/stargazers?per_page=100`, accept: "application/vnd.github.star+json" };
-    }
     case "authoredPullRequests": {
       const { login: asked, page, repo } = args || {};
       if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3 || (repo !== undefined && !validRepo(repo))) break;
@@ -100,10 +96,6 @@ function shapeBody(operation, body) {
       stargazers_count: r.stargazers_count, forks_count: r.forks_count, pushed_at: r.pushed_at,
     })));
   }
-  if (operation === "stargazers") {
-    const stars = JSON.parse(body);
-    return JSON.stringify((Array.isArray(stars) ? stars : []).map((s) => s?.starred_at).filter((t) => typeof t === "string"));
-  }
   if (operation === "rateLimit") {
     const resources = JSON.parse(body)?.resources || {};
     const kept = {};
@@ -120,8 +112,8 @@ function shapeBody(operation, body) {
 
 // Only an Accept header goes with a read, so the browser sends a simple cross-origin request with no
 // preflight and no credential. GitHub serves its current REST version when none is named.
-const fetchOptions = (accept, signal) => ({
-  headers: { Accept: accept || "application/vnd.github+json" },
+const fetchOptions = (signal) => ({
+  headers: { Accept: "application/vnd.github+json" },
   credentials: "omit",
   referrerPolicy: "no-referrer",
   redirect: "error",
@@ -133,7 +125,7 @@ async function publicRead(operation, args, login, signal) {
   const request = publicRequest(operation, args, login);
   if (!request) return { ok: false, status: 400, error: "That read needs a token." };
   try {
-    const response = await fetch(API + request.route, fetchOptions(request.accept, AbortSignal.any([signal, AbortSignal.timeout(30000)])));
+    const response = await fetch(API + request.route, fetchOptions(AbortSignal.any([signal, AbortSignal.timeout(30000)])));
     const remaining = response.headers.get("x-ratelimit-remaining");
     if (!response.ok) {
       await response.body?.cancel();
@@ -160,7 +152,7 @@ async function browse(login) {
   if (!LOGIN.test(value)) return { ok: false, error: "That does not look like a GitHub username." };
   let found;
   try {
-    const response = await fetch(`${API}/users/${value}`, fetchOptions(null, AbortSignal.timeout(15000)));
+    const response = await fetch(`${API}/users/${value}`, fetchOptions(AbortSignal.timeout(15000)));
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404) return { ok: false, status: 404, error: `GitHub has no account named @${value}.` };

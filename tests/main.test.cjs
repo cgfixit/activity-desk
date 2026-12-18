@@ -555,11 +555,11 @@ test("the public view sends no credential, reads only public routes for one user
   assert.deepEqual(JSON.parse((await invoke("github", "ownedRepos")).body), [{
     full_name: "fixture/example", private: false, fork: false, archived: false, stargazers_count: 1, forks_count: 0, pushed_at: "2026-01-01T00:00:00Z",
   }]);
-  assert.equal((await invoke("github", "stargazers", { repo: "fixture/example" })).ok, true);
+  assert.equal((await invoke("github", "stargazers", { repo: "fixture/example" })).status, 400);
   assert.equal((await invoke("github", "rateLimit")).ok, true);
   assert.equal(calls.every((c) => !Object.hasOwn(c.options.headers, "Authorization") && c.options.method === undefined && c.options.redirect === "error"), true);
   assert.deepEqual(routes(), ["/users/fixture", "/users/fixture/events/public?per_page=100&page=1",
-    "/users/fixture/repos?type=owner&sort=pushed&per_page=100", "/repos/fixture/example/stargazers?per_page=100", "/rate_limit"]);
+    "/users/fixture/repos?type=owner&sort=pushed&per_page=100", "/rate_limit"]);
 
   // Public pull requests come from issue search, for this username only, shaped to the fields a record needs.
   const searchStart = calls.length;

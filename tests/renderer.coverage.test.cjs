@@ -63,6 +63,30 @@ function loadRenderer(bridge = {}) {
   return context.DESK_TEST;
 }
 
+test("public Footprint needs just the repository list and paginated star dates stay unknown when signed in", async () => {
+  const calls = [];
+  const desk = loadRenderer({
+    github: async (op) => {
+      calls.push(op);
+      const data = op === "ownedRepos" ? [{ full_name: "me/a", stargazers_count: 1, forks_count: 0 }]
+        : op === "stargazers" ? ["2026-01-02T12:00:00Z"] : {};
+      return { ok: true, body: JSON.stringify(data), link: op === "stargazers" ? '<next>; rel="next"' : "" };
+    },
+    history: async () => { calls.push("history"); return { ok: true }; },
+  });
+  desk.setState({ public: true });
+  const { fp, saved } = await desk.footprint();
+  assert.deepEqual(calls, ["ownedRepos"]);
+  assert.equal(saved, null);
+  assert.equal(fp.repos[0].stargazers_count, 1);
+  assert.equal(fp.stars["me/a"], undefined);
+  desk.setState({ public: false });
+  const signed = await desk.footprint();
+  assert.ok(calls.includes("stargazers"));
+  assert.equal(signed.fp.stars["me/a"], undefined);
+  assert.equal(signed.fp.issues.length, 1);
+});
+
 test("a narrowed token shows 0 live private events, the saved count, and the access tip", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));
