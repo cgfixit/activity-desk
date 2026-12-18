@@ -293,7 +293,7 @@ async function saveWeeklySnapshot(account, mine) {
   account.snapshotSaved = false;
   const h = account.savedHistory;
   if (account.public || !h?.enabled) return;
-  if (!mine || mine.capped || mine.partial || mine.issue || mine.loaded < mine.total) {
+  if (!I.completePullRequestSearch(mine)) {
     account.errors.snapshot = "A weekly snapshot needs a complete search for pull requests you opened. This refresh kept the previously saved weeks.";
     return;
   }
@@ -548,7 +548,16 @@ async function loadRepoHealth(account, repos) {
 
 // Pull requests from a search over the last AUTHORED_DAYS days: those you opened, or those by others you reviewed.
 // Up to AUTHORED_PAGES pages of 100, newest first. A failure after the first page keeps what loaded.
-async function loadAuthoredPullRequests(account, login, operation = "authoredPullRequests", slot) {
+function matchesSearch(pr, login, repo, operation) {
+  if (!pr?.repo || typeof pr.author !== "string" || !pr.author || pr.number < 1 || !Number.isFinite(Date.parse(pr.createdAt))) return false;
+  if (repo && pr.repo.toLowerCase() !== repo.toLowerCase()) return false;
+  if (!["OPEN", "MERGED", "CLOSED"].includes(pr.state) || pr.merged !== (pr.state === "MERGED")) return false;
+  if (pr.merged && !(Date.parse(pr.mergedAt) >= Date.parse(pr.createdAt))) return false;
+  const mine = pr.author.toLowerCase() === login.toLowerCase();
+  return operation === "reviewedPullRequests" ? !mine : mine;
+}
+
+async function loadAuthoredPullRequests(account, login, operation = "authoredPullRequests", slot, repo) {
   const what = operation === "reviewedPullRequests" ? "Reviewed" : "Authored";
   const info = {};
   let total = null;
@@ -559,7 +568,7 @@ async function loadAuthoredPullRequests(account, login, operation = "authoredPul
   for (let page = 1; page <= AUTHORED_PAGES; page += 1) {
     let search;
     try {
-      const { data } = await api(account, operation, after ? { login, after } : { login }, slot);
+      const { data } = await api(account, operation, { login, after, repo }, slot);
       search = data?.data?.search;
       if (!search || !Array.isArray(search.nodes)) throw new Error("GitHub did not return a usable pull request search.");
       if (data.errors?.length) partial = true;
@@ -568,31 +577,42 @@ async function loadAuthoredPullRequests(account, login, operation = "authoredPul
       issue = `${what} pull requests page ${page} did not load. ${error.message}`;
       break;
     }
-    if (Number.isInteger(search.issueCount)) total = search.issueCount;
+    if (!Number.isSafeInteger(search.issueCount) || search.issueCount < 0) partial = true;
+    else {
+      if (total !== null && search.issueCount !== total) partial = true;
+      total = search.issueCount;
+    }
     for (const node of search.nodes) {
-      const repo = node?.repository?.nameWithOwner;
-      if (!node || node.__typename !== "PullRequest") { partial = true; continue; }
-      const pr = typeof repo === "string" && Number.isInteger(node.number) ? I.normalizePullRequest(node, repo, node.number, "search") : null;
-      if (pr && operation === "reviewedPullRequests") {
+      const name = node?.repository?.nameWithOwner;
+      const pr = node?.__typename === "PullRequest" && typeof name === "string" && Number.isSafeInteger(node.number)
+        ? I.normalizePullRequest(node, name, node.number, "search") : null;
+      if (!matchesSearch(pr, login, repo, operation) || info[I.prKey(name, node.number)]) { partial = true; continue; }
+      if (operation === "reviewedPullRequests") {
         const at = node.myReviews?.nodes?.[0]?.submittedAt;
         pr.myFirstReviewAt = typeof at === "string" ? at : null;
         delete pr.myReviews;
       }
-      if (pr) info[I.prKey(repo, node.number)] = pr; else partial = true;
+      info[I.prKey(name, node.number)] = pr;
     }
-    more = Boolean(search.pageInfo?.hasNextPage && search.pageInfo.endCursor);
+    const pageInfo = search.pageInfo;
+    if (typeof pageInfo?.hasNextPage !== "boolean") partial = true;
+    more = pageInfo?.hasNextPage === true;
     if (!more) break;
-    after = search.pageInfo.endCursor;
+    if (typeof pageInfo.endCursor !== "string" || !pageInfo.endCursor || pageInfo.endCursor === after) {
+      partial = true;
+      break;
+    }
+    after = pageInfo.endCursor;
   }
   const loaded = Object.keys(info).length;
-  return { info, loaded, total: total ?? loaded, capped: more || Boolean(issue), partial, issue, days: AUTHORED_DAYS };
+  return { info, loaded, total, capped: more || Boolean(issue), partial: partial || (!more && loaded !== total), issue, days: AUTHORED_DAYS };
 }
 
 // With two tokens, each runs the search and the results are joined by pull request, since a search
 // returns only what its token can read. One token's failure keeps the other's results.
-async function loadPullRequestSearch(account, login, operation = "authoredPullRequests") {
-  if (!dual(account)) return loadAuthoredPullRequests(account, login, operation);
-  const settled = await Promise.allSettled(SLOTS.map((slot) => loadAuthoredPullRequests(account, login, operation, slot)));
+async function loadPullRequestSearch(account, login, operation = "authoredPullRequests", repo) {
+  if (!dual(account)) return loadAuthoredPullRequests(account, login, operation, undefined, repo);
+  const settled = await Promise.allSettled(SLOTS.map((slot) => loadAuthoredPullRequests(account, login, operation, slot, repo)));
   const loads = SLOTS.map((slot, i) => ({ slot, load: settled[i].value, reason: settled[i].reason }));
   const good = loads.filter((l) => l.load);
   if (!good.length) throw loads[0].reason;
@@ -666,7 +686,7 @@ function tokenPhrase(slots) {
 // without a token. Up to AUTHORED_PAGES pages of 100, newest first. Search has its own limit without a
 // token, 10 requests a minute, so a refresh never spends the 60-an-hour budget on it.
 const PUBLIC_SEARCH_LIMIT = "GitHub's search limit without a token, 10 searches a minute, was reached. Refresh again in a minute.";
-async function loadPublicPullRequests(account, login) {
+async function loadPublicPullRequests(account, login, repo) {
   const info = {};
   let total = 0;
   let issue = "";
@@ -675,7 +695,7 @@ async function loadPublicPullRequests(account, login) {
   for (let page = 1; page <= AUTHORED_PAGES; page += 1) {
     let data;
     try {
-      ({ data } = await api(account, "authoredPullRequests", { login, page }));
+      ({ data } = await api(account, "authoredPullRequests", { login, page, repo }));
       if (!Array.isArray(data?.items)) throw new Error("GitHub did not return a usable pull request search.");
     } catch (error) {
       const message = error.status === 403 || error.status === 429 ? PUBLIC_SEARCH_LIMIT : error.message;
@@ -683,18 +703,19 @@ async function loadPublicPullRequests(account, login) {
       issue = `Public pull requests page ${page} did not load. ${message}`;
       break;
     }
+    if (page > 1 && total !== data.total) partial = true;
     total = data.total;
-    partial = partial || data.incomplete || data.dropped > 0;
+    if (data.incomplete || data.dropped > 0) partial = true;
     for (const item of data.items) {
       const pr = I.normalizeSearchPullRequest(item);
-      if (pr) info[I.prKey(pr.repo, pr.number)] = pr;
-      else partial = true;
+      if (!matchesSearch(pr, login, repo) || info[I.prKey(pr.repo, pr.number)]) { partial = true; continue; }
+      info[I.prKey(pr.repo, pr.number)] = pr;
     }
     more = page * 100 < total;
     if (!more) break;
   }
   const loaded = Object.keys(info).length;
-  return { info, loaded, total: Math.max(total, loaded), capped: more || Boolean(issue), partial: partial || (!more && loaded < total), issue, days: AUTHORED_DAYS, public: true };
+  return { info, loaded, total, capped: more || Boolean(issue), partial: partial || (!more && loaded !== total), issue, days: AUTHORED_DAYS, public: true };
 }
 
 // The public view: a username and no token. It loads what GitHub serves to anyone: the profile, public
@@ -738,14 +759,14 @@ async function refreshPublic() {
     else {
       const parts = [];
       if (mine.issue) parts.push(mine.issue);
-      if (mine.capped) parts.push(`Loaded the newest ${fmt(mine.loaded)} of ${fmt(mine.total)} public pull requests opened in the last ${AUTHORED_DAYS} days.`);
+      if (mine.capped) parts.push(`Loaded ${searchCount(mine)} public pull requests opened in the last ${AUTHORED_DAYS} days.`);
       if (mine.partial) parts.push("Public search results were incomplete or contained unusable records. Some pull requests may be missing.");
       if (parts.length) errors.authored = parts.join(" ");
     }
     const count = (n) => (Number.isFinite(n) ? { totalCount: n } : null);
     Object.assign(account, {
       prInfo: mine ? mine.info : {},
-      prLookup: { authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days, public: true, branches: mine.branches },
+      prLookup: { authored: mine,
         referenced: { total: 0, covered: 0, asked: 0, found: 0 }, commits: null },
       user, events, liveEventIds: feed.events.map((e) => String(e.id)), errors, locked, footprint: fp, refreshedAt: new Date(),
       viewer: { createdAt: user.createdAt, followers: count(user.followers), repositories: count(user.publicRepos) },
@@ -859,12 +880,12 @@ async function refresh() {
     else {
       const parts = [];
       if (mine.issue) parts.push(mine.issue);
-      if (mine.capped) parts.push(`Loaded the newest ${fmt(mine.loaded)} of ${fmt(mine.total)} pull requests you opened in the last ${AUTHORED_DAYS} days.`);
+      if (mine.capped) parts.push(`Loaded ${searchCount(mine)} pull requests you opened in the last ${AUTHORED_DAYS} days.`);
       if (mine.partial) parts.push(`Some pull requests you opened could not be read ${tokenPhrase(mine.partialSlots)}.`);
       if (parts.length) errors.authored = parts.join(" ");
     }
     const prLookup = {
-      authored: mine && { loaded: mine.loaded, total: mine.total, capped: mine.capped, partial: mine.partial, days: mine.days },
+      authored: mine,
       referenced: { total: refs.length, covered: refs.length - pendingRefs.length, asked: lookup.asked, found: lookup.found },
     };
     const prInfo = { ...lookup.info, ...(mine ? mine.info : {}) };
@@ -884,7 +905,7 @@ async function refresh() {
     else {
       const parts = [];
       if (theirs.issue) parts.push(theirs.issue);
-      if (theirs.capped) parts.push(`Loaded the newest ${fmt(theirs.loaded)} of ${fmt(theirs.total)} pull requests by others that you reviewed in the last ${AUTHORED_DAYS} days.`);
+      if (theirs.capped) parts.push(`Loaded ${searchCount(theirs)} pull requests by others that you reviewed in the last ${AUTHORED_DAYS} days.`);
       if (theirs.partial) parts.push(`Some pull requests you reviewed could not be read ${tokenPhrase(theirs.partialSlots)}.`);
       if (parts.length) errors.reviewed = parts.join(" ");
     }
@@ -1054,7 +1075,7 @@ function computed() {
   const follow = memo("follow", [state.events, state.prInfo, state.refreshedAt, state.agentKey], () => I.summarizeFollowThrough(state.events, state.prInfo, state.refreshedAt));
   const review = memo("review", [state.prInfo, login, state.agentKey], () => I.summarizeReviewFlow(state.prInfo, login));
   const a = state.prLookup.authored;
-  const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
+  const complete = I.completePullRequestSearch(a) && I.completePullRequestSearch(state.reviewed);
   const collab = memo("collab", [state.prInfo, state.reviewed?.info, login, complete], () => I.summarizeCollaboration(state.prInfo, state.reviewed?.info, login, { complete }));
   // Outcome findings cover the pull requests the authored search returned, so they wait for it.
   const outcomes = a ? memo("outcomes", [state.prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(state.prInfo, login, state.refreshedAt)) : null;
@@ -1110,7 +1131,7 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   const prPatterns = memo("scoped:prPatterns", [prInfo, state.refreshedAt, login, state.agentKey], () => I.summarizePrPatterns(prInfo, state.refreshedAt, login));
   const review = memo("scoped:review", [prInfo, login, state.agentKey], () => I.summarizeReviewFlow(prInfo, login));
   const reviewed = state.reviewed ? memo("scoped:reviewed", [state.reviewed.info, repo], () => I.scopePullRequests(state.reviewed.info, repo)) : null;
-  const complete = Boolean(a && state.reviewed && !a.capped && !state.reviewed.capped);
+  const complete = I.completePullRequestSearch(a) && I.completePullRequestSearch(state.reviewed);
   const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
   const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
   const setup = state.prLookup.setup?.repos || null;
@@ -1989,7 +2010,7 @@ function followCard(f) {
 function reviewCard(r, pr) {
   if (state.public) return `<p class="note">Review turnaround needs a token. ${PUBLIC_PR_GAP}</p>`;
   if (!pr.total) return '<p class="note">No pull request details are loaded.</p>';
-  if (!r.authored) return `<p class="note">${state.prLookup.authored ? `You opened no pull requests in the last ${AUTHORED_DAYS} days that this token can read, so there is no review wait to measure.` : "The search for pull requests you opened did not load, and none of the other loaded pull requests were authored by you."}</p>`;
+  if (!r.authored) return `<p class="note">${state.prLookup.authored ? `No pull requests you opened in the last ${AUTHORED_DAYS} days loaded, so there is no review wait to measure.` : "The search for pull requests you opened did not load, and none of the other loaded pull requests were authored by you."}</p>`;
   const people = r.reviewers.slice(0, 5);
   const ratio = (n, d) => (d && n != null ? `${fmt(n)} / ${fmt(d)}` : "—");
   const verdicts = r.states ? stats([["Merges approved by another person", ratio(r.approvedBeforeMerge, r.merged)], ["Median to first approval", r.approved ? hoursLabel(r.medianFirstApprovalHours) : "—"], ["Changes requested", ratio(r.changesRequested, r.withHumanReview)]]) : "";
@@ -2025,12 +2046,12 @@ function partnersCard(c) {
   const r = state.reviewed;
   if (!a && !r) return '<p class="note">Neither pull request search loaded, so there are no review partners to show.</p>';
   if (!c.people.length) {
-    return `<p class="note">No one else reviewed the pull requests you opened, and you reviewed no pull requests by other people, in the last ${AUTHORED_DAYS} days.${a && r ? "" : " One of the two searches did not load."} Bots and your own reviews are left out.</p>`;
+    return `<p class="note">No review partners found in the loaded data.${I.completePullRequestSearch(a) && I.completePullRequestSearch(r) ? "" : " At least one search was incomplete or unavailable."} Bots and your own reviews are left out.</p>`;
   }
   const time = (h, n) => (n ? esc(hoursLabel(h)) : "—");
   const rows = c.people.slice(0, PARTNER_ROWS).map((p) => `<tr><th scope="row">${esc(p.login)}</th><td>${esc(PARTNER_KINDS[p.kind])}</td><td>${fmt(p.in)}</td><td>${time(p.inMedianHours, p.inTimed)}</td><td>${fmt(p.out)}</td><td>${time(p.outMedianHours, p.outTimed)}</td></tr>`).join("");
   const more = c.people.length > PARTNER_ROWS ? ` Showing the ${PARTNER_ROWS} busiest of ${fmt(c.people.length)} people.` : "";
-  const window = (x, noun) => (x ? `${x.capped ? `the newest ${fmt(x.loaded)} of ${fmt(x.total)}` : fmt(x.loaded)} ${noun}` : `no ${noun} (the search did not load)`);
+  const window = (x, noun) => (x ? `${searchCount(x)} ${noun}` : `no ${noun} (the search did not load)`);
   return `
     ${stats([["People", fmt(c.people.length)], ["Both ways", fmt(c.mutual)], ["Reviews received / given", `${a ? fmt(c.received) : "—"} / ${r ? fmt(c.given) : "—"}`]])}
     <table class="compare"><caption class="note">Pull requests in each direction, last ${AUTHORED_DAYS} days</caption>
@@ -2040,11 +2061,17 @@ function partnersCard(c) {
     <p class="note">From ${window(a, "pull requests you opened")} and ${window(r, "pull requests by others that you reviewed")}. Each person counts once per pull request. Each person's first review is timed from the request to them when one came first, else from when the pull request was ready for review, so a late request or a long draft no longer reads as a slow reviewer. ${esc(I.clockText(c.inClocks, "their"))}${more}${c.truncated ? ` ${fmt(c.truncated)} of your pull requests had more than 10 reviews, and only the first 10 are read.` : ""}${c.botAuthored ? ` ${fmt(c.botAuthored)} ${c.botAuthored === 1 ? "pull request by a bot that you reviewed is" : "pull requests by bots that you reviewed are"} left out.` : ""}${c.unmatched ? ` ${fmt(c.unmatched)} reviewed ${c.unmatched === 1 ? "pull request had" : "pull requests had"} no readable review time.` : ""}</p>`;
 }
 
+function searchCount(load) {
+  if (I.completePullRequestSearch(load)) return fmt(load.loaded);
+  const total = load.total > load.loaded ? ` of ${load.only ? "at least " : ""}${fmt(load.total)}` : "";
+  return `${fmt(load.loaded)}${total} (${load.capped && !load.issue ? "capped" : "partial"})`;
+}
+
 // Where the loaded pull requests came from, for captions.
 function pullRequestCaption() {
   const { authored, referenced } = state.prLookup;
   const parts = [];
-  if (authored) parts.push(`${fmt(authored.loaded)}${authored.capped ? ` of ${fmt(authored.total)}` : ""}${authored.public ? " public" : ""} you opened in the last ${authored.days} days`);
+  if (authored) parts.push(`${searchCount(authored)}${authored.public ? " public" : ""} you opened in the last ${authored.days} days`);
   if (referenced.total) {
     const others = referenced.asked ? `, ${fmt(referenced.found)} of ${fmt(referenced.asked)} others loaded` : "";
     parts.push(`${fmt(referenced.total)} referenced in the feed${referenced.covered ? `, ${fmt(referenced.covered)} already among yours` : ""}${others}`);
@@ -2057,8 +2084,8 @@ function authoredCoverage() {
   if (!a) return " among pull requests referenced in recent events";
   const older = Object.values(state.prInfo).filter((p) => p.source === "events" && p.author && state.user &&
     p.author.toLowerCase() === state.user.login.toLowerCase()).length;
-  const window = a.capped ? `the newest ${fmt(a.loaded)} of ${fmt(a.total)} opened in the last ${a.days} days` : `every one opened in the last ${a.days} days that this token can read`;
-  return ` (${window}${older ? `, plus ${fmt(older)} older ${older === 1 ? "one" : "ones"} referenced in recent events` : ""})`;
+  const window = `${searchCount(a)} opened in the last ${a.days} days`;
+  return ` (${window}${older ? `, plus ${fmt(older)} more referenced in recent events` : ""})`;
 }
 
 function historyInsights(h) {
@@ -2520,8 +2547,8 @@ function coverageRows(c) {
   const year = c.year;
   if (year?.days?.length) row("Contribution year", Date.parse(`${year.days[0].date}T00:00:00Z`), now, `GitHub's rolling year, ${fmt(year.total)} contributions`);
   const a = state.prLookup.authored;
-  if (a) row(a.public ? "Public pull requests" : "Pull requests you opened", days(a.days), now, `${fmt(a.loaded)}${a.capped ? ` of ${fmt(a.total)}` : ""} opened in the last ${a.days} days`, a.capped);
-  if (state.reviewed) row("Pull requests you reviewed", days(state.reviewed.days), now, `${fmt(state.reviewed.loaded)} by others, opened in the last ${state.reviewed.days} days`, state.reviewed.capped);
+  if (a) row(a.public ? "Public pull requests" : "Pull requests you opened", days(a.days), now, `${searchCount(a)} opened in the last ${a.days} days`, !I.completePullRequestSearch(a));
+  if (state.reviewed) row("Pull requests you reviewed", days(state.reviewed.days), now, `${searchCount(state.reviewed)} by others, opened in the last ${state.reviewed.days} days`, !I.completePullRequestSearch(state.reviewed));
   if (c.ev.total) row("Recent events", c.ev.oldest, c.ev.newest, `${fmt(c.ev.total)} events observed, ${span(c.ev.oldest, c.ev.newest)}${state.errors.events ? ". GitHub's feed stops at 300 events or 30 days" : ""}`, Boolean(state.errors.events));
   if (state.conversations) row("Conversations", days(30), now, `${fmt(state.conversations.threads)} threads updated in the last 30 days`);
   const asked = c.requests?.items || [];
@@ -3517,6 +3544,13 @@ document.addEventListener("keydown", (event) => {
 // Test harness only. The page never sets DESK_TEST; production leaves these functions private.
 if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
+  Object.assign(globalThis.DESK_TEST, {
+    getState: () => state,
+    search: (repo) => state.public
+      ? loadPublicPullRequests(state, state.user.login, repo)
+      : loadPullRequestSearch(state, state.user.login, "authoredPullRequests", repo),
+    snapshot: (load) => saveWeeklySnapshot(state, load),
+  });
   globalThis.DESK_TEST.archiveNote = archiveNote;
   globalThis.DESK_TEST.chanceSummary = chanceSummary;
   globalThis.DESK_TEST.streamHtml = () => {

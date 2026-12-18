@@ -42,6 +42,9 @@ test("the web build allows exactly the public reads main.js allows", () => {
     ["stargazers", { repo: "fixture/app/x" }],
     ["authoredPullRequests", { login: "FIXTURE", page: 2 }], ["authoredPullRequests", { login: "other", page: 1 }],
     ["authoredPullRequests", { login: "fixture", page: 0 }],
+    ["authoredPullRequests", { login: "fixture", page: 3, repo: "org/tool" }],
+    ["authoredPullRequests", { login: "other", page: 1, repo: "org/tool" }],
+    ["authoredPullRequests", { login: "fixture", page: 1, repo: "org/tool is:private" }],
     ["notifications"], ["conversations", { login: "fixture" }], ["year"], ["traffic", { repo: "fixture/app" }], ["unsupported"],
   ];
   for (const [operation, args] of cases) {
@@ -67,6 +70,9 @@ test("the web build shapes public responses as main.js does", () => {
   ] });
   assert.equal(web.shapePublicSearch(search), main.shapePublicSearch(search));
   assert.throws(() => web.shapePublicSearch("{}"));
+  const empty = (flag) => JSON.parse(web.shapePublicSearch(JSON.stringify({ items: [], total_count: 0, incomplete_results: flag })));
+  assert.equal(empty(undefined).incomplete, true);
+  assert.equal(empty(false).incomplete, false);
 });
 
 test("the web build opens the same links main.js opens", () => {
@@ -89,4 +95,17 @@ test("the web bridge has the preload bridge's methods and refuses token work", a
   }
   assert.equal((await desk.github("profile", undefined, "classic")).status, 400);
   assert.equal((await desk.github("profile")).status, 401);
+});
+
+test("only a literal repository can narrow authored searches in public and signed-in views", () => {
+  const args = { login: "fixture", page: 1, repo: "org/tool" };
+  const publicSearch = (repo) => web.publicRequest("authoredPullRequests", { ...args, repo }, "fixture");
+  const signedSearch = (repo) => main.githubRequest("authoredPullRequests", { ...args, repo });
+  const query = new URL(publicSearch(args.repo).route, "https://api.github.com").searchParams.get("q");
+  assert.match(query, /^author:fixture is:pr is:public created:>=\d{4}-\d{2}-\d{2} repo:org\/tool$/);
+  assert.match(signedSearch(args.repo).body.variables.q, /^author:fixture is:pr created:>=\d{4}-\d{2}-\d{2} repo:org\/tool sort:created-desc$/);
+  for (const repo of ["org/tool is:private", "org/tool\n", "org/..", "org/tool/more", "a/b?x", "", false, null, ["a/b"]]) {
+    assert.equal(publicSearch(repo), null);
+    assert.equal(signedSearch(repo), null);
+  }
 });

@@ -4078,6 +4078,11 @@ function mergeReviewRequestSearches(loads) {
   };
 }
 
+function completePullRequestSearch(load) {
+  return Boolean(load && !load.capped && !load.partial && !load.issue && Number.isSafeInteger(load.total)
+    && load.total >= 0 && load.loaded === load.total);
+}
+
 // Pull request searches from each token, joined by repository and number. loads: [{ slot, load }]
 // with the load shape of one search. The total is the larger match count, since each search counts
 // only what its token can read.
@@ -4543,6 +4548,7 @@ const api = {
   TOKEN_SLOTS,
   mergeTokenEvents,
   mergeReviewRequestSearches,
+  completePullRequestSearch,
   mergePullRequestLoads,
   mergeConversationData,
   pickContributionYear,

@@ -30,7 +30,7 @@ function element() {
   });
 }
 
-function loadRenderer() {
+function loadRenderer(bridge = {}) {
   const elements = new Map();
   const document = {
     getElementById(id) {
@@ -44,7 +44,7 @@ function loadRenderer() {
   const window = {
     addEventListener() {},
     removeEventListener() {},
-    desk: { status: async () => ({ ok: true, signedIn: false }) },
+    desk: { status: async () => ({ ok: true, signedIn: false }), ...bridge },
   };
   const context = {
     window,
@@ -193,4 +193,81 @@ test("Patterns shows agent work with the token that supplied it, and says a toke
   pub.setState(state({ public: true, tokens: {}, tokenUse: null, prInfo: searched }));
   const pubHtml = pub.patternsHtml();
   assert.match(pubHtml.slice(pubHtml.indexOf("<h4>Agent work</h4>")), /^<h4>Agent work<\/h4><span class="src">Pull requests you opened<\/span><p class="note">Needs a token\./);
+});
+
+const searchNode = (number, repo = "org/tool") => ({
+  __typename: "PullRequest", repository: { nameWithOwner: repo }, author: { login: "me" }, number,
+  state: "OPEN", merged: false, title: "Add coverage", createdAt: "2026-06-03T12:00:00Z", reviews: { totalCount: 0, nodes: [] },
+});
+const searchResult = (nodes, fields = {}) => ({
+  ok: true, body: JSON.stringify({ data: { search: { nodes, issueCount: nodes.length, pageInfo: { hasNextPage: false }, ...fields } } }),
+});
+
+test("a lost search page, count or token cannot replace a weekly snapshot, even if the joined totals agree", async () => {
+  let answer;
+  let saved = 0;
+  const desk = loadRenderer({ github: (...args) => answer(...args), saveSnapshot: async () => { saved++; return { ok: true }; } });
+  desk.setState({ user: { login: "me" }, savedHistory: { enabled: true }, refreshedAt: new Date("2026-06-04T12:00:00Z") });
+  const one = searchNode(1);
+  for (const [why, response] of [
+    ["missing count", searchResult([one], { issueCount: null })],
+    ["missing page info", searchResult([one], { pageInfo: null })],
+    ["lost cursor", searchResult([one], { pageInfo: { hasNextPage: true } })],
+    ["duplicate", searchResult([one, one], { issueCount: 1 })],
+    ["larger count", searchResult([one], { issueCount: 2 })],
+    ["smaller count", searchResult([one], { issueCount: 0 })],
+    ["wrong author", searchResult([{ ...one, author: { login: "other" } }])],
+  ]) {
+    answer = () => response;
+    await desk.snapshot(await desk.search());
+    assert.equal(saved, 0, why);
+  }
+  desk.setState({ tokens: { classic: {}, "fine-grained": {} } });
+  for (const other of [{ ok: false, status: 403 }, searchResult([searchNode(2)], { issueCount: 2 })]) {
+    answer = (operation, args, slot) => slot === "classic" ? other : searchResult([one]);
+    const load = await desk.search();
+    assert.equal(load.loaded, load.total);
+    await desk.snapshot(load);
+    assert.equal(saved, 0);
+  }
+  answer = () => searchResult([]);
+  await desk.snapshot(await desk.search());
+  assert.equal(saved, 1, "a complete zero is valid");
+});
+
+test("repository searches stay inside the signed-in author and repository on every page", async () => {
+  const calls = [];
+  const desk = loadRenderer({ github: (operation, args) => {
+    calls.push(args);
+    return args.after ? searchResult([searchNode(2), searchNode(3, "org/other")], { issueCount: 3 })
+      : searchResult([searchNode(1)], { issueCount: 3, pageInfo: { hasNextPage: true, endCursor: "second" } });
+  } });
+  desk.setState({ user: { login: "ME" } });
+  const load = await desk.search("org/Tool");
+  assert.deepEqual(calls.map((a) => [a.repo, a.after]), [["org/Tool", undefined], ["org/Tool", "second"]]);
+  assert.deepEqual(Object.keys(load.info), ["org/tool#1", "org/tool#2"]);
+  assert.equal(load.partial, true);
+});
+
+test("public repository reads stop at three pages and disclose unusable rows and interrupted searches", async () => {
+  const calls = [];
+  let failAt;
+  const desk = loadRenderer({ github: (op, args) => {
+    calls.push([args.login, args.repo, args.page]);
+    if (args.page === failAt) return { ok: false, status: 429 };
+    const items = Array.from({ length: 100 }, (_, i) => ({
+      repo: "org/tool", author: "me", number: (args.page - 1) * 100 + i + 1, title: "Sample", state: "open", createdAt: "2026-06-01T12:00:00Z",
+    }));
+    if (args.page === 2) items[0].repo = "org/other";
+    return { ok: true, body: JSON.stringify({ total: 401, items, dropped: 0, incomplete: false }) };
+  } });
+  desk.setState({ public: true, user: { login: "me" } });
+  const first = await desk.search("org/tool");
+  assert.deepEqual(calls, [1, 2, 3].map((page) => ["me", "org/tool", page]));
+  assert.deepEqual([first.loaded, first.total, first.capped, first.partial], [299, 401, true, true]);
+  failAt = 2;
+  const next = await desk.search("org/tool");
+  assert.match(next.issue, /10 searches a minute/);
+  assert.equal(next.loaded, 100);
+  assert.equal(insights.completePullRequestSearch(next), false);
 });

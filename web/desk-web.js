@@ -60,10 +60,10 @@ function publicRequest(operation, args, login) {
       return { route: `/repos/${args.repo}/stargazers?per_page=100`, accept: "application/vnd.github.star+json" };
     }
     case "authoredPullRequests": {
-      const { login: asked, page } = args || {};
-      if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3) break;
+      const { login: asked, page, repo } = args || {};
+      if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3 || (repo !== undefined && !validRepo(repo))) break;
       const since = new Date(Date.now() - AUTHORED_DAYS * 864e5).toISOString().slice(0, 10);
-      const q = encodeURIComponent(`author:${login} is:pr is:public created:>=${since}`);
+      const q = encodeURIComponent(`author:${login} is:pr is:public created:>=${since}${repo ? ` repo:${repo}` : ""}`);
       return { route: `/search/issues?q=${q}&sort=created&order=desc&per_page=100&page=${page}` };
     }
     case "rateLimit": return { route: "/rate_limit" };
@@ -74,19 +74,21 @@ function publicRequest(operation, args, login) {
 // Mirrors shapePublicSearch() in main.js.
 function shapePublicSearch(body) {
   const data = JSON.parse(body);
-  if (!Array.isArray(data?.items) || !Number.isInteger(data.total_count) || data.total_count < 0) {
+  if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.total_count) || data.total_count < 0) {
     throw new Error("Invalid public search response.");
   }
   const repoOf = (url) => {
     const match = typeof url === "string" ? /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/.exec(url) : null;
     return match && validRepo(match[1]) ? match[1] : null;
   };
-  const items = data.items.filter((i) => i?.pull_request && Number.isInteger(i.number) && repoOf(i.repository_url)).map((i) => ({
-    repo: repoOf(i.repository_url), number: i.number, title: typeof i.title === "string" ? i.title : "", state: i.state === "open" ? "open" : "closed",
+  const items = data.items.filter((i) => i?.pull_request && Number.isSafeInteger(i.number) && i.number > 0 && repoOf(i.repository_url)
+    && typeof i.title === "string" && (i.state === "open" || (i.state === "closed" && (i.pull_request.merged_at === null
+      || Number.isFinite(Date.parse(i.pull_request.merged_at)))))).map((i) => ({
+    repo: repoOf(i.repository_url), number: i.number, title: i.title, state: i.state,
     draft: Boolean(i.draft), createdAt: i.created_at, closedAt: i.closed_at || null, mergedAt: i.pull_request.merged_at || null,
     author: typeof i.user?.login === "string" ? i.user.login : null, authorType: typeof i.user?.type === "string" ? i.user.type : null,
   }));
-  return JSON.stringify({ total: data.total_count, incomplete: Boolean(data.incomplete_results), dropped: data.items.length - items.length, items });
+  return JSON.stringify({ total: data.total_count, incomplete: data.incomplete_results !== false, dropped: data.items.length - items.length, items });
 }
 
 // The public operations of shapeBody() in main.js, with the search limit kept.

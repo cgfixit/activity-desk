@@ -284,6 +284,21 @@ test("conversations search issues and pull requests separately, each with a type
   assert.match(variables.pullRequests, /^involves:fixture is:pr updated:>=\d{4}-\d{2}-\d{2} sort:updated-desc$/);
 });
 
+test("a signed-in repository search binds the author to the loaded profile", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke, calls } = await start(t, profile);
+  await invoke("sign-in", token);
+  const search = (login) => invoke("github", "authoredPullRequests", { login, repo: "org/tool" });
+  assert.equal((await search("fixture")).status, 400);
+  await invoke("github", "profile");
+  const before = calls.length;
+  assert.equal((await search("other")).status, 400);
+  assert.equal(calls.length, before);
+  assert.equal((await search("Fixture")).ok, true);
+  assert.match(JSON.parse(calls.at(-1).options.body).variables.q, /^author:Fixture is:pr .* repo:org\/tool sort:created-desc$/);
+});
+
 test("review requests search open pull requests that ask the user, by name or team", async (t) => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
   t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
@@ -510,7 +525,11 @@ test("the public view sends no credential, reads only public routes for one user
   assert.match(searched.searchParams.get("q"), /^author:fixture is:pr is:public created:>=\d{4}-\d{2}-\d{2}$/);
   assert.deepEqual([searched.searchParams.get("sort"), searched.searchParams.get("per_page"), searched.searchParams.get("page")], ["created", "100", "1"]);
   assert.deepEqual(JSON.parse(found.body), { total: 101, incomplete: false, dropped: 1, items: [] });
-  for (const args of [{ login: "someone", page: 1 }, { login: "fixture", page: 4 }, { login: "fixture" }]) {
+  const direct = await invoke("github", "authoredPullRequests", { login: "fixture", page: 1, repo: "org/tool" });
+  assert.equal(direct.ok, true);
+  assert.match(new URL(calls.at(-1).url).searchParams.get("q"), /^author:fixture is:pr is:public .* repo:org\/tool$/);
+  assert.equal(Object.hasOwn(calls.at(-1).options.headers, "Authorization"), false);
+  for (const args of [{ login: "someone", page: 1, repo: "org/tool" }, { login: "someone", page: 1 }, { login: "fixture", page: 4 }, { login: "fixture" }]) {
     assert.equal((await invoke("github", "authoredPullRequests", args)).ok, false);
   }
   routes();
