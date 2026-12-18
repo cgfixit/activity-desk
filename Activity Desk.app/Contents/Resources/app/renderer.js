@@ -1768,12 +1768,19 @@ function agentCard(a, chance) {
   const q = a.queue;
   if (q.open) {
     // Each entry: the list, then its wording for one and for several.
-    const parts = [[q.ready, "passed checks and waits on you", "passed checks and wait on you"],
+    const parts = [[q.passed, "non-draft passed checks", "non-drafts passed checks"],
       [q.failing, "has a failing check and waits on the agent", "have a failing check and wait on the agent"],
       [q.running, "still running checks", "still running checks"], [q.draft, "draft", "drafts"],
       [q.unchecked, "with no check", "with no check"], [q.unknown, "with unreadable checks", "with unreadable checks"]]
       .filter(([list]) => list.length).map(([list, one, many]) => `<strong>${fmt(list.length)}</strong> ${list.length === 1 ? one : many}`);
     notes.push(`Open agent pull requests, ${fmt(q.open)}: ${parts.join(", ")}.`);
+    const first = q.passed[0];
+    if (first) {
+      const r = first.review;
+      const reason = !r.incomplete && r.request ? "Read the requested changes" : r.openThreads ? "Read the open AI threads"
+        : r.afterReview ? "Check the commit after the last review" : "Check reviews and merge requirements";
+      notes.push(`${reason} on ${openLink(first.repo, first.number)}. Passing checks alone cannot establish mergeability.`);
+    }
   }
   if (ck.known) notes.push(`Checks on the last commit of your merges: ${fmt(ck.passed)} of ${fmt(ck.known)} passed, ${fmt(ck.none)} had none${ck.failed ? `, ${fmt(ck.failed)} ${ck.failed === 1 ? "shows" : "show"} a failure` : ""}${ck.pending ? `, ${fmt(ck.pending)} had not finished` : ""}${ck.unread ? `; ${fmt(ck.unread)} could not be read` : ""}.`);
   else if (ck.unread && !state.public) notes.push(`No check result could be read on your ${fmt(ck.unread)} merges${ck.unreadRepos.length ? ` (${esc(ck.unreadRepos.slice(0, 2).map(([repo]) => repo).join(", "))})` : ""}: either no check runs on pull requests there, or the token cannot read them. GitHub serves check results in a private repository to a classic token with the repo scope, which Activity Desk does not ask for.`);
@@ -1804,7 +1811,7 @@ function agentCard(a, chance) {
     ? `Without a token, agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>, for the ${fmt(a.branchKnown)} of ${fmt(a.opened)} public pull requests whose branch a loaded public event named. Commits, checks, and reviews need a token.`
     : `Agent pull requests are recognised by branch prefix, such as <code>claude/</code> or <code>codex/</code>${own.length ? `, by your own prefixes (${own.join(", ")})` : ""}, or by an agent's account on the first or last commit${a.attribution.commit ? ` (${fmt(a.attribution.commit)} here)` : ""}. AI reviews are matched by the reviewing app, such as Copilot code review, Codex, Claude, CodeRabbit, or Gemini. A pull request an agent opened under its own account is not one you opened, so it is not counted here.${a.branchUnknown ? ` ${fmt(a.branchUnknown)} of your pull requests had no branch name and are left out.` : ""} Fixes follow the same rule as After the merge. A list cut at 10 reviews with no AI review in it is left out of the AI review count. Check results are read as they stand now on each last commit.${second ? ` The ${esc(second.slot)} token read the check result on ${fmt(second.checks)} pull request${second.checks === 1 ? "" : "s"} where the ${second.slot === "classic" ? "fine-grained" : "classic"} token returned none.` : ""}`;
   return `
-    ${stats([["Merges from agents", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent merges behind passing checks", t.checksKnown ? `${fmt(t.checksPassed)} / ${fmt(t.checksKnown)}` : "—"], ["Open and waiting on you", q.unknown.length && !q.ready.length ? "—" : `${q.unknown.length ? "≥ " : ""}${fmt(q.ready.length)}`]])}
+    ${stats([["Merges from agents", a.merged ? `${fmt(t.merged)} / ${fmt(a.merged)}` : "—"], ["Agent merges showing passing checks", t.checksKnown ? `${fmt(t.checksPassed)} / ${fmt(t.checksKnown)}` : "—"], ["Open non-drafts passing checks", q.unknown.length && !q.passed.length ? "—" : `${q.unknown.length ? "≥ " : ""}${fmt(q.passed.length)}`]])}
     ${t.opened ? `${pipeline}${table}` : `<p class="note">None of the ${fmt(a.branchKnown)} pull requests you opened with a known branch was recognised as an agent's.</p>`}
     ${setupTable(a.setup)}
     ${hints.length ? `<p class="note">${hints.join(" ")}</p>` : ""}

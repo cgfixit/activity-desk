@@ -1177,7 +1177,7 @@ function summarizeOutcomes(prInfo, login, now) {
     // Only for accounts that use an AI reviewer: with none, side b is empty and the group is dropped.
     compare("ai-review", "No AI review before merging", "AI-reviewed before merging", (pr) => !aiReviewedBeforeMerge(pr), aiReviewKnown),
     // Among merges where an AI reviewer opened a thread: one left open against every one addressed.
-    compare("ai-threads", "An AI review thread left open", "Every AI review thread addressed", (pr) => pr.aiThreads.open > 0, threadsKnown),
+    compare("ai-threads", "An AI review thread open now", "No AI review thread open now", (pr) => pr.aiThreads.open > 0, threadsKnown),
     // Only where check results were read, and only when some merges passed and some did not.
     compare("checks", "No passing check on the last commit", "Checks passed", (pr) => pr.checks !== "passed", (pr) => typeof pr.checks === "string"),
     compare("speed", "Faster than your median merge", "Slower or at the median", (pr) => hours(pr) < midHours),
@@ -1382,6 +1382,21 @@ function bestRateP(nA, nB, k) {
 }
 const testable = (nA, nB, k) => bestRateP(nA, nB, k) < CHANCE_P;
 
+function reviewEvidence(pr, me) {
+  const reviews = pr.reviewList || [];
+  const incomplete = !reviewsKnown(pr) || reviews.length !== pr.reviews || reviews.some((r) => !r.login || !validTime(r.at));
+  const others = reviews.filter((r) => r.login && r.login.toLowerCase() !== me && validTime(r.at))
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const verdict = others.find((r) => !r.bot && (r.state === "approved" || r.state === "changes_requested"));
+  return {
+    incomplete,
+    request: verdict?.state === "changes_requested" ? verdict : null,
+    afterReview: !incomplete && others.length && validTime(pr.lastCommitAt)
+      ? Date.parse(pr.lastCommitAt) > Date.parse(others[0].at) : null,
+    openThreads: pr.aiThreads?.open ?? null,
+  };
+}
+
 function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
   const me = String(login || "").toLowerCase();
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
@@ -1540,14 +1555,16 @@ function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
     longest: agentWaits.slice().sort((a, b) => b.hours - a.hours).slice(0, 3),
   } : null;
 
-  // The operator's queue: what each open agent pull request is waiting on. One with passing checks that
-  // is not a draft waits on the operator; one with a failing check waits on the agent.
-  const queueRow = (pr) => ({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), days: (nowTime - start(pr)) / DAY_MS, draft: Boolean(pr.isDraft) });
-  const openAgent = agentPrs.filter((pr) => pr.state === "OPEN" && nowTime >= start(pr)).sort((a, b) => start(a) - start(b));
-  const waitsOn = (pr) => (pr.checks === "failed" ? "failing" : pr.isDraft ? "draft" : pr.checks === "passed" ? "ready"
+  const openAgent = agentPrs.filter((pr) => pr.state === "OPEN").sort((a, b) => start(a) - start(b));
+  const checkGroup = (pr) => (pr.checks === "failed" ? "failing" : pr.isDraft ? "draft" : pr.checks === "passed" ? "passed"
     : pr.checks === "pending" ? "running" : pr.checks === "none" ? "unchecked" : "unknown");
-  const queue = { open: openAgent.length, ready: [], failing: [], running: [], draft: [], unchecked: [], unknown: [] };
-  for (const pr of openAgent) queue[waitsOn(pr)].push(queueRow(pr));
+  const queue = { open: openAgent.length, passed: [], failing: [], running: [], draft: [], unchecked: [], unknown: [] };
+  for (const pr of openAgent) {
+    queue[checkGroup(pr)].push({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), days: (nowTime - start(pr)) / DAY_MS,
+      draft: Boolean(pr.isDraft), review: reviewEvidence(pr, me) });
+  }
+  const priority = ({ review: r }) => r.request && !r.incomplete ? 3 : r.openThreads ? 2 : r.afterReview ? 1 : 0;
+  queue.passed.sort((a, b) => priority(b) - priority(a));
 
   // The two agents with the most settled merges, compared on follow-up fixes once each has enough.
   let versus = null;
@@ -1572,7 +1589,7 @@ function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
   const stages = [
     { key: "merged", label: "Finished and merged", n: total.merged, of: finished },
     { key: "asOpened", label: "Merged with no commit after opening", n: total.asOpened, of: total.commitsKnown },
-    { key: "checked", label: "Merged with passing checks", n: total.checksPassed, of: total.checksKnown },
+    { key: "checked", label: "Merges showing passing checks", n: total.checksPassed, of: total.checksKnown },
     { key: "held", label: "Settled without a named fix", n: total.followed == null ? 0 : total.settled - total.followed, of: total.followed == null ? 0 : total.settled },
   ];
   const leaks = [];
@@ -2034,7 +2051,7 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     const where = ck.gaps.length ? ` No check ran in ${ck.gaps.slice(0, 2).map(([repo, n]) => `${repo} (${n})`).join(" and ")}.` : "";
     if (bare / ck.known >= CHECK_GAP_SHARE - RATIO_EPSILON) {
       const backed = backedByOutcomes(outcomes, "checks");
-      add(backed ? "warn" : "info", MINE, `${bare} of your ${plural(ck.known, "merge")} went in without a passing check`,
+      add(backed ? "warn" : "info", MINE, `${bare} of your ${plural(ck.known, "merge")} now show no passing check`,
         `${ck.none} had no check on the last commit${ck.failed ? ` and ${ck.failed} ${ck.failed === 1 ? "shows" : "show"} a failing one` : ""}; ${ck.passed} passed${ck.pending ? ` and ${ck.pending} had not finished` : ""}.${where} This reads the checks as they stand now, and one still running at the merge may have finished since.${reworkNote(outcomes, "checks")}`,
         "merges-without-checks", backed);
     } else {
@@ -2044,7 +2061,7 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
           `Of ${plural(ck.known, "merge")} with a readable check result. Newest: ${o.repo} #${o.number}. A check that was still running at the merge may have failed afterwards, and a check that is not required does not hold a merge back.`, "merges-without-checks");
       }
       if (ck.known >= 8 && ck.passed / ck.known >= 0.9) {
-        add("good", MINE, "Nearly every merge went in behind passing checks", `${ck.passed} of ${plural(ck.known, "merge")} with a readable check result passed on the last commit.`);
+        add("good", MINE, "Nearly every merge now shows passing checks", `${ck.passed} of ${plural(ck.known, "merge")} with a readable check result passed on the last commit.`);
       }
     }
   }
@@ -2071,12 +2088,12 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     if (th && th.merges >= THREAD_MIN_MERGES && th.n >= THREAD_MIN) {
       const names = th.reviewers.map(([name, k]) => `${name} ${k}`).join(", ");
       const settledShare = (th.outdated + th.resolved) / th.n;
-      const title = backedByOutcomes(outcomes, "ai-threads") ? "Merges with an AI review thread left open were followed by fixes more often"
-        : th.open / th.n >= THREAD_OPEN_SHARE ? `${share(th.open / th.n)} of AI review threads on your merges were left open`
+      const title = backedByOutcomes(outcomes, "ai-threads") ? "Fix titles more often named merges with an AI review thread open now"
+        : th.open / th.n >= THREAD_OPEN_SHARE ? `${share(th.open / th.n)} of AI review threads on your merges are open now`
         : settledShare >= 0.7 ? "AI review threads on your merges were mostly settled" : "What became of AI review threads on your merges";
       const tone = backedByOutcomes(outcomes, "ai-threads") ? "warn" : th.open / th.n >= THREAD_OPEN_SHARE ? "info" : settledShare >= 0.7 ? "good" : "info";
       add(tone, MINE, title,
-        `Across ${plural(th.merges, "merge")}, AI reviewers opened ${plural(th.n, "thread")} (${names}): ${th.outdated} saw a change at that line afterwards, ${th.resolved} were resolved with no change there, and ${th.open} are still open. ${th.withOpen} of the ${plural(th.merges, "merge")} went in with one open. Each thread is read as it stands now, not as it stood at the merge.${th.capped ? ` ${plural(th.capped, "merge")} had more than 30 threads, and only the first 30 were read.` : ""}${reworkNote(outcomes, "ai-threads")}`, "ai-threads", backedByOutcomes(outcomes, "ai-threads"));
+        `Across ${plural(th.merges, "merge")}, AI reviewers opened ${plural(th.n, "thread")} (${names}): ${th.outdated} saw a change at that line afterwards, ${th.resolved} were resolved with no change there, and ${th.open} are still open. ${th.withOpen} of the ${plural(th.merges, "merge")} have an open thread now. A thread could have opened after the merge.${th.capped ? ` ${plural(th.capped, "merge")} had more than 30 threads, and only the first 30 were read.` : ""}${reworkNote(outcomes, "ai-threads")}`, "ai-threads", backedByOutcomes(outcomes, "ai-threads"));
     }
     const t = agents.total;
     const finished = t.merged + t.closed;
@@ -2115,9 +2132,9 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     if (leak === "checks") {
       const bare = t.checksKnown - t.checksPassed;
       const all = out.find((o) => o.id === "merges-without-checks" && o.tone !== "good");
-      const text = `${bare} of ${plural(t.checksKnown, "agent merge")} with a readable check result went in without a passing check.`;
+      const text = `${bare} of ${plural(t.checksKnown, "agent merge")} with a readable check result now show no passing check.`;
       if (all) Object.assign(all, { detail: `${all.detail} Agent work alone: ${lowerFirst(text)}${context("checked")}`, lead: true });
-      else add(backedByOutcomes(outcomes, "checks") ? "warn" : "info", AGENT, `${bare} of ${plural(t.checksKnown, "agent merge")} went in without a passing check`,
+      else add(backedByOutcomes(outcomes, "checks") ? "warn" : "info", AGENT, `${bare} of ${plural(t.checksKnown, "agent merge")} now show no passing check`,
         `Counting agent merges whose check result could be read.${context("checked")}`, "agent-leak-checks");
     }
     if (leak === "fixes") {
@@ -2129,21 +2146,16 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
       if (agents.wait) parts.push(`median wait for you after the last commit ${durationLabel(agents.wait.medianHours)}`);
       add("good", AGENT, "No step of your agent work is past its line", `${parts.map((x, i) => (i ? x : `${x.charAt(0).toUpperCase()}${x.slice(1)}`)).join("; ")}.`);
     }
-    // What each open agent pull request waits on, by the checks on its last commit.
     const q = agents.queue;
-    if (q.ready.length + q.failing.length >= AGENT_QUEUE_MIN) {
-      const o = q.ready[0] || q.failing[0];
-      const title = q.ready.length && q.failing.length ? `${plural(q.ready.length, "open agent pull request")} ${q.ready.length === 1 ? "waits" : "wait"} on you, and ${q.failing.length} on the agent`
-        : q.ready.length ? `${plural(q.ready.length, "open agent pull request")} passed ${q.ready.length === 1 ? "its" : "their"} checks and ${q.ready.length === 1 ? "waits" : "wait"} on you`
-          : `${plural(q.failing.length, "open agent pull request")} ${q.failing.length === 1 ? "has" : "have"} a failing check and ${q.failing.length === 1 ? "waits" : "wait"} on the agent`;
-      const rest = [q.running.length && `${q.running.length} still running`, q.draft.length && `${plural(q.draft.length, "draft")}`, q.unchecked.length && `${q.unchecked.length} with no check`, q.unknown.length && `${q.unknown.length} unreadable`].filter(Boolean);
-      add("info", AGENT, title,
-        `Of ${plural(q.open, "open agent pull request")}, by the checks on the last commit: ${q.ready.length} passed and ${q.ready.length === 1 ? "is not a draft" : "are not drafts"}, ${q.failing.length} failing${rest.length ? `, ${rest.join(", ")}` : ""}. Oldest of these: ${o.repo} #${o.number}, open ${plural(Math.floor(o.days), "day")}.`, "agent-queue");
+    if (q.passed.length + q.failing.length >= AGENT_QUEUE_MIN) {
+      const first = q.passed[0] || q.failing[0];
+      add("info", AGENT, "Open agent pull requests with completed checks",
+        `Of ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed. Start with ${first.repo} #${first.number}. Check review requests and unresolved threads before merging.`, "agent-queue");
     }
     // Shown unless the general open-work peak above already says the agents reached it.
     if (agents.operator && agents.peak && agents.peak.count >= AGENT_FANOUT && !out.some((o) => o.id === "agent-fan-out")) {
       add("info", AGENT, `Up to ${agents.peak.count} agent pull requests were open at once`,
-        `Reached on ${agents.peak.at}. ${plural(agents.openNow, "agent pull request")} ${agents.openNow === 1 ? "is" : "are"} open now. Each one open is a review waiting on you.`, "agent-fan-out");
+        `Reached on ${agents.peak.at}. ${plural(agents.openNow, "agent pull request")} ${agents.openNow === 1 ? "is" : "are"} open now. Check the queue for drafts and work still in progress.`, "agent-fan-out");
     }
     // The setup of the repositories agents merge into, beside what merged there.
     const su = agents.setup;
@@ -2158,12 +2170,11 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
         known("copilotReview") && `${count((r) => r.copilotReview)} of ${known("copilotReview")} have a ruleset that asks Copilot to review`,
       ].filter(Boolean);
       const unread = rows.length < su.rows.length ? ` The setup of ${plural(su.rows.length - rows.length, "other repository", "other repositories")} with agent merges was not read.` : "";
-      // A required check that merges still got past: branch protection lets admins through by default.
-      const bypassed = rows.filter((r) => r.requiredCheck === "protection" && r.unpassed > 0);
-      if (bypassed.length) {
-        const b = bypassed[0];
-        add("warn", AGENT, `A required check did not hold agent merges in ${b.repo}`,
-          `Branch protection there requires a check, yet ${b.unpassed} of ${plural(b.checked, "agent merge")} with a readable result went in without a passing check on the last commit. Branch protection does not apply to admins by default, so the repository's owner can merge past it.${bypassed.length > 1 ? ` The same holds in ${plural(bypassed.length - 1, "other repository", "other repositories")}.` : ""}`, "agent-setup");
+      const checkGaps = rows.filter((r) => r.requiredCheck === "protection" && r.unpassed > 0);
+      if (checkGaps.length) {
+        const b = checkGaps[0];
+        add("warn", AGENT, `Check the merge requirements in ${b.repo}`,
+          `The default branch requires a check today. Of ${plural(b.checked, "agent merge")} with a readable result, ${b.unpassed} now show${b.unpassed === 1 ? "s" : ""} no passing result on the last commit. The target branch, rules and results may have differed at merge time.${checkGaps.length > 1 ? ` The same holds in ${plural(checkGaps.length - 1, "other repository", "other repositories")}.` : ""}`, "agent-setup");
       } else if (parts.length) {
         add("info", AGENT, `Setup of the ${plural(rows.length, "repository", "repositories")} your agents merge into`, `Of these: ${parts.join("; ")}.${unread}`, "agent-setup");
       }
@@ -2354,20 +2365,19 @@ function soloGate(agents, outcomes) {
   const basis = `${plural(solo.known, "merged pull request")} you opened with readable reviews${checksRead ? `, ${ck.known} with a readable check result` : ""}`;
   const setupOf = (repo) => agents.setup?.rows.find((r) => r.repo === repo) || null;
   const noCheck = ck.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no check on the last commit${setupOf(repo)?.requiredCheck === "none" ? ", none required on the default branch" : ""}`, repo));
-  // Branch protection requires a check there, and agent merges still went in without a passing one.
-  const bypassed = (agents.setup?.rows || []).filter((r) => r.requiredCheck === "protection" && r.unpassed > 0);
-  const bypassTargets = bypassed.map((r) => ref(`${r.repo}: a check is required by branch protection, yet ${plural(r.unpassed, "agent merge")} went in without a passing one`, r.repo));
-  const failing = ck.failedList.slice(0, SUGGEST_TARGETS).map((r) => ref(`${prLabel(r)}: merged with a failing check on the last commit`, r.repo, r.number));
+  const checkGaps = (agents.setup?.rows || []).filter((r) => r.requiredCheck === "protection" && r.unpassed > 0);
+  const gapTargets = checkGaps.map((r) => ref(`${r.repo}: a check is required today, ${plural(r.unpassed, "agent merge")} without a passing result now`, r.repo));
+  const failing = ck.failedList.slice(0, SUGGEST_TARGETS).map((r) => ref(`${prLabel(r)}: last commit shows a failing check`, r.repo, r.number));
   const noAi = ai.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no AI review`, repo));
   const tone = backed ? "warn" : "info";
   // Checks were read and too few merges passed them: the check comes first, the AI reviewer second.
   if (checksRead && !checksCovered) {
     return {
       tone, basis, seen, title: "Put a required check in front of every merge",
-      targets: [...bypassTargets, ...noCheck.filter((t) => !bypassed.some((r) => r.repo === t.repo)), ...failing].slice(0, SUGGEST_TARGETS),
-      why: [RULESET_CHECK, ...(bypassed.length ? [PROTECTION_BYPASS] : []), ...(agents.operator ? [AGENT_NEEDS_CHECK] : [])],
+      targets: [...gapTargets, ...noCheck.filter((t) => !checkGaps.some((r) => r.repo === t.repo)), ...failing].slice(0, SUGGEST_TARGETS),
+      why: [RULESET_CHECK, ...(checkGaps.length ? [PROTECTION_BYPASS] : []), ...(agents.operator ? [AGENT_NEEDS_CHECK] : [])],
       act: [
-        ...(bypassed.length ? [[`In ${bypassed.slice(0, 2).map((r) => r.repo).join(" and ")}, open the branch protection rule on the default branch and turn on "Do not allow bypassing the above settings", so the required check holds your own merges too.`]] : []),
+        ...(checkGaps.length ? [[`In ${checkGaps.slice(0, 2).map((r) => r.repo).join(" and ")}, verify the target branch and the required check at merge time. If an unintended bypass is confirmed, review who can bypass the rule.`]] : []),
         ["In the repositories below, run your tests, build, or linter on every pull request, and add a ruleset on the default branch that requires that check to pass before merging."],
         ...(agents.operator ? [["Put the same command in the repository's agent instructions, so an agent runs it and fixes what fails before the pull request reaches you.", "gh-agent-instructions"]] : []),
         ...(aiCovered ? [] : [["For a second reader as well, turn on automatic AI review for the pull requests you open.", "gh-copilot-review"]]),
@@ -2418,8 +2428,8 @@ const SUGGESTION_RULES = [
         size: "Start with the larger ones: split the next large change so each part can be checked on its own.",
         review: "Start with the merges nobody reviewed: put a required status check in front of them and read the whole diff before merging.",
         "ai-review": "Start with the merges no AI reviewer read: turn on automatic AI review for every pull request you open, so the next one gets a second reader before you merge.",
-        "ai-threads": "Start with the merges that went in with an AI review thread still open: answer each thread before you merge, with a change or a reply.",
-        checks: "Start with the merges that went in without a passing check: require your tests on the default branch, so the next one cannot merge until they pass.",
+        "ai-threads": "Start with merges that still have an open AI review thread. Check when it opened and whether a change addressed it.",
+        checks: "Start with the merges that now show no passing check: require your tests on the default branch, so the next one cannot merge until they pass.",
         speed: "Start with the quick merges: let the checks finish and reopen the diff once before merging.",
         late: "Start with the late-night merges: open them as drafts and merge the next day.",
       };
@@ -2602,29 +2612,31 @@ const SUGGESTION_RULES = [
   },
   {
     id: "work-agent-queue", area: "Agents", source: "Pull requests you opened", patterns: ["agent-queue"],
-    title: "Clear the agent pull requests that are ready before starting more",
-    // Open agent pull requests sorted by what the checks on their last commit say they wait on.
+    title: "Review open agent pull requests with completed checks",
     check: ({ agents }) => {
       if (!agents) return { unavailable: "The search for pull requests you opened did not load." };
       const q = agents.queue;
       if (!q?.open) return null;
       if (q.unknown.length === q.open) return { unavailable: "Check results could not be read on your open agent pull requests, so what each one waits on is unknown." };
-      if (q.ready.length + q.failing.length < AGENT_QUEUE_MIN) return null;
-      const row = (r, what) => ref(`${prLabel(r)} (${r.agent}): ${what}, open ${plural(Math.floor(r.days), "day")}`, r.repo, r.number);
-      const rest = [q.running.length && `${q.running.length} still running checks`, q.draft.length && `${plural(q.draft.length, "draft")}`,
-        q.unchecked.length && `${q.unchecked.length} with no check to wait for`, q.unknown.length && `${q.unknown.length} whose checks could not be read`].filter(Boolean);
+      if (q.passed.length + q.failing.length < AGENT_QUEUE_MIN) return null;
+      const row = (r, what) => {
+        const v = r.review;
+        const notes = [what, v.incomplete ? "review history incomplete" : v.request && "changes requested",
+          v.openThreads && plural(v.openThreads, "open AI thread"), v.afterReview && "commit after review"].filter(Boolean);
+        return ref(`${prLabel(r)} (${r.agent}): ${notes.join(", ")}, open ${plural(Math.floor(r.days), "day")}`, r.repo, r.number);
+      };
       return {
         tone: "info",
-        title: q.ready.length ? undefined : "Send failing agent pull requests back with the failing check",
+        title: q.passed.length ? undefined : "Send failing agent pull requests back with the failing check",
         basis: `${plural(q.open, "open agent pull request")} you opened`,
-        targets: [...q.ready.map((r) => row(r, "checks passed")), ...q.failing.map((r) => row(r, "failing check"))].slice(0, SUGGEST_TARGETS),
-        seen: `Of your ${plural(q.open, "open agent pull request")}, ${q.ready.length} passed the checks on ${q.ready.length === 1 ? "its" : "their"} last commit and ${q.ready.length === 1 ? "is not a draft, so it waits" : "are not drafts, so they wait"} on you, and ${q.failing.length} ${q.failing.length === 1 ? "has a failing check and waits" : "have a failing check and wait"} on the agent.${rest.length ? ` The rest: ${rest.join(", ")}.` : ""}`,
+        targets: [...q.passed.map((r) => row(r, "checks passed")), ...q.failing.map((r) => row(r, "failing check"))].slice(0, SUGGEST_TARGETS),
+        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed. Review status and mergeability need a separate check on GitHub.`,
         why: [
           ["DORA's guidance for teams says that spreading people across several tasks makes tasks take longer to finish, and that its research shows limits on work in process help improve software delivery performance.", "dora-wip"],
-          ...(q.ready.length ? [["Auto-merge merges a pull request automatically after all required reviews and status checks pass. It must be enabled for the repository first, and on GitHub Free it is available in public repositories.", "gh-auto-merge"]] : []),
+          ...(q.passed.length ? [["Auto-merge merges a pull request automatically after all required reviews and status checks pass. It must be enabled for the repository first, and on GitHub Free it is available in public repositories.", "gh-auto-merge"]] : []),
         ],
         act: [
-          ...(q.ready.length ? [["Before you start another agent, read the ones that passed and merge them, or close the ones you would not merge as they are."]] : []),
+          ...(q.passed.length ? [["Read requested changes and open review threads first. Compare any newer commits with the reviewed diff, then check the merge requirements on GitHub."]] : []),
           ...(q.failing.length ? [["Give each failing one back to its agent with the name of the failing check, or close it and rerun the task from the current default branch."]] : []),
         ],
       };
@@ -2688,8 +2700,8 @@ const SUGGESTION_RULES = [
       return {
         tone: backed ? "warn" : "info", confirmed: backed,
         basis: `${plural(th.merges, "merged pull request")} you opened with an AI review thread`,
-        targets: th.openList.map((r) => ref(`${prLabel(r)}${r.agent ? ` (${r.agent})` : ""}: merged with ${r.open} of ${plural(r.n, "AI review thread")} open`, r.repo, r.number)),
-        seen: `${th.open} of ${plural(th.n, "AI review thread")} on your merges are still open: no change at that line and not resolved. ${th.withOpen} of ${plural(th.merges, "merge")} went in with at least one.${reworkNote(outcomes, "ai-threads")}`,
+        targets: th.openList.map((r) => ref(`${prLabel(r)}${r.agent ? ` (${r.agent})` : ""}: ${r.open} of ${plural(r.n, "AI review thread")} open now`, r.repo, r.number)),
+        seen: `${th.open} of ${plural(th.n, "AI review thread")} on your merges are still open: no change at that line and not resolved. ${th.withOpen} of ${plural(th.merges, "merge")} have at least one open now.${reworkNote(outcomes, "ai-threads")}`,
         why: [["GitHub's docs say a protected branch can require conversation resolution before merging, so all comments on the pull request must be resolved first.", "gh-conversation-resolution"]],
         act: [
           ["Before you merge, answer each open AI review thread: change the code, or reply with why not and resolve it. For an agent pull request, hand the open threads back to the agent as its next task."],
@@ -2716,7 +2728,7 @@ const SUGGESTION_RULES = [
         tone: "info",
         basis: `${plural(read.length, "repository", "repositories")} with ${AGENT_MIN_MERGES} or more agent merges whose root files could be read`,
         targets: bare.slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.repo}: ${plural(r.merges, "agent merge")}, no agent instructions at the root`, r.repo)),
-        seen: `${bare.length === 1 ? `${bare[0].repo} has` : `${bare.length} repositories have`} ${plural(sum("merges"), "agent merge")} and no AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, or .cursor/rules at the root of the default branch.${checkedN >= CHECK_MIN ? ` Of the ${plural(checkedN, "merge")} there with a readable check result, ${sum("unpassed")} went in without a passing check on the last commit.` : ""}`,
+        seen: `${bare.length === 1 ? `${bare[0].repo} has` : `${bare.length} repositories have`} ${plural(sum("merges"), "agent merge")} and no AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, or .cursor/rules at the root of the default branch.${checkedN >= CHECK_MIN ? ` Of the ${plural(checkedN, "merge")} there with a readable check result, ${sum("unpassed")} now show no passing check on the last commit.` : ""}`,
         why: [
           ["Claude Code's guide says that when a repository already has a test, a build, or a linter, the single most useful line in its CLAUDE.md is the command that runs it.", "claude-code-practices"],
           ["GitHub's Copilot docs say you can create one or more AGENTS.md files in a repository, and that while Copilot works, the nearest one in the directory tree takes precedence.", "gh-agent-instructions"],
@@ -3186,7 +3198,7 @@ const SUGGESTION_METRICS = {
     : r && r.merged >= SUGGEST_MIN_MERGES && { label: "Merges with no review from another person", value: r.noHuman / r.merged, unit: "share" }),
   "review-agent-branches": ({ prPatterns: p }) => p && p.agent.count >= SUGGEST_MIN_MERGES && { label: "Agent merges with no recorded review", value: p.agent.unreviewed / p.agent.count, unit: "share" },
   "brief-agents": ({ agents: a }) => a && a.total.merged + a.total.closed >= AGENT_MIN_FINISHED && { label: "Agent pull requests closed without merging", value: a.total.closed / (a.total.merged + a.total.closed), unit: "share" },
-  "work-agent-queue": ({ agents: a }) => a?.queue && a.queue.open > a.queue.unknown.length && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.ready.length + a.queue.failing.length, unit: "count" },
+  "work-agent-queue": ({ agents: a }) => a?.queue && a.queue.open > a.queue.unknown.length && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.passed.length + a.queue.failing.length, unit: "count" },
   "settle-ai-threads": ({ agents: a }) => a?.threads?.n >= THREAD_MIN && { label: "AI review threads left open", value: a.threads.open / a.threads.n, unit: "share" },
   "write-agent-instructions": ({ agents: a }) => a?.setup && a.setup.rows.some((r) => r.merges >= AGENT_MIN_MERGES && Array.isArray(r.instructions)) && { label: "Repositories with agent merges and no agent instructions", value: a.setup.rows.filter((r) => r.merges >= AGENT_MIN_MERGES && r.instructions?.length === 0).length, unit: "count" },
   "auto-merge-agent-work": ({ agents: a }) => a?.wait && { label: "Median wait after an agent's last commit", value: a.wait.medianHours, unit: "hours" },
@@ -3510,13 +3522,11 @@ function summarizeWaiting({ requests, conversations, prInfo, login, now } = {}) 
   let unsure = 0;
   for (const pr of Object.values(prInfo || {})) {
     if (!pr?.title || pr.state !== "OPEN" || String(pr.author || "").toLowerCase() !== me || !Array.isArray(pr.reviewList)) continue;
-    const verdicts = pr.reviewList.filter((r) => !r.bot && r.login && r.login.toLowerCase() !== me && validTime(r.at) &&
-      (r.state === "approved" || r.state === "changes_requested")).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-    if (verdicts[0]?.state !== "changes_requested") continue;
-    // Only the first 10 reviews are read, so a later approval could be missing.
-    if (pr.reviews > pr.reviewList.length) { unsure += 1; continue; }
-    changes.push({ repo: pr.repo, number: pr.number, title: pr.title, author: verdicts[0].login, at: verdicts[0].at,
-      hours: Math.max(0, (nowTime - Date.parse(verdicts[0].at)) / 36e5) });
+    const { request, incomplete } = reviewEvidence(pr, me);
+    if (!request) continue;
+    if (incomplete) { unsure += 1; continue; }
+    changes.push({ repo: pr.repo, number: pr.number, title: pr.title, author: request.login, at: request.at,
+      hours: Math.max(0, (nowTime - Date.parse(request.at)) / 36e5) });
   }
   changes.sort((a, b) => b.hours - a.hours);
   const reviews = requests ? requests.items : null;
