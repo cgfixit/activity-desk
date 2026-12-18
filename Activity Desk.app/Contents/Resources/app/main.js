@@ -359,7 +359,7 @@ function repoHistory(account, repo) {
 }
 
 // Snapshot keys and the largest value each may take. Rates and shares are between 0 and 1.
-const SNAPSHOT_LIMITS = { merged: 100000, medianMergeHours: HISTORY_DAYS * 24, reworkRate: 1, averageOpen: 10000, waitingShare: 1 };
+const SNAPSHOT_LIMITS = { merged: 100000, medianMergeHours: HISTORY_DAYS * 24, reworkRate: 1, namedFixRate: 1, averageOpen: 10000, waitingShare: 1 };
 const SNAPSHOT_WEEKS = 60;
 
 // The Monday that starts the current week, in UTC.

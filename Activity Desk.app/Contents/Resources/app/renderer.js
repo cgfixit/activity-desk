@@ -1731,13 +1731,13 @@ const PIPELINE_LEAKS = { closed: "merged", checks: "checked", fixes: "held" };
 const LEAK_TEXT = {
   closed: "the most is lost before the merge: agent pull requests closed without merging",
   checks: "the weakest step is the check: agent merges without a passing one",
-  fixes: "the most is lost after the merge: agent merges followed by a fix",
+  fixes: "the most is lost after the merge: agent merges named in fix titles",
   wait: "the slowest step is the wait for you after the agent's last commit",
 };
 const LEAK_ONE = {
   closed: "agent pull requests closed without merging",
   checks: "agent merges without a passing check",
-  fixes: "agent merges followed by a fix",
+  fixes: "agent merges named in fix titles",
   wait: "the wait for you after the agent's last commit",
 };
 function agentCard(a, chance) {
@@ -1753,7 +1753,7 @@ function agentCard(a, chance) {
   const fixes = (r) => (r.followed == null || !r.settled ? "—" : `${fmt(r.followed)} / ${fmt(r.settled)}`);
   const rows = [...a.agents, ...(a.own.opened ? [a.own] : [])];
   const table = `<table class="compare"><caption class="note">Pull requests you opened, by the agent that wrote them</caption>
-      <thead><tr><th scope="col">Opened by</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Median lines</th><th scope="col">No commit after opening</th><th scope="col">Checks passed</th><th scope="col">Followed by a fix</th><th scope="col">AI-reviewed</th></tr></thead>
+      <thead><tr><th scope="col">Opened by</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Open</th><th scope="col">Median to merge</th><th scope="col">Median lines</th><th scope="col">No commit after opening</th><th scope="col">Checks passed</th><th scope="col">Named by a fix title</th><th scope="col">AI-reviewed</th></tr></thead>
       <tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.name)}</th><td>${fmt(r.opened)}</td><td>${fmt(r.merged)}</td><td>${fmt(r.closed)}</td><td>${fmt(r.open)}</td><td>${r.merged ? esc(hoursLabel(r.medianHours)) : "—"}</td><td>${r.medianLines == null ? "—" : fmt(Math.round(r.medianLines))}</td><td>${frac(r.asOpened, r.commitsKnown)}</td><td>${frac(r.checksPassed, r.checksKnown)}</td><td>${fixes(r)}</td><td>${frac(r.aiReviewed, r.aiKnown)}</td></tr>`).join("")}</tbody></table>`;
 
   // The pipeline: each step with its own count, and the one furthest past its line marked.
@@ -1762,7 +1762,7 @@ function agentCard(a, chance) {
   const pipeline = t.opened && stages.length ? `
     <ul class="bars pipeline" aria-label="Agent pipeline">${stages.map((st) => `<li class="bar${PIPELINE_LEAKS[leak] === st.key ? " leak" : ""}"><span class="name">${esc(st.label)}</span><span class="track" aria-hidden="true"><span class="fill" style="width:${(st.n / st.of * 100).toFixed(1)}%"></span></span><span class="num">${fmt(st.n)} / ${fmt(st.of)}</span></li>`).join("")}</ul>
     <p class="note">${a.operator ? (leak ? (a.pipeline.judged.length >= 2 ? `Of the steps Activity Desk can measure for your agents, <strong>${esc(LEAK_TEXT[leak])}</strong>.`
-      : `Only one step had enough to judge here, and it is past its line: <strong>${esc(LEAK_ONE[leak])}</strong>.`) : a.pipeline.judged.length >= 2 ? "No step is past its line: 30% closed unmerged, half without a passing check, 20% followed by a fix, or a day's median wait for you." : "Too few agent pull requests for a step to be judged.") : `The steps are judged once ${fmt(I.AGENT_MIN_MERGES)} agent pull requests have merged.`} Each step counts the agent pull requests that have what it needs: a finished state, a last-commit time, a readable check result, or three days since the merge.</p>` : "";
+      : `Only one step had enough to judge here, and it is past its line: <strong>${esc(LEAK_ONE[leak])}</strong>.`) : a.pipeline.judged.length >= 2 ? "No step is past its line: 30% closed unmerged, half without a passing check, 20% named by a fix title, or a day's median wait for you." : "Too few agent pull requests for a step to be judged.") : `The steps are judged once ${fmt(I.AGENT_MIN_MERGES)} agent pull requests have merged.`} Each step counts the agent pull requests that have what it needs: a finished state, a last-commit time, a readable check result, or three days since the merge.</p>` : "";
 
   const notes = [];
   const q = a.queue;
@@ -1796,7 +1796,7 @@ function agentCard(a, chance) {
   }
   if (a.versus) {
     const v = a.versus;
-    notes.push(`Follow-up fixes, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${v.p == null ? "too few merges or fixes for a chance check" : `${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time)`}.`);
+    notes.push(`Merges named by fix titles, ${esc(v.a.name)} against ${esc(v.b.name)}: ${fmt(v.a.followed)} / ${fmt(v.a.n)} against ${fmt(v.b.followed)} / ${fmt(v.b.n)}, ${v.p == null ? "too few merges or fixes for a chance check" : `${beyond(chance, "agent-versus", v.p) ? "beyond chance" : "within chance"} (regroupings match it ${oftenPct(v.p)} of the time)`}.`);
   }
   const hints = a.prefixHints.map((h) => `<strong>${fmt(h.count)}</strong> of your pull requests came from <code>${esc(h.prefix)}</code> branches, a prefix Activity Desk does not know. If an agent opens them, add it under Data &amp; access, Agent branch prefixes.`);
   const own = (state.agentPrefixes?.list || []).map(([prefix, name]) => `<code>${esc(prefix)}</code> for ${esc(name)}`);
@@ -1911,14 +1911,15 @@ function reworkCard(o, budget) {
   if (!r.merged) return `<p class="note">You merged no pull requests in the last ${AUTHORED_DAYS} days that this token can read.</p>`;
   const ratio = (x) => `${fmt(x.followed)} / ${fmt(x.n)}`;
   const chance = (g) => (g.p == null ? "—" : `${(budget ? beyond(budget, `rework:${g.key}`, g.p) : g.clear) ? "Beyond chance" : "Within chance"} (${oftenPct(g.p)})`);
-  const table = r.groups.length ? `<table class="compare"><caption class="note">Settled merges followed by a fix, by group</caption>
-      <thead><tr><th scope="col">Group</th><th scope="col">Followed</th><th scope="col">Against</th><th scope="col">Followed</th><th scope="col">Random regroupings match</th></tr></thead>
+  const table = r.groups.length ? `<table class="compare"><caption class="note">Settled merges named by fix titles, by group</caption>
+      <thead><tr><th scope="col">Group</th><th scope="col">Named</th><th scope="col">Against</th><th scope="col">Named</th><th scope="col">Random regroupings match</th></tr></thead>
       <tbody>${r.groups.map((g) => `<tr><th scope="row">${esc(g.a.label)}</th><td>${ratio(g.a)}</td><td>${esc(g.b.label)}</td><td>${ratio(g.b)}</td><td>${esc(chance(g))}</td></tr>`).join("")}</tbody></table>` : "";
   return `
-    ${stats([["Followed by a fix", r.settled ? `${fmt(r.followed)} / ${fmt(r.settled)}` : "—"], ["Median until the fix", r.followed ? hoursLabel(r.medianHours) : "—"], ["Fixes naming the merge", r.followed ? `${fmt(r.named)} / ${fmt(r.followed)}` : "—"]])}
+    ${stats([["Named by a fix title", r.settled ? `${fmt(r.followed)} / ${fmt(r.settled)}` : "—"], ["Median until named", r.followed ? hoursLabel(r.medianHours) : "—"], ["Unassigned titles", fmt(r.unassigned.length)]])}
+    ${r.unassigned.length ? `<p class="note">Check the diffs for ${r.unassigned.slice(0, 3).map((f) => `${openLink(f.repo, f.number)} (${fmt(f.candidates)} earlier ${f.candidates === 1 ? "merge" : "merges"})`).join(", ")}. These titles have no single matching reference and do not count against any merge.</p>` : ""}
     ${table}
-    <p class="note">A settled merge is one you opened that merged at least ${I.REWORK_HOURS / 24} days ago${r.merged > r.settled ? `; ${fmt(r.merged - r.settled)} newer ${r.merged - r.settled === 1 ? "one is" : "ones are"} left out` : ""}. It counts as followed when a loaded pull request in the same repository, titled as a fix or revert, opened within ${I.REWORK_HOURS / 24} days of it. A follow-up that names a merge by number or quoted title counts against that merge, any other against the nearest merge before it. Titles are a proxy, and fixes opened by people whose pull requests did not load are missed.
-      ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges and two merges were followed."}</p>`;
+    <p class="note">Settled merges are at least ${I.REWORK_HOURS / 24} days old. A fix or revert title must identify one earlier merge by number or exact quoted title in the same repository within ${I.REWORK_HOURS} hours. Timing alone never assigns a fix. Missing pull requests and unmentioned fixes can change the count. A title cannot prove a regression.
+      ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges and two merges were named."}</p>`;
 }
 
 // How much the user keeps open at once, and how open pull requests compare with their own merges.

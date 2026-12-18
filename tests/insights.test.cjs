@@ -467,12 +467,53 @@ function outcomeRow(number, openedH, life, lines, extra = {}) {
 }
 const outcomeNow = new Date(Date.parse("2026-03-01T12:00:00Z") + 1000 * 36e5).toISOString();
 
+test("a fix title needs one unambiguous reference, even when only one earlier merge loaded", () => {
+  const earlier = outcomeRow(1, 0, 2, 10);
+  const later = outcomeRow(2, 2, 1, 20);
+  function read(title, rows = [earlier, later], at = 5) {
+    const fix = outcomeRow(3, at, null, 5, { fields: { title } });
+    return insights.summarizeOutcomes(Object.fromEntries([...rows, fix]), "me", outcomeNow).rework;
+  }
+  const unnamed = read("Fix parsing", [earlier]);
+  assert.equal(unnamed.followed, 0);
+  assert.equal(unnamed.unassigned[0].candidates, 1);
+  for (const title of ["Fix parsing", "Fix #99", "Fix #1 and #2", "Fix #1 and #99", "Fix other/app#1", 'Revert "Unknown"', 'Fix #2 "Change 1"']) {
+    const r = read(title);
+    assert.equal(r.followed, 0, title);
+    assert.deepEqual(r.unassigned.map((f) => [f.number, f.candidates]), [[3, 2]]);
+  }
+  assert.equal(read("Fix #1", [earlier, later], 75).followed, 0, "an expired reference cannot transfer to #2");
+  assert.equal(read("Fix #1", [earlier, later], 74).followed, 1, "the 72-hour boundary counts");
+  for (const title of ["[UI] Fix #1", "fix(core): me/app#1", 'Revert "Change 1"']) {
+    assert.deepEqual(read(title).examples.map((x) => [x.number, x.by]), [[1, 3]], title);
+  }
+  const duplicate = outcomeRow(2, 2, 1, 20, { fields: { title: "Change 1" } });
+  assert.equal(read('Revert "Change 1"', [earlier, duplicate]).followed, 0);
+  assert.equal(read("Fix #1", [earlier], 2).followed, 0, "a simultaneous opening is not later");
+});
+
+test("timing-only fixes cannot score an agent, praise a clean record or change a saved trial", () => {
+  const rows = Array.from({ length: 8 }, (_, i) => outcomeRow(i + 1, i, 1, 20, { fields: { headRef: "codex/a" } }));
+  rows.push(outcomeRow(9, 10, null, 10, { fields: { title: "Fix parsing" } }));
+  const info = Object.fromEntries(rows);
+  const outcomes = insights.summarizeOutcomes(info, "me", outcomeNow);
+  const agents = insights.summarizeAgentOps(info, "me", outcomeNow, outcomes);
+  assert.equal(agents.total.followed, 0);
+  assert.equal(outcomes.rework.unassigned.length, 1);
+  assert.ok(!insights.deriveObservations({ outcomes }).some((o) => o.tone === "good" && /fix/.test(o.title)));
+  const current = insights.snapshotOf(outcomes);
+  assert.equal(current.namedFixRate, 0);
+  const weeks = insights.summarizeSnapshots({ "2026-03-02": { reworkRate: 0.5, merged: 5 } }, current, "2026-03-09");
+  assert.equal(insights.trialSeries("trace-follow-up-fixes", "2026-03-03", weeks), null);
+  assert.equal(weeks.rows.find((r) => r.key === "merged").points.length, 2);
+});
+
 test("counts follow-up fixes, the user's own merge baseline, and what slow pull requests did", () => {
   const rows = [];
   // Eight large agent merges, each followed six hours later by a small fix, then eight small reviewed ones.
   for (let i = 0; i < 8; i += 1) {
     rows.push(outcomeRow(1 + i * 2, i * 48, 2, 800 + i, { fields: { headRef: "claude/big" } }));
-    rows.push(outcomeRow(2 + i * 2, i * 48 + 8, 1, 10 + i, { fields: { title: i === 0 ? 'Revert "Change 1"' : i === 1 ? "Fix #3 crash" : "fix: follow-up" } }));
+    rows.push(outcomeRow(2 + i * 2, i * 48 + 8, 1, 10 + i, { fields: { title: i === 0 ? 'Revert "Change 1"' : i === 1 ? "Fix #3 crash" : `fix: follow-up for #${1 + i * 2}` } }));
   }
   for (let i = 0; i < 8; i += 1) rows.push(outcomeRow(17 + i, 400 + i * 24, 1, 40 + i, { fields: { reviews: 1 } }));
   rows.push(outcomeRow(25, 700, 100, 300), outcomeRow(26, 701, 110, 310), outcomeRow(27, 702, 120, 320));
@@ -483,8 +524,8 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
   const o = insights.summarizeOutcomes(prInfo, "me", outcomeNow);
   const group = (key) => o.rework.groups.find((g) => g.key === key);
 
-  assert.deepEqual([o.authored, o.merged, o.rework.settled, o.rework.followed, o.rework.named], [32, 28, 27, 8, 2]);
-  assert.deepEqual(o.rework.examples[0], { repo: "me/app", number: 15, lines: 807, agent: true, by: 16, hours: 6, named: false });
+  assert.deepEqual([o.authored, o.merged, o.rework.settled, o.rework.followed, o.rework.unassigned.length], [32, 28, 27, 8, 0]);
+  assert.deepEqual(o.rework.examples[0], { repo: "me/app", number: 15, lines: 807, agent: true, by: 16, hours: 6 });
   assert.deepEqual([group("agent").a, group("agent").b], [{ label: "Agent pull requests", n: 8, followed: 8 }, { label: "Other pull requests", n: 19, followed: 0 }]);
   assert.deepEqual([group("size").a.followed, group("size").a.n, group("size").b.followed], [8, 13, 0]);
   // Several comparisons share the 5% bar. The hour-of-day group depends on the local time zone, so its presence is not pinned.
@@ -519,7 +560,7 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
     ["warn", true, "trace-follow-up-fixes"], ["warn", true, "settle-stale-prs"], ["warn", false, "review-before-merge"], ["info", true, "smaller-prs"],
   ]);
   const trace = s.items[0];
-  assert.deepEqual(trace.patterns, [{ id: "fixes-follow-merges", title: "8 of your 27 settled merges were followed by a fix within 3 days" }]);
+  assert.deepEqual(trace.patterns, [{ id: "fixes-follow-merges", title: "Fix titles named 8 of your 27 settled merges within 3 days" }]);
   assert.deepEqual(trace.reading, ["dora-metrics"]);
   assert.equal(trace.targets[0].text, "me/app #15 (807 lines, agent): #16 followed after 6.0 h");
   assert.match(trace.act[1][0], /^Start with agent pull requests/);
