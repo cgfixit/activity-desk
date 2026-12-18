@@ -90,7 +90,7 @@ test("the web bridge has the preload bridge's methods and refuses token work", a
   assert.ok(names.length > 10);
   assert.deepEqual(Object.keys(desk).sort(), names);
   assert.ok(Object.isFrozen(desk));
-  for (const name of ["signIn", "removeToken", "openTokenPage", "notes", "cards", "history", "eventArchive", "saveNote"]) {
+  for (const name of ["signIn", "removeToken", "openTokenPage", "notes", "cards", "setReviewFeedback", "history", "eventArchive", "saveNote"]) {
     assert.equal((await desk[name]("x")).ok, false, name);
   }
   assert.equal((await desk.github("profile", undefined, "classic")).status, 400);

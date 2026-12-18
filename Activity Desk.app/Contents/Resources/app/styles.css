@@ -420,6 +420,19 @@ input[type="search"] { width: 180px; }
 .weekly-grid .sample-method { margin-top: 5px; }
 .weekly-grid ul { max-height: 180px; overflow: auto; list-style: none; padding: 0; margin: 6px 0 0; }
 .weekly-grid .open-link { font-size: inherit; }
+.weekly-feedback { margin: 16px 0 0; padding: 0; min-width: 0; border: 0; }
+.weekly-feedback legend { padding: 0; font-size: 14px; font-weight: 600; }
+.weekly-feedback .answer-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 12px; }
+.weekly-feedback .btn { padding: 0 10px; }
+.weekly-feedback .btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.weekly-feedback label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.weekly-feedback .feedback-error, .feedback-error { color: var(--bad); }
+.weekly-feedback .prior-results { color: var(--text); margin-top: 8px; }
+#review-responses details { font-size: 13px; margin-top: 8px; }
+#review-responses ul { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; }
+#review-responses li { border-top: 1px solid var(--line); padding: 12px 0; overflow-wrap: anywhere; }
+#review-responses p { margin: 4px 0; }
+#review-responses summary { cursor: pointer; }
 @media (max-width: 900px) { .weekly-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Overview: what waits on you */

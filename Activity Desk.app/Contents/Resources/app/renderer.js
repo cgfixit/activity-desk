@@ -58,6 +58,9 @@ const initialState = {
   cards: {},
   suggestScope: "",
   reviewWeek: "",
+  feedback: [],
+  feedbackPending: "",
+  feedbackError: null,
   repoSample: null,
   repoPending: "",
   repoError: "",
@@ -767,6 +770,10 @@ async function refreshPublic() {
       if (mine.partial) parts.push("Public search results were incomplete or contained unusable records. Some pull requests may be missing.");
       if (parts.length) errors.authored = parts.join(" ");
     }
+    if (account.user?.id !== user.id) {
+      account.feedback = [];
+      account.feedbackError = null;
+    }
     const count = (n) => (Number.isFinite(n) ? { totalCount: n } : null);
     Object.assign(account, {
       prInfo: mine ? mine.info : {},
@@ -852,12 +859,14 @@ async function refresh() {
     // Suggestion card states belong to the signed-in account; a failed read shows every card.
     const cardRead = cardStates.value;
     account.cards = cardRead?.ok ? cardRead.cards : {};
+    account.feedback = cardRead?.ok ? cardRead.feedback : null;
+    account.feedbackError = null;
     // Read last so the budget reflects this refresh. GitHub does not count this call against the limit.
     const rate = await api(account, "rateLimit").catch(() => null);
     if (account !== state) return;
 
     const errors = {};
-    if (cardRead && !cardRead.ok) errors.cards = cardRead.error;
+    if (!cardRead?.ok) errors.cards = cardRead?.error || "Saved suggestions and feedback did not load.";
     else if (cardRead?.note) errors.cards = cardRead.note;
     if (feed.issue) errors.events = feed.issue;
     // What saved events added is information, not a problem with the feed, so it is kept apart.
@@ -2490,6 +2499,81 @@ function investigate({ merged, batches, grouped }) {
     <details class="sample-method"><summary>Inspect grouped PRs · UTC</summary><ul>${rows.join("")}</ul></details>`;
 }
 
+function responseFor(sample, review) {
+  const identity = { week: review.week, experiment: review.experiment, source: sample.source, repo: sample.repo.toLowerCase() };
+  const key = I.reviewKey(identity);
+  return state.feedback.find((row) => I.reviewKey(row) === key) || { ...identity, rating: null, changed: null };
+}
+
+function previousResults(item) {
+  const prior = state.feedback.filter((row) => row.week < item.week && row.source === item.source && row.repo === item.repo && row.experiment === item.experiment);
+  if (!prior.length) return "";
+  const measured = prior.filter((row) => row.changed !== null);
+  const decisions = measured.reduce((sum, row) => sum + row.changed, 0);
+  const ratings = Object.entries(I.REVIEW_RATINGS).map(([value, label]) => {
+    const count = prior.filter((row) => row.rating === value).length;
+    return count ? `${label} × ${count}` : "";
+  }).filter(Boolean);
+  if (measured.length) ratings.push(`You reported a changed decision in ${fmt(decisions)} of ${fmt(measured.length * 3)} tries`);
+  return `<p class="note prior-results">Earlier responses to this experiment in this view · ${esc(ratings.join(" · "))}</p>`;
+}
+
+function feedbackPanel(sample, r) {
+  if (!state.feedback) return '<p class="note">Feedback is unavailable. Refresh to reopen your saved responses.</p>';
+  const item = responseFor(sample, r);
+  const key = I.reviewKey(item);
+  const pending = state.feedbackPending === key;
+  const error = state.feedbackError?.key === key ? state.feedbackError.message : "";
+  const buttons = Object.entries(I.REVIEW_RATINGS).map(([value, label]) =>
+    `<button class="btn" type="button" id="review-${value}" data-rating="${value}" aria-pressed="${item.rating === value}">${esc(label)}</button>`);
+  const outcomes = [0, 1, 2, 3].map((n) => `<option value="${n}"${n === item.changed ? " selected" : ""}>${n} of 3</option>`);
+  const where = state.public ? "Temporary for this visit. Reloading or signing out clears it." : "Encrypted on this Mac. Manage responses in Data & access.";
+  return `<fieldset class="weekly-feedback"${state.feedbackPending ? " disabled" : ""}>
+    <legend>Was this useful?</legend>
+    <div class="answer-row">${buttons.join("")}
+      ${I.hasResponse(item) ? '<button class="link" type="button" data-rating="">Clear response</button>' : ""}
+    </div>
+    <label>After three tries, how often did you change a decision?
+      <select id="review-result"><option value="">No result yet</option>${outcomes.join("")}</select>
+    </label>
+    <p role="status" class="note${error ? " feedback-error" : ""}">${esc(error || (pending ? "Saving…" : where))}</p>
+    ${previousResults(item)}
+  </fieldset>`;
+}
+
+async function saveResponse(item, focus) {
+  const account = state;
+  if (account.feedbackPending || !account.feedback || account.busy) return;
+  const key = I.reviewKey(item);
+  const user = account.user.id;
+  account.feedbackPending = key;
+  account.feedbackError = null;
+  let result;
+  if (account.public) result = { ok: true, feedback: I.updateFeedback(account.feedback, item) };
+  else {
+    renderSuggestions(computed());
+    try {
+      result = await window.desk.setReviewFeedback(item);
+    } catch {
+      result = { ok: false, error: "Could not save feedback. Try again." };
+    }
+  }
+  if (account !== state || user !== state.user?.id) return;
+  account.feedbackPending = "";
+  if (result.ok) account.feedback = result.feedback;
+  else account.feedbackError = { key, message: result.error };
+  renderSuggestions(computed());
+  const history = $("review-responses");
+  if (history) history.innerHTML = responseList();
+  if (focus) $(focus)?.focus({ preventScroll: true });
+}
+
+function rateReview(patch, focus) {
+  const sample = suggestionSample(computed());
+  const review = reviewFor(sample);
+  if (review && state.feedback) return saveResponse({ ...responseFor(sample, review), ...patch }, focus);
+}
+
 function weeklyPanel(sample) {
   const r = reviewFor(sample);
   if (!r) return '<section class="card"><h3>Weekly retrospective</h3><p class="note">The authored search is unavailable. Refresh or search a repository to review a week.</p></section>';
@@ -2508,6 +2592,7 @@ function weeklyPanel(sample) {
       <div><h4>Investigate</h4>${investigate(r.context)}</div>
       <div class="experiment"><h4>Try next week</h4>${esc(I.REVIEW_EXPERIMENTS[r.experiment])}</div>
     </div>
+    ${feedbackPanel(sample, r)}
   </section>`;
 }
 
@@ -2540,6 +2625,21 @@ function renderSuggestions(c) {
       <ul class="cap">${rows}</ul>
       <p class="note">Suggestions describe patterns in the loaded samples, not their causes. A branch with no pull request here is missing a matching one in the loaded data. Sources open in your browser.</p>
     </details>`;
+}
+
+function responseList() {
+  if (!state.feedback) return '<p class="note">Responses unavailable. Refresh to try again.</p>';
+  const rows = state.feedback.map((item) => {
+    const label = item.source === "account" ? "All repositories" : `${item.repo} · ${item.source === "direct" ? "repository search" : "account filter"}`;
+    const answer = [I.REVIEW_RATINGS[item.rating], item.changed !== null && `${item.changed} of 3 decisions changed`].filter(Boolean);
+    return `<li><strong>${esc(weekLabel(item.week))} · ${esc(label)}</strong>
+      <p>${esc(I.REVIEW_EXPERIMENTS[item.experiment])}</p>${esc(answer.join(" · "))}
+      <button class="link" type="button" data-clear-response="${esc(I.reviewKey(item))}">Clear response</button></li>`;
+  });
+  const note = state.public ? "Responses stay in memory for this visit." : `Up to ${I.REVIEW_LIMIT} responses are kept in the encrypted suggestion file for this account, separately from saved history.`;
+  return `<h3>Weekly feedback</h3><p class="note">${note}</p>
+    ${state.feedbackError ? `<p role="status" class="feedback-error">${esc(state.feedbackError.message)}</p>` : ""}
+    ${rows.length ? `<details id="response-details"><summary>Responses (${fmt(rows.length)})</summary><ul>${rows.join("")}</ul></details>` : '<p class="note">No responses yet.</p>'}`;
 }
 
 function renderMeta(c) {
@@ -2630,6 +2730,7 @@ function renderMeta(c) {
   cards.push(historyCard());
   cards.push(eventsCard());
   cards.push(notesCard());
+  cards.push(`<article class="card" id="review-responses" tabindex="-1">${responseList()}</article>`);
   cards.push(agentPrefixCard());
 
   cards.push(`<article class="card"><h3>This session</h3>
@@ -3502,6 +3603,15 @@ async function historyAction(event) {
 }
 $("meta").addEventListener("click", historyAction);
 $("meta").addEventListener("click", async (event) => {
+  const clear = event.target.closest("[data-clear-response]");
+  if (!clear) return;
+  const item = state.feedback?.find((row) => I.reviewKey(row) === clear.dataset.clearResponse);
+  if (!item) return;
+  await saveResponse({ ...item, changed: null, rating: null }, "review-responses");
+  const details = $("response-details");
+  if (details) details.open = true;
+});
+$("meta").addEventListener("click", async (event) => {
   const button = event.target.closest("[data-events-level]");
   if (!button || state.busy || button.getAttribute("aria-pressed") === "true") return;
   const level = button.dataset.eventsLevel;
@@ -3601,6 +3711,10 @@ $("suggestions").addEventListener("submit", async (event) => {
   await searchRepository(state.suggestScope || $("repository-name").value.trim());
 });
 $("suggestions").addEventListener("change", (event) => {
+  if (event.target.id === "review-result") {
+    rateReview({ changed: event.target.value ? Number(event.target.value) : null }, "review-result");
+    return;
+  }
   if (event.target.id === "review-week") {
     state.reviewWeek = event.target.value;
     renderSuggestions(computed());
@@ -3615,6 +3729,12 @@ $("suggestions").addEventListener("change", (event) => {
   $("suggest-scope")?.focus();
 });
 $("suggestions").addEventListener("click", async (event) => {
+  const answer = event.target.closest("[data-rating]");
+  if (answer) {
+    const rating = answer.dataset.rating;
+    await rateReview(rating ? { rating } : { rating: null, changed: null }, `review-${rating || "correct"}`);
+    return;
+  }
   const card = event.target.closest("[data-card]");
   if (card) {
     await setCardState(card.dataset.card, card.dataset.state, Number(card.dataset.days) || 0);
@@ -3737,6 +3857,8 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   Object.assign(globalThis.DESK_TEST, {
     getState: () => state,
     searchRepository,
+    rateReview,
+    responseList,
     search: (repo) => state.public
       ? loadPublicPullRequests(state, state.user.login, repo)
       : loadPullRequestSearch(state, state.user.login, "authoredPullRequests", repo),

@@ -12,7 +12,8 @@ const TOKEN_PAGES = {
 };
 const API = "https://api.github.com";
 // Suggestions cite sources from this catalogue. The renderer asks for a link by id only.
-const { READING } = require(path.join(__dirname, "insights.js"));
+const { READING, REVIEW_EXPERIMENTS, REVIEW_RATINGS, REVIEW_LIMIT, weekOf, reviewKey, hasResponse, updateFeedback } =
+  require(path.join(__dirname, "insights.js"));
 const archive = require(path.join(__dirname, "archive.js"));
 const READING_HOSTS = new Set(["docs.github.com", "github.com", "google.github.io", "chaoss.community", "doi.org", "dora.dev", "code.claude.com"]);
 
@@ -380,11 +381,7 @@ const SNAPSHOT_LIMITS = { merged: 100000, medianMergeHours: HISTORY_DAYS * 24, r
 const SNAPSHOT_WEEKS = 60;
 
 // The Monday that starts the current week, in UTC.
-function weekStart() {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
-  return d.toISOString().slice(0, 10);
-}
+const weekStart = () => weekOf(new Date().toISOString());
 
 function cleanSnapshot(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -834,8 +831,7 @@ handleAccount("note-delete", withNotes, async ({ key, signal }, id) => {
 
 // ---------- Suggestion card states ----------
 // What the user said about each suggestion card: trying it, snoozed until a date, or dismissed. Kept
-// per account, encrypted like notes, and only after the user acts on a card. Rule ids and dates only,
-// plus the one number a card was measured by when the user acted, so "trying" can show then and now.
+// per account, encrypted like notes. Weekly feedback shares the queue and file, with its own keys and limit.
 const CARDS_FILE = "cards.enc";
 const CARDS_VERSION = 1;
 const CARDS_MAX = 300;
@@ -878,26 +874,29 @@ function cleanCard(c, now = Date.now()) {
   return out;
 }
 
+function cleanFeedback(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 6) return null;
+  const { week, source, repo, experiment, rating, changed } = item;
+  if (typeof week !== "string" || !/^\d{4}-\d\d-\d\d$/.test(week) || weekOf(week) !== week || week >= weekStart()) return null;
+  if (source === "account" ? repo !== "" : !["filtered", "direct"].includes(source) || !validRepo(repo)) return null;
+  if (typeof experiment !== "string" || !Object.hasOwn(REVIEW_EXPERIMENTS, experiment)) return null;
+  if (rating !== null && !(typeof rating === "string" && Object.hasOwn(REVIEW_RATINGS, rating))) return null;
+  if (changed !== null && !(Number.isInteger(changed) && changed >= 0 && changed <= 3)) return null;
+  return { week, source, repo: repo.toLowerCase(), experiment, rating, changed };
+}
+
 async function loadCards() {
   if (cardsStore) return cardsStore;
-  const store = { version: CARDS_VERSION, accounts: {} };
+  const store = { version: CARDS_VERSION, accounts: {}, feedback: {} };
   let reEncrypt = false;
   const encrypted = readIfPresent(path.join(app.getPath("userData"), CARDS_FILE));
   if (encrypted) {
     const { parsed, shouldReEncrypt } = (await decodeStore(encrypted)) || {};
     reEncrypt = Boolean(shouldReEncrypt);
-    if (parsed?.version === CARDS_VERSION && parsed.accounts && typeof parsed.accounts === "object") {
-      for (const [key, cards] of Object.entries(parsed.accounts)) {
-        if (!/^\d+$/.test(key) || !cards || typeof cards !== "object") continue;
-        const clean = {};
-        for (const [id, c] of Object.entries(cards).slice(0, CARDS_MAX)) {
-          const card = validCardId(id) ? cleanCard(c) : null;
-          if (card) clean[id] = card;
-        }
-        store.accounts[key] = clean;
-      }
+    if (validStore(CARDS_VERSION)(parsed)) {
+      joinCards(store, parsed);
     } else {
-      cardsNote = `Saved suggestion states could not be read, so every card starts fresh. ${keptAs(setAside(CARDS_FILE))}`;
+      cardsNote = `Saved suggestion states and feedback could not be read. ${keptAs(setAside(CARDS_FILE))}`;
     }
   }
   cardsNote = await restoreAside(CARDS_FILE, store, validStore(CARDS_VERSION), joinCards, "Suggestion states") || cardsNote;
@@ -909,6 +908,19 @@ async function loadCards() {
 
 // Adds recovered card states for cards the current file says nothing about.
 function joinCards(into, from) {
+  for (const [key, entries] of Object.entries(from.feedback || {})) {
+    if (!/^\d+$/.test(key) || !Array.isArray(entries)) continue;
+    const target = into.feedback[key] || (into.feedback[key] = []);
+    const seen = new Set(target.map(reviewKey));
+    for (const item of entries.slice(0, REVIEW_LIMIT)) {
+      if (target.length >= REVIEW_LIMIT) break;
+      const clean = cleanFeedback(item);
+      if (clean && !seen.has(reviewKey(clean))) {
+        seen.add(reviewKey(clean));
+        target.push(clean);
+      }
+    }
+  }
   for (const [key, cards] of Object.entries(from.accounts)) {
     if (!/^\d+$/.test(key) || !cards || typeof cards !== "object") continue;
     const target = into.accounts[key] || (into.accounts[key] = {});
@@ -923,9 +935,27 @@ function joinCards(into, from) {
 handleAccount("cards", withCards, async ({ key }) => {
   try {
     const store = await loadCards();
-    return { ok: true, cards: { ...(store.accounts[key] || {}) }, note: cardsNote };
+    return { ok: true, cards: { ...(store.accounts[key] || {}) }, feedback: (store.feedback[key] || []).filter(hasResponse), note: cardsNote };
   } catch {
     return { ok: false, error: "Saved suggestion states could not be opened." };
+  }
+});
+
+handleAccount("review-feedback", withCards, async ({ key, signal }, input) => {
+  const item = cleanFeedback(input);
+  if (!item) return { ok: false, error: "Invalid weekly feedback." };
+  try {
+    const store = await loadCards();
+    // A copy waiting for recovery must not bring back a response the user cleared.
+    const keepClear = asideCopies(CARDS_FILE).length > 0;
+    const previous = store.feedback[key] || [];
+    const entries = updateFeedback(keepClear ? previous : previous.filter(hasResponse), item, keepClear);
+    const feedback = { ...store.feedback, [key]: entries };
+    await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, feedback }), signal);
+    store.feedback = feedback;
+    return { ok: true, feedback: entries.filter(hasResponse) };
+  } catch {
+    return { ok: false, error: "Feedback could not be saved. Your previous response is unchanged." };
   }
 });
 

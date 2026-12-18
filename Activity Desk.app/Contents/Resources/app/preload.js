@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("desk", {
   saveNote: (note) => ipcRenderer.invoke("desk:note-save", note),
   deleteNote: (id) => ipcRenderer.invoke("desk:note-delete", id),
   cards: () => ipcRenderer.invoke("desk:cards"),
+  setReviewFeedback: (item) => ipcRenderer.invoke("desk:review-feedback", item),
   setCard: (id, state) => ipcRenderer.invoke("desk:card-set", id, state),
   eventArchive: (feedReads) => ipcRenderer.invoke("desk:event-archive", feedReads),
   setEventArchive: (level) => ipcRenderer.invoke("desk:event-archive-level", level),

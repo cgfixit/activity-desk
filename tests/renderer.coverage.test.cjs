@@ -334,3 +334,58 @@ test("weekly review keeps failed, partial and genuinely empty searches distinct 
   assert.match(html, /combined changes/);
   assert.doesNotMatch(html, /private detail/);
 });
+
+function reviewState() {
+  return { user: { login: "me", id: 7 }, refreshedAt: new Date("2026-06-08T00:00:00Z"),
+    prLookup: { authored: { info: {}, loaded: 0, total: 0, days: 90 } } };
+}
+
+test("public weekly feedback stays in memory and reports zero changed decisions separately from no result", async () => {
+  let writes = 0;
+  const desk = loadRenderer({ setReviewFeedback: () => { writes++; } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ ...reviewState(), public: true, reviewWeek: "2026-05-25" });
+  await desk.rateReview({ rating: "correct" });
+  await desk.rateReview({ changed: 0 });
+  const html = desk.suggestionsHtml();
+  assert.match(html, /Temporary for this visit/);
+  assert.match(html, /data-rating="correct" aria-pressed="true"/);
+  assert.match(html, /value="0" selected>0 of 3/);
+  desk.setState({ reviewWeek: "2026-06-01" });
+  const next = desk.suggestionsHtml();
+  assert.match(next, /Earlier responses.*Correct × 1.*0 of 3 tries/);
+  assert.doesNotMatch(next, /aria-pressed="true"/);
+  await desk.rateReview({ rating: "incorrect" });
+  assert.match(desk.responseList(), /Responses \(2\)/);
+  await desk.rateReview({ rating: null, changed: null });
+  assert.match(desk.responseList(), /Responses \(1\)/);
+  assert.equal(writes, 0);
+  const fresh = loadRenderer();
+  fresh.setState({ ...reviewState(), public: true });
+  assert.match(fresh.responseList(), /No responses/);
+});
+
+test("weekly feedback waits for acknowledgement and a late reply stays on its original week", async () => {
+  const pending = Promise.withResolvers();
+  let next;
+  const desk = loadRenderer({ setReviewFeedback: (item) => { next = item; return pending.promise; } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState(reviewState());
+  const saving = desk.rateReview({ rating: "addressed" });
+  assert.match(desk.suggestionsHtml(), /Saving…/);
+  assert.doesNotMatch(desk.suggestionsHtml(), /aria-pressed="true"/);
+  desk.setState({ reviewWeek: "2026-05-25" });
+  pending.resolve({ ok: true, feedback: [next] });
+  await saving;
+  assert.doesNotMatch(desk.suggestionsHtml(), /aria-pressed="true"/);
+  assert.deepEqual(JSON.parse(JSON.stringify(next)), { week: "2026-06-01", source: "account", repo: "", experiment: "record", rating: "addressed", changed: null });
+  desk.setState({ reviewWeek: "" });
+  assert.match(desk.suggestionsHtml(), /data-rating="addressed" aria-pressed="true"/);
+
+  const denied = loadRenderer({ setReviewFeedback: async () => ({ ok: false, error: "Storage unavailable" }) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  denied.setState({ ...reviewState(), feedback: [next] });
+  await denied.rateReview({ rating: "incorrect" });
+  assert.match(denied.suggestionsHtml(), /data-rating="addressed" aria-pressed="true"/);
+  assert.match(denied.suggestionsHtml(), /Storage unavailable/);
+});

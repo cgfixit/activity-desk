@@ -236,6 +236,7 @@ const desk = {
   deleteNote: refused(NEEDS_TOKEN),
   cards: refused(NEEDS_TOKEN),
   setCard: refused(NEEDS_TOKEN),
+  setReviewFeedback: refused(NEEDS_TOKEN),
   eventArchive: refused(NEEDS_TOKEN),
   setEventArchive: refused(NEEDS_TOKEN),
 };

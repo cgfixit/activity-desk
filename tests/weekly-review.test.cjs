@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { weeklyReview, completedWeeks } = require("../Activity Desk.app/Contents/Resources/app/insights.js");
+const { weeklyReview, completedWeeks, REVIEW_LIMIT, updateFeedback } = require("../Activity Desk.app/Contents/Resources/app/insights.js");
 
 const week = "2026-06-01";
 const at = "2026-06-08T00:00:00Z";
@@ -80,4 +80,16 @@ test("recurring data gaps and unclear references are prompts, not defect counts"
   assert.equal(titles.unassigned[0].candidates, 3);
   assert.deepEqual(titles.named, [{ repo: "org/tool", number: 6 }]);
   assert.doesNotMatch(JSON.stringify(titles), /crash|Unknown search|folder/);
+});
+
+test("weekly feedback is bounded per account and replacing a response keeps the other experiment", () => {
+  const response = { week: "2025-11-03", repo: "org/tool", source: "direct", experiment: "record", rating: "correct", changed: null };
+  const list = Array.from({ length: REVIEW_LIMIT }, (_, i) => ({ ...response, repo: "org/tool" + i }));
+  const next = updateFeedback(list, response);
+  assert.equal(next.length, REVIEW_LIMIT);
+  assert.equal(next.includes(list.at(-1)), false);
+  const changed = updateFeedback(next, { ...response, experiment: "integration" });
+  const cleared = updateFeedback(changed, { ...response, rating: null });
+  assert.equal(cleared.length, REVIEW_LIMIT - 1);
+  assert.equal(cleared[0].experiment, "integration");
 });

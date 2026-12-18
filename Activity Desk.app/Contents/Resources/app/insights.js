@@ -3269,6 +3269,16 @@ const REVIEW_EXPERIMENTS = {
 };
 const REVIEW_RATINGS = { correct: "Correct", incorrect: "Incorrect", addressed: "Already addressed", changed: "Changed my behavior" };
 const REVIEW_WEEK = 7 * DAY_MS;
+const REVIEW_LIMIT = 300;
+const reviewKey = ({ week, source, repo, experiment }) => [week, source, repo.toLowerCase(), experiment].join("|");
+const hasResponse = (item) => item.rating !== null || item.changed !== null;
+
+function updateFeedback(entries, item, keepClear = false) {
+  const key = reviewKey(item);
+  const next = entries.filter((e) => reviewKey(e) !== key);
+  if (hasResponse(item) || keepClear) next.unshift(item);
+  return next.slice(0, REVIEW_LIMIT);
+}
 
 function completedWeeks(at, days) {
   const time = new Date(at).getTime();
@@ -4634,6 +4644,11 @@ const api = {
   weeklyReview,
   REVIEW_EXPERIMENTS,
   REVIEW_RATINGS,
+  REVIEW_LIMIT,
+  weekOf,
+  reviewKey,
+  hasResponse,
+  updateFeedback,
   SUGGEST_MIN_MERGES,
   AGENT_MIN_MERGES,
   scopePullRequests,
