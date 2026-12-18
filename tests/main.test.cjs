@@ -189,6 +189,31 @@ test("rejected suggestion states stay out of memory and later saves", async (t) 
   assert.deepEqual(Object.keys((await restarted.invoke("cards")).cards), Object.keys(account).filter((id) => id !== "rule-1"));
 });
 
+test("pending suggestion actions belong to a single signed-in session", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const started = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  const { invoke } = await start(t, profile, undefined, {
+    beforeEncrypt: (value) => {
+      if (!value.includes("trying")) return;
+      started.resolve();
+      return write.promise;
+    },
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  const saving = invoke("card-set", "first", { state: "trying" });
+  await started.promise;
+  const queued = invoke("card-set", "second", { state: "trying" });
+  const reading = invoke("cards");
+  await invoke("sign-out");
+  write.resolve();
+  const replies = await Promise.all([saving, queued, reading]);
+  assert.equal(fs.existsSync(path.join(profile, "cards.enc")), false);
+  assert.deepEqual(replies.map((r) => r.ok), [false, false, false]);
+});
+
 test("quit waits for a pending suggestion state write", async (t) => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
   t.after(() => fs.rmSync(profile, { recursive: true, force: true }));

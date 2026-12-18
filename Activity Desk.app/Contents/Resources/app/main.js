@@ -41,8 +41,9 @@ function readIfPresent(file) {
 }
 
 // Encrypts with safeStorage and replaces the target file in one rename.
-async function writeEncrypted(name, text) {
+async function writeEncrypted(name, text, signal) {
   const encrypted = await safeStorage.encryptStringAsync(text);
+  signal?.throwIfAborted();
   const profile = app.getPath("userData");
   const staging = fs.mkdtempSync(path.join(profile, "credential-"));
   try {
@@ -254,6 +255,22 @@ function handle(channel, operation) {
   });
 }
 
+// Capture the verified owner before entering a store queue. A later profile cannot inherit the work or its reply.
+function handleAccount(channel, enqueue, operation) {
+  handle(channel, (...args) => {
+    if (!sessionUser) return { ok: false, error: signInFirst() };
+    const user = sessionUser;
+    const { signal } = session;
+    const active = () => !signal.aborted && sessionUser?.id === user.id;
+    const stale = { ok: false, error: "Session changed." };
+    return enqueue(async () => {
+      if (!active()) return stale;
+      const result = await operation({ user, key: String(user.id), signal }, ...args);
+      return active() ? result : stale;
+    });
+  });
+}
+
 // Counts changes to the saved tokens. A read notes the count with the tokens it uses, so a feed read
 // that spans a token change never joins pages from two different tokens in one slot.
 let tokenEpoch = 0;
@@ -455,27 +472,27 @@ function recordHistory(user, operation, args, data) {
   });
 }
 
-handle("history", () => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("history", withHistory, async ({ key }) => {
   try {
     const store = await loadHistory();
     await saveHistory();
-    const account = store.accounts[String(sessionUser.id)];
+    const account = store.accounts[key];
     const file = readIfPresent(path.join(app.getPath("userData"), HISTORY_FILE));
     return { ok: true, enabled: historyEnabled(), repos: account ? account.repos : {}, snapshots: account?.snapshots || {}, week: weekStart(), bytes: file ? file.length : 0, note: historyNote };
   } catch {
     return { ok: false, error: "Saved history could not be read or saved." };
   }
-}));
+});
 
 // This week's outcome numbers for the signed-in account, replacing any saved earlier in the same week.
-handle("snapshot", (value) => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("snapshot", withHistory, async ({ user, signal }, value) => {
   if (!historyEnabled()) return { ok: false, error: "Saved history is off." };
   const clean = cleanSnapshot(value);
   if (!clean) return { ok: false, error: "Invalid snapshot." };
   try {
-    const account = accountHistory(await loadHistory(), sessionUser);
+    const store = await loadHistory();
+    signal.throwIfAborted();
+    const account = accountHistory(store, user);
     const week = weekStart();
     (account.snapshots || (account.snapshots = {}))[week] = clean;
     scheduleHistorySave();
@@ -483,11 +500,10 @@ handle("snapshot", (value) => withHistory(async () => {
   } catch {
     return { ok: false, error: "The weekly snapshot could not be saved." };
   }
-}));
+});
 
 // Turning saved history on starts recording. Turning it off deletes it for every account on this Mac.
-handle("history-setting", (enabled) => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("history-setting", withHistory, async (_, enabled) => {
   if (typeof enabled !== "boolean") return { ok: false, error: "Invalid setting." };
   const profile = app.getPath("userData");
   try {
@@ -507,13 +523,12 @@ handle("history-setting", (enabled) => withHistory(async () => {
   } catch {
     return { ok: false, error: "The saved history setting could not be changed." };
   }
-}));
+});
 
-handle("clear-history", () => withHistory(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("clear-history", withHistory, async ({ key, signal }) => {
   try {
     const store = await loadHistory();
-    const key = String(sessionUser.id);
+    signal.throwIfAborted();
     delete store.accounts[key];
     // An unreadable copy set aside earlier may hold this account too. Remember the clear so the copy
     // does not bring it back if it becomes readable.
@@ -527,7 +542,7 @@ handle("clear-history", () => withHistory(async () => {
   } catch {
     return { ok: false, error: "Saved history could not be removed. Try again." };
   }
-}));
+});
 
 // ---------- Saved events ----------
 // What each refresh read from GitHub's Events feed, kept per account so the dashboard can reach past the
@@ -623,8 +638,7 @@ function recordEvents(user, slot, via, args, events, more, readAt) {
   });
 }
 
-handle("event-archive", (feedReads = []) => withEvents(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("event-archive", withEvents, async ({ key }, feedReads = []) => {
   if (!Array.isArray(feedReads) || feedReads.length > SLOTS.length || !feedReads.every(Number.isSafeInteger)) return { ok: false, error: "Invalid feed read times." };
   const level = eventLevel();
   const limits = archive.LEVELS[level] || null;
@@ -636,16 +650,15 @@ handle("event-archive", (feedReads = []) => withEvents(async () => {
     if (store) await saveEvents();
     let bytes = 0;
     try { bytes = fs.statSync(path.join(app.getPath("userData"), EVENTS_FILE)).size; } catch { /* nothing saved yet */ }
-    return { ok: true, level, limits, levels: archive.LEVELS, ...archive.view(store?.accounts[String(sessionUser.id)], feedReads), bytes, note: eventNote };
+    return { ok: true, level, limits, levels: archive.LEVELS, ...archive.view(store?.accounts[key], feedReads), bytes, note: eventNote };
   } catch {
     return { ok: false, level, error: "Saved events could not be read or saved." };
   }
-}));
+});
 
 // Off deletes saved events for every account on this Mac, including copies set aside as unreadable.
 // A lower level takes effect on the next save, which drops the oldest events beyond it.
-handle("event-archive-level", (level) => withEvents(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("event-archive-level", withEvents, async (_, level) => {
   if (!EVENT_LEVELS.includes(level)) return { ok: false, error: "Invalid setting." };
   const profile = app.getPath("userData");
   try {
@@ -667,7 +680,7 @@ handle("event-archive-level", (level) => withEvents(async () => {
   } catch {
     return { ok: false, error: "The saved events setting could not be changed." };
   }
-}));
+});
 
 // ---------- Notes ----------
 // Sticky notes written in Stream → Notes, kept per account in the app's data folder (userData), not in
@@ -746,11 +759,10 @@ function joinNotes(into, from) {
 
 const noteCopy = (n) => ({ id: n.id, text: n.text, color: n.color, pinned: n.pinned, created: n.created, updated: n.updated });
 
-handle("notes", () => withNotes(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("notes", withNotes, async ({ key }) => {
   try {
     const store = await loadNotes();
-    const account = store.accounts[String(sessionUser.id)];
+    const account = store.accounts[key];
     return {
       ok: true, notes: account ? account.notes.map(noteCopy) : [],
       note: notesNote, colors: NOTE_COLORS, limits: { notes: NOTES_MAX, chars: NOTE_CHARS },
@@ -758,12 +770,11 @@ handle("notes", () => withNotes(async () => {
   } catch {
     return { ok: false, error: "Saved notes could not be opened." };
   }
-}));
+});
 
 // Without an id this creates a note. Text, color, and pinned are each optional. Only a text change
 // moves the edited time, so pinning or recoloring does not reorder the list.
-handle("note-save", (input) => withNotes(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("note-save", withNotes, async ({ key, user, signal }, input) => {
   if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Invalid note." };
   const { id, text, color, pinned } = input;
   if ((id !== undefined && (typeof id !== "string" || !NOTE_ID.test(id))) ||
@@ -778,9 +789,8 @@ handle("note-save", (input) => withNotes(async () => {
   } catch {
     return { ok: false, error: "Saved notes could not be opened." };
   }
-  const key = String(sessionUser.id);
-  const account = store.accounts[key] || (store.accounts[key] = { login: sessionUser.login, notes: [] });
-  account.login = sessionUser.login;
+  const account = store.accounts[key] || (store.accounts[key] = { login: user.login, notes: [] });
+  account.login = user.login;
   let note = id ? account.notes.find((n) => n.id === id) : null;
   if (id && !note) return { ok: false, error: "That note was deleted." };
   const before = account.notes.map(noteCopy);
@@ -794,25 +804,24 @@ handle("note-save", (input) => withNotes(async () => {
   if (color !== undefined) note.color = color;
   if (pinned !== undefined) note.pinned = pinned;
   try {
-    await writeEncrypted(NOTES_FILE, JSON.stringify(store));
+    await writeEncrypted(NOTES_FILE, JSON.stringify(store), signal);
   } catch {
     account.notes = before;
     return { ok: false, error: "The note could not be saved. Your text is still in the editor." };
   }
   return { ok: true, note: noteCopy(note) };
-}));
+});
 
-handle("note-delete", (id) => withNotes(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("note-delete", withNotes, async ({ key, signal }, id) => {
   if (typeof id !== "string" || !NOTE_ID.test(id)) return { ok: false, error: "Invalid note." };
   try {
     const store = await loadNotes();
-    const account = store.accounts[String(sessionUser.id)];
+    const account = store.accounts[key];
     const at = account ? account.notes.findIndex((n) => n.id === id) : -1;
     if (at < 0) return { ok: true };
     const [removed] = account.notes.splice(at, 1);
     try {
-      await writeEncrypted(NOTES_FILE, JSON.stringify(store));
+      await writeEncrypted(NOTES_FILE, JSON.stringify(store), signal);
     } catch (error) {
       account.notes.splice(at, 0, removed);
       throw error;
@@ -821,7 +830,7 @@ handle("note-delete", (id) => withNotes(async () => {
   } catch {
     return { ok: false, error: "The note could not be deleted. Try again." };
   }
-}));
+});
 
 // ---------- Suggestion card states ----------
 // What the user said about each suggestion card: trying it, snoozed until a date, or dismissed. Kept
@@ -911,21 +920,18 @@ function joinCards(into, from) {
   }
 }
 
-handle("cards", () => withCards(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("cards", withCards, async ({ key }) => {
   try {
     const store = await loadCards();
-    return { ok: true, cards: { ...(store.accounts[String(sessionUser.id)] || {}) }, note: cardsNote };
+    return { ok: true, cards: { ...(store.accounts[key] || {}) }, note: cardsNote };
   } catch {
     return { ok: false, error: "Saved suggestion states could not be opened." };
   }
-}));
+});
 
 // Sets one card's state, or clears it with state null. The main process stamps the time itself.
-handle("card-set", (id, input) => withCards(async () => {
-  if (!sessionUser) return { ok: false, error: signInFirst() };
+handleAccount("card-set", withCards, async ({ key, signal }, id, input) => {
   if (!validCardId(id)) return { ok: false, error: "Invalid card." };
-  const key = String(sessionUser.id);
   let card = null;
   if (input !== null) {
     if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "Invalid card state." };
@@ -941,14 +947,14 @@ handle("card-set", (id, input) => withCards(async () => {
     if (card) cards[id] = card; else delete cards[id];
     for (const [old, c] of Object.entries(cards)) if (c.state === "snoozed" && Date.parse(c.until) <= Date.now()) delete cards[old];
     if (Object.keys(cards).length > CARDS_MAX) return { ok: false, error: "Too many saved suggestion states." };
-    await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, accounts: { ...store.accounts, [key]: cards } }));
+    await writeEncrypted(CARDS_FILE, JSON.stringify({ ...store, accounts: { ...store.accounts, [key]: cards } }), signal);
     store.accounts[key] = cards;
     cardsNote = "";
     return { ok: true, cards: { ...cards } };
   } catch {
     return { ok: false, error: "The suggestion state could not be saved." };
   }
-}));
+});
 
 // ---------- Public view ----------
 // Without a token, a username shows what GitHub serves to anyone: the profile, public events, public
