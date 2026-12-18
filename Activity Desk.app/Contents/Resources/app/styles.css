@@ -389,10 +389,23 @@ input[type="search"] { width: 180px; }
 .set-aside > summary { cursor: pointer; }
 .trying-panel h4 { margin-top: 0; }
 .targets .where-link { color: var(--accent); padding: 0; font: inherit; }
-.scope-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 14px; }
+.scope-bar { display: grid; gap: 8px; font-size: 13px; }
+.scope-bar form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .scope-bar label { font-weight: 600; }
-.scope-bar select { font: inherit; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel, transparent); color: var(--text); }
-.scope-bar .note { flex-basis: 100%; margin: 0; }
+.scope-bar select, .scope-bar input, .weekly-review select {
+  height: 34px; min-width: 0; max-width: 100%; padding: 4px 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--text);
+}
+.scope-bar select { flex: 1 1 180px; }
+.scope-bar input { flex: 1 1 150px; }
+.scope-bar p, .sample-comparison, .sample-comparison dd { margin: 0; }
+.scope-bar .msg:empty { display: none; }
+.sample-line, .sample-method { color: var(--muted); }
+.sample-line strong { color: var(--text); }
+.sample-method summary { cursor: pointer; font-size: 12px; }
+.sample-method p { margin-top: 6px; }
+.sample-comparison { display: flex; gap: 8px 24px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.sample-comparison dt { color: var(--muted); font-size: 12px; }
 
 /* Overview: what waits on you */
 .waiting { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 20px; margin-top: 8px; }

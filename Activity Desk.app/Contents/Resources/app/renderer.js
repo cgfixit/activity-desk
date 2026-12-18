@@ -57,6 +57,9 @@ const initialState = {
   snapshotSaved: false,
   cards: {},
   suggestScope: "",
+  repoSample: null,
+  repoPending: "",
+  repoError: "",
   rateLimit: null,
   tokenMeta: null,
   footprint: null,
@@ -1008,6 +1011,9 @@ function applyAgentPrefixes(account, text) {
 }
 
 function finishRefresh(account) {
+  if (account.repoSample || !I.scopeRepos(account.prInfo, account.user.login).some((r) => r.repo === account.suggestScope)) account.suggestScope = "";
+  account.repoSample = null;
+  account.repoError = "";
   applyAgentPrefixes(account, localStorage.getItem(prefixKey()) || "");
   // Keep a repository filter that still matches an event or a conversation after the refresh.
   if (!account.events.some((e) => I.repoName(e) === account.repo) &&
@@ -1119,35 +1125,36 @@ function computed() {
 
 // Suggestions for one repository: the pull request rules run on that repository's pull requests,
 // with their own chance budget, while feed, calendar, traffic, and token rules stay account-wide.
-// Null in the account view, or when the chosen repository no longer has enough loaded merges.
 function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests }) {
-  const login = state.user && state.user.login;
-  const repos = I.scopeRepos(state.prInfo, login);
   const repo = state.suggestScope;
-  if (!repo || !repos.some((r) => r.repo === repo)) return null;
-  const a = state.prLookup.authored;
-  // Scoped the same way, keyed by the repository, so the summaries below can reuse their results.
-  const prInfo = memo("scoped:prInfo", [state.prInfo, repo], () => I.scopePullRequests(state.prInfo, repo));
-  const prPatterns = memo("scoped:prPatterns", [prInfo, state.refreshedAt, login, state.agentKey], () => I.summarizePrPatterns(prInfo, state.refreshedAt, login));
+  if (!repo) return null;
+  const login = state.user.login;
+  const direct = state.repoSample?.repo === repo ? state.repoSample : null;
+  const local = I.scopeRepos(state.prInfo, login).find((r) => r.repo === repo);
+  if (!direct && !local) return null;
+  const a = direct?.load || state.prLookup.authored;
+  const now = direct?.at || state.refreshedAt;
+  const prInfo = direct?.load.info || memo("scoped:prInfo", [state.prInfo, repo], () => I.scopePullRequests(state.prInfo, repo));
+  const prPatterns = memo("scoped:prPatterns", [prInfo, now, login, state.agentKey], () => I.summarizePrPatterns(prInfo, now, login));
   const review = memo("scoped:review", [prInfo, login, state.agentKey], () => I.summarizeReviewFlow(prInfo, login));
   const reviewed = state.reviewed ? memo("scoped:reviewed", [state.reviewed.info, repo], () => I.scopePullRequests(state.reviewed.info, repo)) : null;
-  const complete = I.completePullRequestSearch(a) && I.completePullRequestSearch(state.reviewed);
+  const complete = !direct && I.completePullRequestSearch(a) && I.completePullRequestSearch(state.reviewed);
   const collab = memo("scoped:collab", [prInfo, reviewed, login, complete], () => I.summarizeCollaboration(prInfo, reviewed, login, { complete }));
-  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, state.refreshedAt, state.agentKey], () => I.summarizeOutcomes(prInfo, login, state.refreshedAt)) : null;
-  const setup = state.prLookup.setup?.repos || null;
-  const agents = a ? memo("scoped:agents", [prInfo, login, state.refreshedAt, outcomes, setup], () => I.summarizeAgentOps(prInfo, login, state.refreshedAt, outcomes, setup)) : null;
+  const outcomes = a ? memo("scoped:outcomes", [prInfo, login, now, state.agentKey], () => I.summarizeOutcomes(prInfo, login, now)) : null;
+  const setup = (direct ? direct.setup : state.prLookup.setup)?.repos || null;
+  const agents = a ? memo("scoped:agents", [prInfo, login, now, outcomes, setup], () => I.summarizeAgentOps(prInfo, login, now, outcomes, setup)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
   const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
   const result = I.deriveSuggestions({
-    login, now: state.refreshedAt, scope: repo,
+    login, now, scope: repo,
     ev: eventsLoaded ? ev : null, sessions: eventsLoaded ? sessions : null,
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
-    prPatterns: prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
+    prPatterns: a || prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
     trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
     collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public,
     requests: requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) },
   });
-  return { ...I.applyCardStates(result, state.public ? {} : state.cards, state.refreshedAt, repo), chance, repo: repos.find((r) => r.repo === repo) };
+  return { ...I.applyCardStates(result, state.public ? {} : state.cards, now, repo), chance, repo, direct };
 }
 
 const WAITING_ROWS = 5;
@@ -2331,46 +2338,133 @@ async function setCardState(key, next, days) {
   if (target) target.focus({ preventScroll: false });
 }
 
-// The repository picker, and what a repository view counts and leaves account-wide.
-function scopeBar(c) {
-  const repos = I.scopeRepos(state.prInfo, state.user && state.user.login);
-  if (!repos.length) return "";
-  const options = [`<option value="">All repositories</option>`, ...repos.map((r) =>
-    `<option value="${esc(r.repo)}"${r.repo === state.suggestScope ? " selected" : ""}>${esc(r.repo)} (${fmt(r.merged)} ${r.merged === 1 ? "merge" : "merges"})</option>`)];
-  const s = c.scoped;
-  const passed = s ? s.chance.entries.filter((t) => t.clear).length : 0;
-  const note = s
-    ? `Pull request suggestions count only the ${fmt(s.repo.opened)} pull ${s.repo.opened === 1 ? "request" : "requests"} you opened in ${esc(s.repo.repo)} that loaded, ${fmt(s.repo.merged)} of them merged, so more cards read Not enough data than in the full view. ${s.chance.tested ? `This view runs its own ${fmt(s.chance.tested)} chance ${s.chance.tested === 1 ? "check" : "checks"} under its own shared bar, and ${fmt(passed)} passed.` : "No chance check has enough merges in this repository."} Cards tagged Account-wide come from the Events feed, the contribution calendar, notifications, conversations, traffic, or the token, and are the same in every view. Trying, snoozing, and dismissing here apply to this repository only, except on Account-wide cards. From Patterns links appear in the All repositories view, since Patterns describes the whole account.`
-    : `Choose a repository with at least ${fmt(I.SUGGEST_MIN_MERGES)} loaded merges of yours to see its suggestions alone.`;
-  return `<div class="card scope-bar"><label for="suggest-scope">Suggestions for</label>
-    <select id="suggest-scope">${options.join("")}</select><p class="note">${note}</p></div>`;
+async function searchRepository(repo) {
+  const account = state;
+  if (account.busy || !account.user) return;
+  const { user, suggestScope, refreshedAt } = account;
+  const current = () => account === state && user === state.user && suggestScope === state.suggestScope && refreshedAt === state.refreshedAt;
+  if (!/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repo) || repo.split("/").some((part) => /^\.+$/.test(part))) {
+    $("repository-status").textContent = "Enter a repository as owner/name.";
+    $("repository-name")?.focus();
+    return;
+  }
+  account.repoPending = repo;
+  account.repoError = "";
+  setBusy("Searching this repository…");
+  renderSuggestions(computed());
+  try {
+    const load = account.public ? await loadPublicPullRequests(account, user.login, repo)
+      : await loadPullRequestSearch(account, user.login, "authoredPullRequests", repo);
+    if (!current()) return;
+    if (account.repoSample && I.completePullRequestSearch(account.repoSample.load) && !I.completePullRequestSearch(load)) {
+      account.repoError = `The new search was incomplete. Keeping the previous repository result. ${load.issue || ""}`;
+      return;
+    }
+    const name = Object.values(load.info)[0]?.repo || repo;
+    if (account.public) I.applyEventBranches(load.info, account.events);
+    const commits = account.public ? null : await lookupCommitTimes(account, load.info, user.login);
+    const setup = account.public ? null : await lookupRepoSetup(account, load.info, user.login);
+    if (!current()) return;
+    account.suggestScope = name;
+    account.repoSample = { repo: name, load, at: new Date(), commits, setup };
+  } catch (error) {
+    if (current()) account.repoError = `Repository search failed. ${error.message} Still showing the previous sample.`;
+  } finally {
+    if (account === state) {
+      account.repoPending = "";
+      setBusy("");
+      renderSuggestions(computed());
+      $("repository-submit")?.focus();
+    }
+  }
+}
+
+function sampleSummary(info) {
+  const { total, merged, medianHoursToMerge: hours } = I.summarizePullRequests(info);
+  const seconds = Math.round(hours * 3600);
+  const time = hours == null ? "" : hours >= 1 ? hoursLabel(hours)
+    : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+  return `${fmt(total)} opened · ${fmt(merged)} merged${time ? ` · ${time} median to merge` : ""}`;
+}
+
+function suggestionSample(c) {
+  const direct = c.scoped?.direct;
+  const repo = c.scoped?.repo || "";
+  const account = state.prLookup.authored;
+  const load = direct?.load || account;
+  const filtered = repo && account ? I.scopePullRequests(account.info, repo) : null;
+  return { repo, load, filtered, info: direct?.load.info || filtered || load?.info,
+    source: direct ? "direct" : repo ? "filtered" : "account", at: direct?.at || state.refreshedAt };
+}
+
+function scopeBar(c, sample) {
+  const { repo, load, filtered, source, at } = sample;
+  const direct = c.scoped?.direct;
+  const repos = I.scopeRepos(state.prInfo, state.user.login).map((r) => r.repo);
+  if (repo && !repos.includes(repo)) repos.unshift(repo);
+  const options = repos.map((name) =>
+    `<option value="${esc(name)}"${name === repo ? " selected" : ""}>${esc(name)}</option>`);
+  const disabled = state.repoPending ? " disabled" : "";
+  const scope = direct ? "Repository search" : repo ? "Account filter" : "Account search";
+  const dates = Object.values(load?.info || {}).map((p) => Date.parse(p.createdAt)).filter(Number.isFinite);
+  const range = dates.length ? ` · opened ${dateRange(Math.min(...dates), Math.max(...dates))}` : "";
+  const coverage = load ? `${searchCount(load)}${state.public ? " public" : ""} PRs in the ${load.days}-day search${range}` : "Authored search unavailable";
+  const read = at ? ` · read ${new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : "";
+  const extra = [direct?.commits?.issue, direct?.setup?.issue].filter(Boolean).join(" ");
+  const joined = onlyNote(load?.only, "PR", "PRs");
+  const second = direct?.commits?.second;
+  const checks = second ? ` The ${second.slot} token added ${fmt(second.checks)} check results.` : "";
+  const checked = c.scoped?.chance;
+  const method = checked ? `${fmt(checked.entries.filter((t) => t.clear).length)} of ${fmt(checked.tested)} repository comparisons passed the chance check. Account-wide cards keep their original sample and state.` : "";
+  return `<div class="card scope-bar">
+    <form id="repository-search">
+      <label for="suggest-scope">Suggestions for</label>
+      <select id="suggest-scope"${disabled}><option value="">All repositories</option>${options.join("")}</select>
+      ${repo ? "" : `<input id="repository-name" aria-label="Repository to search" maxlength="201" placeholder="owner/repository" autocapitalize="none" spellcheck="false" value="${esc(state.repoPending)}"${disabled}>`}
+      <button id="repository-submit" class="btn" type="submit"${disabled}>${state.repoPending ? "Searching…" : direct ? "Search again" : repo ? "Search this repository" : "Search repository"}</button>
+    </form>
+    <p id="repository-status" role="status" class="msg error">${esc(state.repoError)}</p>
+    <p class="sample-line"><strong>${scope}</strong> · ${esc(coverage)}${direct ? esc(read) : ""}</p>
+    ${repo ? `<dl class="sample-comparison">
+      <div><dt>From account search${filtered && !I.completePullRequestSearch(state.prLookup.authored) ? " (limited)" : ""}</dt><dd>${filtered ? esc(sampleSummary(filtered)) : "Unavailable"}</dd></div>
+      ${direct ? `<div><dt>From repository search${!I.completePullRequestSearch(load) ? " (limited)" : ""}</dt><dd>${esc(sampleSummary(load.info))}</dd></div>` : ""}
+    </dl>` : ""}
+    ${source === "filtered" && !I.completePullRequestSearch(load) ? '<p class="note">This filter may miss work. Search this repository for its own sample.</p>' : ""}
+    ${extra ? `<p class="note">${esc(extra)}</p>` : ""}
+    <details class="sample-method"><summary>How this sample works</summary>
+      <p>Filters use loaded work. Search asks GitHub for up to ${AUTHORED_PAGES * 100} PRs opened by this account${state.public ? " in public repositories" : " per token"}. The result lasts until you change scope or refresh. Different samples and read times can change the median. ${esc(joined)}${esc(checks)} ${esc(method)}</p>
+      <p>The weekly review and medians use authored search results only. Other suggestions can also use PRs mentioned in events. A search by opening date can miss older PRs merged this week.</p>
+    </details>
+  </div>`;
 }
 
 function renderSuggestions(c) {
   const view = c.scoped || c.suggestions;
   const { items, checked } = view;
   $("suggestion-count").textContent = items.length ? String(items.length) : "";
-  $("suggestions-caption").textContent = items.length
-    ? `${items.length} ${items.length === 1 ? "change" : "changes"} to try, each triggered by a pattern in the loaded data. Event counts and sessions are observations from that data. Private events a token did not return are absent. Each card says what it saw and what to try. Where it gives a reason, each claim links to its source. Warnings rest on an outcome in your own data or on access. Advice about review stays a note unless your merges back it.`
-    : "Nothing in the loaded data calls for a change. Event counts and sessions are observations, and private events a token did not return are absent. Each suggestion needs a minimum sample before it appears.";
-  const notice = [state.errors.refresh, state.errors.events, state.errors.authored, state.errors.prs, state.errors.year,
-    state.errors.conversations, state.errors.footprint].filter(Boolean).join(" ");
+  const sample = suggestionSample(c);
+  const limited = checked.filter((r) => r.status === "unavailable" || r.status === "short").length;
+  $("suggestions-caption").textContent = `${items.length ? `${fmt(items.length)} rule-based ${items.length === 1 ? "suggestion" : "suggestions"}` : "No rule-based suggestions"} · ${fmt(limited)} of ${fmt(checked.length)} rules need more data or access.`;
+  const notice = ["events", "prs", "year", "conversations", "footprint"].filter((key) => !state.locked?.has(key))
+    .map((key) => state.errors[key]).filter(Boolean).join(" ");
+  const error = state.errors.refresh || (!sample.load && state.errors.authored) || sample.load?.issue;
   const rows = checked.map((r) => {
     const [mark, cls, label] = SUGGESTION_STATUS[r.status];
     return `<li><span class="${cls}" aria-hidden="true">${mark}</span><div><div>${esc(r.title)} <span class="muted small">· ${esc(label)}</span></div>${r.detail ? `<div class="d">${esc(r.detail)}</div>` : ""}</div></li>`;
   }).join("");
   $("suggestions").innerHTML = `
-    ${notice ? `<p class="insight-notice">${esc(notice)}</p>` : ""}
+    ${error ? `<p class="insight-notice">${esc(error)}</p>` : ""}
     <p class="msg error" id="reading-status" role="status"></p>
     ${state.errors.cards ? `<p class="insight-notice">${esc(state.errors.cards)}</p>` : ""}
-    ${scopeBar(c)}
+    ${scopeBar(c, sample)}
+    ${notice ? `<details class="sample-method"><summary>Other data limits</summary><p>${esc(notice)}</p></details>` : ""}
     ${tryingPanel(view.trying || [], view.scope)}
     ${items.length ? `<div class="grid suggestion-grid">${items.map(suggestionCard).join("")}</div>` : ""}
     ${setAsideList(view.snoozed || [], view.dismissed || [])}
     <details class="card checked">
       <summary>What was checked: ${fmt(items.length)} of ${fmt(checked.length)} suggested</summary>
       <ul class="cap">${rows}</ul>
-      <p class="note">Suggestions describe patterns in the loaded samples, not their causes. A branch with no pull request here is missing a matching one in the loaded data. Pull request suggestions cover the pull requests you opened in the last ${AUTHORED_DAYS} days plus those referenced in recent events. Sources open in your browser.</p>
+      <p class="note">Suggestions describe patterns in the loaded samples, not their causes. A branch with no pull request here is missing a matching one in the loaded data. Sources open in your browser.</p>
     </details>`;
 }
 
@@ -2636,6 +2730,8 @@ function tokenNote(operation) {
 // With two tokens: how many items of a merged source only one of them returned.
 function onlyNote(only, one, many) {
   if (!only) return "";
+  const answered = SLOTS.filter((slot) => Object.hasOwn(only, slot));
+  if (answered.length === 1) return ` Only the ${answered[0]} token returned a result.`;
   const parts = SLOTS.filter((slot) => only[slot]).map((slot) => `${fmt(only[slot])} ${only[slot] === 1 ? one : many} came only from the ${slot} token`);
   return parts.length ? ` ${parts.join(", and ")}.` : " Both tokens returned the same set.";
 }
@@ -3402,6 +3498,12 @@ function jumpTo(selector) {
 $("insights").addEventListener("click", (event) => {
   const button = event.target.closest("[data-suggestion]");
   if (!button) return;
+  if (state.suggestScope) {
+    state.suggestScope = "";
+    state.repoSample = null;
+    state.repoError = "";
+    renderSuggestions(computed());
+  }
   showTab("suggestions");
   jumpTo(`#suggestion-${CSS.escape(button.dataset.suggestion)}`);
 });
@@ -3418,10 +3520,17 @@ $("content").addEventListener("click", async (event) => {
   const status = $(statusId);
   if (status) status.textContent = opened ? "" : `Could not open ${page.textContent} in your browser.`;
 });
+$("suggestions").addEventListener("submit", async (event) => {
+  if (event.target.id !== "repository-search") return;
+  event.preventDefault();
+  await searchRepository(state.suggestScope || $("repository-name").value.trim());
+});
 $("suggestions").addEventListener("change", (event) => {
   if (event.target.id !== "suggest-scope") return;
   state.suggestScope = event.target.value;
-  renderAll();
+  state.repoSample = null;
+  state.repoError = "";
+  renderSuggestions(computed());
   $("suggest-scope")?.focus();
 });
 $("suggestions").addEventListener("click", async (event) => {
@@ -3546,6 +3655,7 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   globalThis.DESK_TEST.setState = (patch) => { Object.assign(state, patch); };
   Object.assign(globalThis.DESK_TEST, {
     getState: () => state,
+    searchRepository,
     search: (repo) => state.public
       ? loadPublicPullRequests(state, state.user.login, repo)
       : loadPullRequestSearch(state, state.user.login, "authoredPullRequests", repo),

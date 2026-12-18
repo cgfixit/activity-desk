@@ -271,3 +271,43 @@ test("public repository reads stop at three pages and disclose unusable rows and
   assert.equal(next.loaded, 100);
   assert.equal(insights.completePullRequestSearch(next), false);
 });
+
+test("Suggestions compares direct and filtered medians without mutating account data or accepting a stale read", async () => {
+  const pr = (number, seconds) => ({
+    repo: "org/tool", author: "me", number, title: "Synthetic", state: "closed",
+    createdAt: "2026-06-01T12:00:00Z", mergedAt: new Date(Date.parse("2026-06-01T12:00:00Z") + seconds * 1000).toISOString(),
+  });
+  const subset = [pr(1, 360), pr(2, 420), pr(3, 510)];
+  const info = Object.fromEntries(subset.map((p) => [insights.prKey(p.repo, p.number), insights.normalizeSearchPullRequest(p)]));
+  const authored = { info, loaded: 3, total: 50, days: 90, capped: true };
+  const all = [...subset, pr(4, 75), pr(5, 96)];
+  const result = { ok: true, body: JSON.stringify({ total: all.length, items: all }) };
+  let answer = () => result;
+  const desk = loadRenderer({ github: () => answer() });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ public: true, user: { login: "me" }, refreshedAt: new Date("2026-06-05T12:00:00Z"),
+    suggestScope: "org/tool", prInfo: info, prLookup: { authored } });
+  assert.match(desk.suggestionsHtml(), /Account filter.*3 of 50 \(capped\)/);
+  assert.match(desk.suggestionsHtml(), /This filter may miss work/);
+  await desk.searchRepository("org/tool");
+  const direct = desk.suggestionsHtml();
+  assert.match(direct, /From account search.*3 opened · 3 merged · 7m 00s/);
+  assert.match(direct, /From repository search.*5 opened · 5 merged · 6m 00s/);
+  assert.equal(desk.getState().prLookup.authored, authored);
+  assert.deepEqual(Object.keys(desk.getState().prInfo), ["org/tool#1", "org/tool#2", "org/tool#3"]);
+  answer = () => ({ ok: false, status: 429 });
+  await desk.searchRepository("org/tool");
+  assert.match(desk.suggestionsHtml(), /10 searches a minute/);
+  assert.match(desk.suggestionsHtml(), /5 opened · 5 merged/);
+  answer = () => ({ ok: true, body: JSON.stringify({ total: 2, items: [] }) });
+  await desk.searchRepository("org/tool");
+  assert.match(desk.suggestionsHtml(), /Keeping the previous repository result/);
+  const pending = Promise.withResolvers();
+  answer = () => pending.promise;
+  const read = desk.searchRepository("org/tool");
+  desk.setState({ suggestScope: "", repoSample: null });
+  pending.resolve(result);
+  await read;
+  assert.equal(desk.getState().repoSample, null);
+  assert.doesNotMatch(desk.suggestionsHtml(), /From repository search/);
+});
