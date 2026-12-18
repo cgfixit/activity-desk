@@ -63,6 +63,7 @@ const initialState = {
   feedbackError: null,
   repoSample: null,
   repoPending: "",
+  repoRequests: 0,
   repoError: "",
   rateLimit: null,
   tokenMeta: null,
@@ -199,7 +200,11 @@ async function api(account, operation, args, slot) {
   const result = await window.desk.github(operation, args, slot);
   if (account !== state) throw new Error("Session changed.");
   // A request the main process refused before sending (status 400 without a response) costs nothing.
-  if (result.via != null || result.status === 0) account.ledger[operation] = (account.ledger[operation] || 0) + 1 + (result.skipped?.length || 0);
+  if (result.via != null || result.status === 0) {
+    const count = 1 + (result.skipped?.length || 0);
+    if (account.repoPending) account.repoRequests += count;
+    else account.ledger[operation] = (account.ledger[operation] || 0) + count;
+  }
   if (result.remaining != null) account.remaining = result.remaining;
   const accepted = recordToken(account, operation, result);
   if (result.ok && SLOTS.includes(result.via)) (account.answered[operation] || (account.answered[operation] = new Set())).add(result.via);
@@ -733,6 +738,7 @@ async function refreshPublic() {
   account.tokenMeta = null;
   account.answered = {};
   account.ledger = {};
+  account.repoRequests = 0;
   setBusy("Loading the public profile…");
   try {
     const { data: user } = await api(account, "profile");
@@ -801,6 +807,7 @@ async function refresh() {
   account.tokenMeta = null;
   account.answered = {};
   account.ledger = {};
+  account.repoRequests = 0;
   setBusy("Loading your profile…");
   try {
     const { data: user } = await api(account, "profile");
@@ -1782,7 +1789,7 @@ const LEAK_ONE = {
 function agentCard(a, chance) {
   const second = state.prLookup?.commits?.second || null;
   if (!a) return noOutcomes();
-  if (!a.opened) return `<p class="note">You opened no pull requests in the last ${AUTHORED_DAYS} days that ${dual(state) ? "either token" : "this token"} can read.</p>`;
+  if (!a.opened) return '<p class="note">No pull requests of yours were found in the loaded sample.</p>';
   if (!a.branchKnown) return `<p class="note">${state.public ? "Needs a token. GitHub's public search lists pull requests without branch names, and the loaded public events named none of their branches, so agent work cannot be told apart from yours." : "No branch names loaded for the pull requests you opened, so agent work cannot be told apart from yours."}</p>`;
   const t = a.total;
   const ai = a.ai;
@@ -1914,7 +1921,7 @@ function workWaitCard(o, chance) {
   if (state.public) return `<p class="note">Working and waiting needs a token. ${PUBLIC_PR_GAP}</p>`;
   if (!o) return noOutcomes();
   const c = state.prLookup.commits;
-  if (!o.merged) return `<p class="note">You merged no pull requests in the last ${AUTHORED_DAYS} days that this token can read.</p>`;
+  if (!o.merged) return '<p class="note">No merges of yours were found in the loaded pull requests.</p>';
   const s = o.split;
   const read = c ? `Last-commit times loaded for ${fmt(c.found)} of ${fmt(c.asked)} merges${c.asked < c.total ? ` (the newest ${fmt(c.asked)} of ${fmt(c.total)})` : ""}.` : "Last-commit times were not requested.";
   if (!s) {
@@ -1933,7 +1940,7 @@ function workWaitCard(o, chance) {
 function snapshotCard(snap) {
   const h = state.savedHistory;
   if (state.public) return '<p class="note">Weekly numbers need a token. A username alone does not show whose saved history to open.</p>';
-  if (!h || !h.enabled) return '<p class="note">Turn on saved history in Data &amp; access to keep one snapshot a week of your merge time, follow-up fixes, open work, and waiting. Changes appear from the second week.</p>';
+  if (!h || !h.enabled) return '<p class="note">Turn on saved history in Data &amp; access to keep one snapshot a week of your merge time, merges named in fix titles, open work and waiting. Changes appear from the second week.</p>';
   if (!snap || snap.weeks < 2) {
     const status = snap?.latest ? `First snapshot saved for the week of ${esc(snap.latest)}. Changes appear when a second week is saved.`
       : "The first snapshot will appear after a successful save.";
@@ -1950,11 +1957,10 @@ function snapshotCard(snap) {
 }
 const noOutcomes = () => `<p class="note">${esc(state.errors.authored || "The search for pull requests you opened did not load, so there are no outcomes to compare.")}</p>`;
 
-// Whether merges needed a follow-up fix, and which kind of merge needed one more often.
 function reworkCard(o, budget) {
   if (!o) return noOutcomes();
   const r = o.rework;
-  if (!r.merged) return `<p class="note">You merged no pull requests in the last ${AUTHORED_DAYS} days that this token can read.</p>`;
+  if (!r.merged) return '<p class="note">No merges of yours were found in the loaded pull requests.</p>';
   const ratio = (x) => `${fmt(x.followed)} / ${fmt(x.n)}`;
   const chance = (g) => (g.p == null ? "—" : `${(budget ? beyond(budget, `rework:${g.key}`, g.p) : g.clear) ? "Beyond chance" : "Within chance"} (${oftenPct(g.p)})`);
   const table = r.groups.length ? `<table class="compare"><caption class="note">Settled merges named by fix titles, by group</caption>
@@ -2385,6 +2391,10 @@ async function searchRepository(repo) {
       account.repoPending = "";
       setBusy("");
       renderSuggestions(computed());
+      const budget = $("repository-budget");
+      if (budget) budget.textContent = repositoryBudget();
+      const remaining = $("last-remaining");
+      if (remaining) remaining.textContent = account.remaining ?? "—";
       $("repository-submit")?.focus();
     }
   }
@@ -2406,6 +2416,11 @@ function suggestionSample(c) {
   const filtered = repo && account ? memo("sample:filtered", [account.info, repo], () => I.scopePullRequests(account.info, repo)) : null;
   return { repo, load, filtered, info: direct?.load.info || filtered || load?.info,
     source: direct ? "direct" : repo ? "filtered" : "account", at: direct?.at || state.refreshedAt };
+}
+
+function repositoryBudget() {
+  const n = state.repoRequests;
+  return n ? `Repository searches used ${fmt(n)} ${state.public ? "Search" : "GraphQL"} ${n === 1 ? "request" : "requests"} since the last refresh.` : "";
 }
 
 function scopeBar(c, sample) {
@@ -2443,7 +2458,7 @@ function scopeBar(c, sample) {
     ${source === "filtered" && !I.completePullRequestSearch(load) ? '<p class="note">This filter may miss work. Search this repository for its own sample.</p>' : ""}
     ${extra ? `<p class="note">${esc(extra)}</p>` : ""}
     <details class="sample-method"><summary>How this sample works</summary>
-      <p>Filters use loaded work. Search asks GitHub for up to ${AUTHORED_PAGES * 100} PRs opened by this account${state.public ? " in public repositories" : " per token"}. The result lasts until you change scope or refresh. Different samples and read times can change the median. ${esc(joined)}${esc(checks)} ${esc(method)}</p>
+      <p>Filtering uses loaded work. A repository search reads up to ${AUTHORED_PAGES * 100} PRs opened by this account${state.public ? " in public repositories. Public searches share a limit of 10 requests a minute." : " per token and can also read commit and setup details."} ${esc(repositoryBudget())} The result lasts until you change scope or refresh. Different samples and read times can change the median. ${esc(joined)}${esc(checks)} ${esc(method)}</p>
       <p>The weekly review and medians use authored search results only. Other suggestions can also use PRs mentioned in events. A search by opening date can miss older PRs merged this week.</p>
     </details>
   </div>`;
@@ -2745,7 +2760,7 @@ function renderMeta(c) {
       <dt>Last refreshed</dt><dd>${state.refreshedAt ? esc(state.refreshedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })) : "—"}</dd>
       <dt>New since marked seen</dt><dd>${fmt(ev.fresh)} events, ${fmt(freshConversations())} comments from others</dd>
       <dt>Marked seen at</dt><dd>${state.lastSeen ? esc(new Date(state.lastSeen).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })) : "—"}</dd>
-      <dt>Last response's remaining limit</dt><dd>${esc(state.remaining ?? "—")}</dd>
+      <dt>Last response's remaining limit</dt><dd id="last-remaining">${esc(state.remaining ?? "—")}</dd>
     </dl>
     <p class="note">From whichever GitHub response arrived last, REST or GraphQL. See <strong>Rate-limit budget</strong> for both.</p>
   </article>`);
@@ -2786,7 +2801,7 @@ function fixList(c) {
   const privateAccess = I.privateEventAccess(c.ev, { publicView: state.public, fineGrained: fine, hasEvents: Boolean(c.ev?.total) });
   if (privateAccess.tip) add("tip", privateAccess.tipTitle, privateAccess.tipDetail, { page: "fine-grained", label: "Create a fine-grained token" });
   if (!state.public && state.savedHistory?.enabled === false) {
-    add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, follow-up fixes, open work, and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
+    add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, merges named in fix titles, open work and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
   }
   if (state.errors.setup) add("tip", "Part of the repository setup is unread", `${state.errors.setup} Where a value is unread, the suggestions do not treat it as missing.`);
   if (state.errors.commits) add("tip", "Some last-commit times are missing", `${state.errors.commits} Working and waiting counts only merges with a commit time. GitHub did not name a missing permission for this read.`);
@@ -2891,7 +2906,8 @@ function ledgerSection() {
   return `<h4>This refresh</h4>
     <table class="compare ledger"><thead><tr><th scope="col">Read</th><th scope="col">Limit</th><th scope="col">Requests</th></tr></thead>
     <tbody>${entries.map(([op, n]) => `<tr><th scope="row">${esc(OPERATION_LABELS[op] || op)}</th><td>${esc(BUCKET_LABELS[bucketOf(op)])}</td><td>${fmt(n)}</td></tr>`).join("")}</tbody></table>
-    <p class="note">${esc(lines.join(" "))} A read retried with the other token counts twice.</p>`;
+    <p class="note">${esc(lines.join(" "))} A read retried with the other token counts twice.</p>
+    <p class="note" id="repository-budget">${esc(repositoryBudget())}</p>`;
 }
 
 const OPERATION_LABELS = {
@@ -3003,7 +3019,7 @@ function historyCard() {
   const head = '<article class="card"><h3>Saved history</h3>';
   if (!h) return `${head}<p class="note">${esc(state.errors.history || "Saved history loads with repository traffic.")}</p></article>`;
   if (h.enabled === false) {
-    return `${head}<p class="big">Off. Nothing is saved on this Mac.</p>
+    return `${head}<p class="big">Off. New traffic and weekly snapshots are not being saved.</p>
       <p class="note">Footprint shows only the 14 days GitHub keeps. Turning this on saves daily traffic, star and fork counts, and referring sites for repositories you own, encrypted, for up to 400 days. Turning it on refreshes so today's traffic is saved.</p>
       <button class="btn ghost" type="button" data-action="history-on">Turn on saved history</button></article>`;
   }

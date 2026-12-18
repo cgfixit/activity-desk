@@ -281,12 +281,12 @@ test("Suggestions compares direct and filtered medians without mutating account 
   const info = Object.fromEntries(subset.map((p) => [insights.prKey(p.repo, p.number), insights.normalizeSearchPullRequest(p)]));
   const authored = { info, loaded: 3, total: 50, days: 90, capped: true };
   const all = [...subset, pr(4, 75), pr(5, 96)];
-  const result = { ok: true, body: JSON.stringify({ total: all.length, items: all }) };
+  const result = { ok: true, via: "public", body: JSON.stringify({ total: all.length, items: all }) };
   let answer = () => result;
   const desk = loadRenderer({ github: () => answer() });
   await new Promise((resolve) => setTimeout(resolve, 0));
   desk.setState({ public: true, user: { login: "me" }, refreshedAt: new Date("2026-06-05T12:00:00Z"),
-    suggestScope: "org/tool", prInfo: info, prLookup: { authored } });
+    suggestScope: "org/tool", prInfo: info, prLookup: { authored }, ledger: { authoredPullRequests: 3 } });
   assert.match(desk.suggestionsHtml(), /Account filter.*3 of 50 \(capped\)/);
   assert.match(desk.suggestionsHtml(), /This filter may miss work/);
   await desk.searchRepository("org/tool");
@@ -294,10 +294,13 @@ test("Suggestions compares direct and filtered medians without mutating account 
   assert.match(direct, /From account search.*3 opened · 3 merged · 7m 00s/);
   assert.match(direct, /From repository search.*5 opened · 5 merged · 6m 00s/);
   assert.equal(desk.getState().prLookup.authored, authored);
+  assert.equal(desk.getState().ledger.authoredPullRequests, 3);
+  assert.match(direct, /Repository searches used 1 Search request/);
   assert.deepEqual(Object.keys(desk.getState().prInfo), ["org/tool#1", "org/tool#2", "org/tool#3"]);
-  answer = () => ({ ok: false, status: 429 });
+  answer = () => ({ ok: false, status: 429, via: "public" });
   await desk.searchRepository("org/tool");
   assert.match(desk.suggestionsHtml(), /10 searches a minute/);
+  assert.match(desk.suggestionsHtml(), /Repository searches used 2 Search requests/);
   assert.match(desk.suggestionsHtml(), /5 opened · 5 merged/);
   answer = () => ({ ok: true, body: JSON.stringify({ total: 2, items: [] }) });
   await desk.searchRepository("org/tool");
