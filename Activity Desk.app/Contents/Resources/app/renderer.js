@@ -107,8 +107,8 @@ const savedSlots = (account) => SLOTS.filter((slot) => account.tokens[slot]);
 // ---------- helpers ----------
 function esc(value) {
   return String(value ?? "")
-    .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+    .replaceAll(/&/g, "&amp;").replaceAll(/</g, "&lt;").replaceAll(/>/g, "&gt;")
+    .replaceAll(/"/g, "&quot;").replaceAll(/'/g, "&#39;");
 }
 const fmt = (n) => (n == null || Number.isNaN(n) ? "—" : Number(n).toLocaleString());
 const pct = (x) => (x == null || !Number.isFinite(x) ? "—" : `${Math.round(x * 100)}%`);
@@ -2423,6 +2423,13 @@ function repositoryBudget() {
   return n ? `Repository searches used ${fmt(n)} ${state.public ? "Search" : "GraphQL"} ${n === 1 ? "request" : "requests"} since the last refresh.` : "";
 }
 
+function pickedSuggestScope(value) {
+  if (value === "") return "";
+  if (state.repoSample?.repo === value) return state.repoSample.repo;
+  const found = state.user && I.scopeRepos(state.prInfo, state.user.login).find((r) => r.repo === value);
+  return found ? found.repo : null;
+}
+
 function scopeBar(c, sample) {
   const { repo, load, filtered, source, at } = sample;
   const direct = c.scoped?.direct;
@@ -3745,7 +3752,13 @@ $("suggestions").addEventListener("change", (event) => {
     return;
   }
   if (event.target.id !== "suggest-scope") return;
-  state.suggestScope = event.target.value;
+  const next = pickedSuggestScope(event.target.value);
+  if (next == null) {
+    renderSuggestions(computed());
+    $("suggest-scope")?.focus();
+    return;
+  }
+  state.suggestScope = next;
   state.repoSample = null;
   state.repoError = "";
   renderSuggestions(computed());
