@@ -8,6 +8,7 @@ const app = path.resolve(__dirname, "../Activity Desk.app/Contents/Resources/app
 const insights = require(path.join(app, "insights.js"));
 
 function element() {
+  const listeners = new Map();
   return new Proxy({
     disabled: false,
     hidden: false,
@@ -19,6 +20,14 @@ function element() {
     dataset: {},
     style: {},
     classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) || []) fn(event);
+      return true;
+    },
   }, {
     get(target, prop) {
       if (prop in target) return target[prop];
@@ -60,6 +69,7 @@ function loadRenderer(bridge = {}) {
   for (const file of ["insights.js", "notes.js", "renderer.js"]) {
     vm.runInContext(fs.readFileSync(path.join(app, file), "utf8"), context, { filename: file });
   }
+  context.DESK_TEST.element = (id) => document.getElementById(id);
   return context.DESK_TEST;
 }
 
@@ -452,4 +462,41 @@ test("weekly feedback waits for acknowledgement and a late reply stays on its or
   await denied.rateReview({ rating: "incorrect" });
   assert.match(denied.suggestionsHtml(), /data-rating="addressed" aria-pressed="true"/);
   assert.match(denied.suggestionsHtml(), /Storage unavailable/);
+});
+
+test("Suggestions scopes from the repository picker and keeps a payload out of HTML", async () => {
+  const repo = "org/tool";
+  const payload = `org/tool"><img src=x onerror=alert(1)>`;
+  const merged = (name, number) => ({
+    number, title: "Synthetic", repo: name, author: "me", merged: true, state: "MERGED",
+    createdAt: "2026-06-01T00:00:00Z", mergedAt: "2026-06-02T00:00:00Z",
+  });
+  const info = Object.fromEntries([1, 2, 3].map((n) => [insights.prKey(repo, n), merged(repo, n)]));
+  const authored = { info, loaded: 3, total: 3, days: 90 };
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ user: { login: "me", id: 1 }, refreshedAt: new Date("2026-06-08T00:00:00Z"),
+    prInfo: info, prLookup: { authored } });
+  const account = desk.suggestionsHtml();
+  assert.match(account, /id="suggest-scope"/);
+  assert.match(account, /<option value="org\/tool">org\/tool<\/option>/);
+  assert.match(account, /Account search/);
+
+  desk.element("suggestions").dispatchEvent({ type: "change", target: { id: "suggest-scope", value: repo } });
+  assert.equal(desk.getState().suggestScope, repo);
+  const filtered = desk.suggestionsHtml();
+  assert.match(filtered, /Account filter/);
+  assert.match(filtered, /<option value="org\/tool" selected>org\/tool<\/option>/);
+
+  desk.element("suggestions").dispatchEvent({ type: "change", target: { id: "suggest-scope", value: payload } });
+  assert.equal(desk.getState().suggestScope, repo);
+  assert.doesNotMatch(desk.suggestionsHtml(), /<img src=x/);
+  assert.doesNotMatch(desk.suggestionsHtml(), /onerror=alert/);
+
+  desk.setState({ suggestScope: payload, repoSample: { repo: payload, at: new Date("2026-06-08T00:00:00Z"),
+    load: { info: {}, loaded: 0, total: 0, days: 90 } } });
+  const injected = desk.suggestionsHtml();
+  assert.match(injected, /org\/tool&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(injected, /<img src=x/);
+  assert.doesNotMatch(injected, /"><img/);
 });
