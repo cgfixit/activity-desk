@@ -201,7 +201,7 @@ test("the operator queue sorts open agent pull requests by what they wait on", (
   assert.equal(queue.title, "Review open agent pull requests with completed checks");
   assert.equal(queue.metric.value, 3);
   assert.match(queue.targets[0].text, /^me\/app #7 \(Claude\): checks passed, open \d+ days$/);
-  assert.deepEqual(queue.reading, ["dora-wip", "gh-auto-merge"]);
+  assert.deepEqual(queue.reading, ["dora-wip", "gh-auto-merge", "gousios-2014", "dey-2020"]);
   // None ready: the card leads with sending the failing ones back.
   const red = read(account([
     ...rows(6, (i) => [`claude/t${i}`, "MERGED", { checks: "passed" }]),

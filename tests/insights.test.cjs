@@ -557,14 +557,14 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
 
   const s = insights.deriveSuggestions({ login: "me", now: outcomeNow, prPatterns: prs, review, prInfo, outcomes: o, observations });
   assert.deepEqual(s.items.map((i) => [i.tone, i.confirmed, i.id]), [
-    ["warn", true, "trace-follow-up-fixes"], ["warn", true, "settle-stale-prs"], ["warn", false, "review-before-merge"], ["info", true, "smaller-prs"],
+    ["warn", true, "settle-stale-prs"], ["warn", true, "trace-follow-up-fixes"], ["warn", false, "review-before-merge"], ["info", true, "smaller-prs"],
   ]);
-  const trace = s.items[0];
+  const trace = s.items[1];
   assert.deepEqual(trace.patterns, [{ id: "fixes-follow-merges", title: "Fix titles named 8 of your 27 settled merges within 3 days" }]);
-  assert.deepEqual(trace.reading, ["dora-metrics"]);
+  assert.deepEqual(trace.reading, ["dora-metrics", "brown-2001"]);
   assert.equal(trace.targets[0].text, "me/app #15 (807 lines, agent): #16 followed after 6.0 h");
   assert.match(trace.act[1][0], /^Start with agent pull requests/);
-  assert.match(s.items[1].seen, /^2 pull requests you opened have been open longer than 31 h\. 90% of your 28 merges finished within 31 h/);
+  assert.match(s.items[0].seen, /^2 pull requests you opened have been open longer than 31 h\. 90% of your 28 merges finished within 31 h/);
   // The agent rule ends in the same advice as the review rule, so it is shown inside it.
   const second = s.items[2];
   assert.deepEqual(second.folded, ["Review agent pull requests like a colleague's work"]);
@@ -1063,8 +1063,10 @@ test("working alone, review findings and cards point at AI review and checks, no
   assert.equal(observations.some((o) => /reviewed only by bots|You merged \d+ of your/.test(o.title)), false, "no colleague-review findings when solo");
   const card = suggestions.items.find((i) => i.id === "review-before-merge");
   assert.equal(card.title, "Put an AI review and a required check in front of every merge");
-  assert.deepEqual(card.reading, ["gh-copilot-review", "gh-rulesets"]);
-  assert.deepEqual(card.metric, { label: "Merges with no AI review", value: 0.5, unit: "share" });
+  assert.deepEqual(card.reading, ["gh-copilot-review", "gh-rulesets", "brown-2001"]);
+  // The tracked share carries the 95% range of its 14 of 28 (statsmodels proportion_confint, method "wilson").
+  assert.deepEqual({ ...card.metric, range: [card.metric.range.low.toFixed(6), card.metric.range.high.toFixed(6)] },
+    { label: "Merges with no AI review", value: 0.5, unit: "share", range: ["0.326331", "0.673669"] });
   for (const id of ["faster-first-review", "spread-reviews"]) {
     assert.match(suggestions.checked.find((c) => c.id === id).detail, /You work alone in this window/);
   }
@@ -1096,7 +1098,7 @@ test("agent cards: brief agents fires on closed attempts, route-agents waits on 
   const s = insights.deriveSuggestions({ login: "me", now: "2026-12-01T00:00:00Z", agents });
   const card = s.items.find((i) => i.id === "brief-agents");
   assert.match(card.seen, /^3 of 5 finished agent pull requests closed without merging \(Codex 3 of 3, Claude 0 of 2\)/);
-  assert.deepEqual(card.reading, ["watanabe-2025", "gh-agent-instructions"]);
+  assert.deepEqual(card.reading, ["watanabe-2025", "gh-agent-instructions", "brown-2001"]);
   assert.equal(card.targets[0].text, "me/x #1 (Codex): closed without merging");
   assert.equal(s.checked.find((c) => c.id === "route-agents").status, "short");
   const { suggestions } = agentAccount();

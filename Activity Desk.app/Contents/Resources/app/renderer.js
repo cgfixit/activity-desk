@@ -1755,6 +1755,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
       <article class="card"><h4>Follow-through</h4>${sourceTag("Recent events")}${followCard(follow)}</article>
       <article class="card"><h4>After the merge</h4>${sourceTag("Pull requests you opened")}${reworkCard(outcomes, chance)}</article>
       <article class="card"><h4>Open work</h4>${sourceTag("Pull requests you opened")}${openWorkCard(outcomes, chance)}</article>
+      <article class="card insight-wide"><h4>How long pull requests stay open</h4>${sourceTag("Pull requests you opened")}${lifetimeCard(outcomes)}</article>
       <article class="card"><h4>Working and waiting</h4>${sourceTag("Pull requests you opened")}${workWaitCard(outcomes, chance)}</article>
       <article class="card"><h4>Week by week</h4>${sourceTag("Saved history")}${snapshotCard(snapshots)}</article>
       <article class="card insight-wide"><h4>Review turnaround</h4>${sourceTag("Pull requests you opened")}${reviewCard(review, pr)}</article>
@@ -1988,7 +1989,36 @@ function openWorkCard(o, chance) {
     ${stats([["Half your merges finish within", b ? hoursLabel(b.medianHours) : "—"], ["90% finish within", b ? hoursLabel(b.p90Hours) : "—"], ["Open past your usual time", b ? `${fmt(o.overdue.length)} / ${fmt(f.openNow.length)}` : "—"]])}
     ${split}
     <p class="note">${load}${late}</p>
-    <p class="note">Each pull request you opened counts as open from creation until it merged, closed, or now${f.peak ? `; the most at once came on ${esc(f.peak.at)}` : ""}. Your usual time comes from your own merges once six are loaded, and an open pull request is past it when it is older than 90% of them took, and at least a day old.${f.unknownEnd ? ` ${fmt(f.unknownEnd)} closed ${f.unknownEnd === 1 ? "pull request has" : "pull requests have"} no recorded close time and ${f.unknownEnd === 1 ? "is" : "are"} left out.` : ""} Pull requests opened before the ${AUTHORED_DAYS}-day window are not loaded, so the earliest counts run low.</p>`;
+    <p class="note">Each pull request you opened counts as open from creation until it merged, closed, or now${f.peak ? `; the most at once came on ${esc(f.peak.at)}` : ""}. Your usual time comes from your own merges once six are loaded, and an open pull request is past it when it is older than 90% of them took, and at least a day old.${b?.medianRange ? ` With ${fmt(b.n)} merges, a 95% range for the half-way time runs from ${esc(hoursLabel(b.medianRange.low))} to ${esc(hoursLabel(b.medianRange.high))}.` : ""}${f.unknownEnd ? ` ${fmt(f.unknownEnd)} closed ${f.unknownEnd === 1 ? "pull request has" : "pull requests have"} no recorded close time and ${f.unknownEnd === 1 ? "is" : "are"} left out.` : ""} Pull requests opened before the ${AUTHORED_DAYS}-day window are not loaded, so the earliest counts run low.</p>`;
+}
+
+// What became of the pull requests you opened by each age, counting the ones that have not finished.
+function lifetimeCard(o) {
+  if (!o) return noOutcomes();
+  const l = o.lifetime;
+  if (!l) {
+    return `<p class="note">Needs ${fmt(I.LIFETIME_MIN)} pull requests you opened in the search, six of them merged. Merge times alone leave out a pull request that is still open or was closed unmerged, and this card counts those too once there are enough.</p>`;
+  }
+  // An age too few were watched past is still exact when nothing was still open short of it.
+  const exact = (hours) => l.curve.hours.filter((h) => h < hours).length === l.curve.ended.filter((h) => h < hours).length;
+  const at = (hours) => l.ages.find((a) => a.hours === hours) || (exact(hours) ? I.curveAt(l.curve, hours) : null);
+  const share = (a, key) => (a ? pct(a[key]) : "—");
+  const later = (a, key) => (a.later ? `${a.later[key] < 0.005 ? "None" : pct(a.later[key])}` : "—");
+  const reach = l.reachHours == null ? "a later age" : hoursLabel(l.reachHours);
+  const width = (x) => (Math.min(1, Math.max(0, x)) * 100).toFixed(1);
+  const rows = l.ages.map((a) => `<li class="bar split"><span class="name">${esc(a.label)}</span>
+      <span class="track" aria-hidden="true"><span class="fill" style="width:${width(a.merged)}%"></span><span class="fill closed" style="width:${width(a.closed)}%"></span></span>
+      <span class="num">${pct(a.merged)} merged</span></li>`).join("");
+  const table = l.ages.length ? `<table class="compare ages"><caption class="note">By age, as shares of what you opened</caption>
+      <thead><tr><th scope="col">After</th><th scope="col">Merged</th><th scope="col">Closed unmerged</th><th scope="col">Still open</th><th scope="col">Of those still open, merged by ${esc(reach)}</th><th scope="col">Still open at ${esc(reach)}</th><th scope="col">Watched that long</th></tr></thead>
+      <tbody>${l.ages.map((a) => `<tr><th scope="row">${esc(a.label)}</th><td>${pct(a.merged)}</td><td>${pct(a.closed)}</td><td>${pct(a.open)}</td><td>${later(a, "chance")}</td><td>${later(a, "open")}</td><td>${fmt(a.watched)}</td></tr>`).join("")}</tbody></table>` : "";
+  return `
+    ${stats([["Half of what you open merges within", l.medianHours == null ? "Not reached" : esc(hoursLabel(l.medianHours))], ["Merged within a day", share(at(24), "merged")], ["Merged within a week", share(at(168), "merged")]])}
+    ${rows ? `<ul class="bars lifetime">${rows}</ul>
+    <p class="note legend" aria-hidden="true"><span class="key merged"></span>Merged <span class="key closed"></span>Closed unmerged <span class="key open"></span>Still open</p>` : ""}
+    ${table}
+    <p class="note">${fmt(l.n)} pull requests from the search: ${fmt(l.merged)} merged, ${fmt(l.closed)} closed unmerged, ${fmt(l.open)} still open. Each counts for as long as it was watched: to its merge, its close, or now. One still open after three days stays in the count up to three days and drops out after, where a median of merge times leaves it out altogether (for these ${fmt(l.merged)} merges it is ${esc(hoursLabel(l.mergedMedianHours))}). Closing without merging is its own ending, not a merge that has not happened yet.</p>
+    <p class="note">An age is listed only while at least ${fmt(I.LIFETIME_MIN_WATCHED)} pull requests were watched past it. The last two share columns take the pull requests still open at that age and say how many had merged, and how many were still open, by ${esc(reach)}: the last age at which one finished while ${fmt(I.LIFETIME_MIN_WATCHED)} were still being watched. The rest had closed unmerged. One still open then may yet merge, so the merged share is what had happened by then, not what ever will. Both are given only where ${fmt(I.LIFETIME_MIN_WATCHED)} finished in between, and show — otherwise: a pull request that is still open says only that it lasted this long. The shares are estimates with no range attached. Draft time counts as open time. Pull requests known only from the Events feed are left out, since they were found by recent activity. The shares assume the pull requests you opened early and late in the window behave alike; a change in how you work partway through blurs them.</p>`;
 }
 
 function trajectoryCard(t) {
@@ -2234,7 +2264,7 @@ function cardActions(s) {
   const metric = s.metric ? ` data-metric="1"` : "";
   if (s.trying) {
     const m = s.metric;
-    const then = s.trying.then && s.trying.now ? `. ${esc(m.label)}: ${esc(s.trying.then)} then, ${esc(s.trying.now)} now` : "";
+    const then = s.trying.then && s.trying.now ? `. ${esc(m.label)}: ${esc(s.trying.then)} then, ${esc(s.trying.now)} now${s.trying.range ? ` (${esc(trialRange(s.trying.range))})` : ""}` : "";
     return `<div class="card-actions"><span class="trying-since">Trying since ${esc(shortDate(s.trying.at))}${then}</span>
       <button type="button" class="link" data-card="${esc(s.key)}" data-state="">Stop trying</button></div>`;
   }
@@ -2253,6 +2283,31 @@ function citedText(segments, numbers) {
   }).join("")}`).join(" ");
 }
 
+// A card that fired on a share shows the share, the range its sample leaves open, and the line it had
+// to reach. The bar says the same as the sentence: the band is the range, the tick is the line.
+function evidenceLine(e) {
+  if (!e) return "";
+  const at = (x) => (Math.min(1, Math.max(0, x)) * 100).toFixed(1);
+  const verdict = e.clear ? `all of it at or past the ${pct(e.line)} this card looks for`
+    : e.reaches ? `which reaches below the ${pct(e.line)} this card looks for, so read it as an early signal`
+    : `which only just clears the ${pct(e.line)} this card looks for, and an exact count on ${fmt(e.n)} does not, so read it as an early signal`;
+  // The verdict is decided before rounding, so a low end that rounds to the line says which side it is on.
+  const low = e.reaches && pct(e.low) === pct(e.line) ? `just under ${pct(e.line)}` : pct(e.low);
+  const text = `${fmt(e.k)} of ${fmt(e.n)} is ${pct(e.k / e.n)}. With ${fmt(e.n)} to go on, a 95% range for the share runs from ${low} to ${pct(e.high)}, ${verdict}.`;
+  return `<div class="evidence"><p class="basis">${esc(text)}</p>
+    <span class="span-track range" aria-hidden="true"><span class="span-fill${e.clear ? "" : " partial"}" style="left:${at(e.low)}%;width:${(Math.max(0.01, e.high - e.low) * 100).toFixed(1)}%"></span><span class="range-point" style="left:${at(e.k / e.n)}%"></span><span class="range-line" style="left:${at(e.line)}%"></span></span></div>`;
+}
+const evidenceTag = (e) => (!e ? "" : e.clear
+  ? '<span class="src confirmed" title="The whole 95% range for this share is at or past the line this card looks for.">Clear at this sample</span>'
+  : `<span class="src early" title="The share reached the line this card looks for, but ${e.reaches ? "its 95% range still reaches below it" : "on so few an exact count does not clear it"}.">Early signal</span>`);
+// How a trial's saved number sits against the range today's sample allows.
+function trialRange(range) {
+  if (!range) return "";
+  const span = `${range.low} to ${range.high}`;
+  return range.verdict === "within" ? `the old number is inside today's 95% range, ${span}`
+    : `the old number is ${range.edge ? "just " : ""}outside today's 95% range, ${span}: worth a look, not a settled change`;
+}
+
 function suggestionCard(s) {
   const numbers = new Map(s.reading.map((id, i) => [id, i + 1]));
   const reading = s.reading.map((id) => {
@@ -2264,10 +2319,11 @@ function suggestionCard(s) {
     `<button type="button" class="link" data-finding="${esc(f.id)}">${esc(f.title)}</button>`).join(" · ")}</p>` : "";
   const back = s.returned ? `<p class="returned">Back after you dismissed it on ${esc(shortDate(s.returned.at))}: ${esc(I.lowerFirst(s.returned.label))} was ${esc(s.returned.then)}, now ${esc(s.returned.now)}.</p>` : "";
   return `<article class="card suggestion ${esc(s.tone)}${s.trying ? " is-trying" : ""}" id="suggestion-${esc(s.id)}" tabindex="-1">
-    <div class="suggestion-tags"><span class="src area">${esc(s.area)}</span>${sourceTag(s.source)}${s.accountWide ? '<span class="src" title="The same in every repository view.">Account-wide</span>' : ""}${s.confirmed ? '<span class="src confirmed" title="The gap or correlation behind this suggestion passed its chance check.">Beyond chance</span>' : ""}</div>
+    <div class="suggestion-tags"><span class="src area">${esc(s.area)}</span>${sourceTag(s.source)}${s.accountWide ? '<span class="src" title="The same in every repository view.">Account-wide</span>' : ""}${s.confirmed ? '<span class="src confirmed" title="The gap or correlation behind this suggestion passed its chance check.">Beyond chance</span>' : ""}${evidenceTag(s.evidence)}</div>
     <h4>${esc(s.title)}</h4>
     ${back}
     ${s.basis ? `<p class="basis">Based on ${esc(s.basis)}</p>` : ""}
+    ${evidenceLine(s.evidence)}
     ${from}
     <dl class="suggestion-body">
       <dt>Seen</dt><dd>${esc(s.seen)}${also}</dd>
@@ -2297,7 +2353,7 @@ function tryingPanel(list, scope) {
   const row = (t) => {
     const series = t.series ? `Week by week ${t.series.before ? `from ${esc(shortDate(t.series.start))}, the last saved week before you started` : `since ${esc(shortDate(t.series.start))}`}: ${t.series.values.map((v) => (v ? esc(v.text) : "…")).join(" → ")}${t.series.same ? " (no change)" : t.series.better ? " (lower)" : " (not lower yet)"}` : "";
     const change = series ? `${esc(t.label || "")}. ${series}`
-      : t.then && t.now ? `${esc(t.label)}: ${esc(t.then)} → <strong>${esc(t.now)}</strong>${t.better == null ? "" : t.better ? " (lower)" : t.then === t.now ? " (no change)" : " (not lower yet)"}`
+      : t.then && t.now ? `${esc(t.label)}: ${esc(t.then)} → <strong>${esc(t.now)}</strong>${t.range ? ` (${esc(trialRange(t.range))})` : t.better == null ? "" : t.better ? " (lower)" : t.then === t.now ? " (no change)" : " (not lower yet)"}`
       : t.started && t.now ? `${esc(t.label)}: <strong>${esc(t.now)}</strong>. When you started, this card measured ${esc(I.lowerFirst(t.started.label))} (${esc(t.started.value)}), so the two are not compared.`
       : t.label ? `${esc(t.label)} is not measurable in the loaded data yet.` : "No number to follow for this card.";
     const where = t.showing ? "" : ` <span class="muted small">· ${t.status === "clear" ? "No longer suggested" : esc(SUGGESTION_STATUS[t.status]?.[2] || "")}</span>`;
@@ -2305,7 +2361,7 @@ function tryingPanel(list, scope) {
       <button type="button" class="link" data-card="${esc(t.key)}" data-state="">Stop</button></li>`;
   };
   return `<article class="card trying-panel"><h4>Trying</h4><ul class="cap">${list.map(row).join("")}</ul>
-    <p class="note">Each number covers the loaded window, the last ${AUTHORED_DAYS} days for pull requests, so a change you made shows up gradually as older work leaves the window.${weeklyNote(list, scope)}</p></article>`;
+    <p class="note">Each number covers the loaded window, the last ${AUTHORED_DAYS} days for pull requests, so a change you made shows up gradually as older work leaves the window.${list.some((t) => t.range && !t.series && t.then && t.now) ? " Where a number is a share of pull requests or a median, the old number is read against a 95% range for today's. The old number had a range about as wide, and a card is usually tried while its number is running high, so some fall back is expected with nothing changed. With nothing changed the old number still lands outside today's range about one time in six, so outside is where to look, not proof of a change." : ""}${weeklyNote(list, scope)}</p></article>`;
 }
 
 // Says where a trial's numbers come from: the weekly snapshots when saved history has them, or the
@@ -2600,6 +2656,50 @@ function rateReview(patch, focus) {
   if (review && state.feedback) return saveResponse({ ...responseFor(sample, review), ...patch }, focus);
 }
 
+// Whether the chosen week's counts sit inside what this account's weeks usually do. Each completed week
+// is one column, the band is the routine range, and the chosen week is outlined.
+function routineBlock(sample, r) {
+  const complete = I.completePullRequestSearch(sample.load);
+  const w = memo("routine", [sample.info, state.user.login, sample.repo, sample.at, sample.load.days, complete],
+    () => I.weeklyRoutine({ info: sample.info, login: state.user.login, repo: sample.repo, at: sample.at, days: sample.load.days, complete }));
+  if (!w) return "";
+  const short = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  const day = (week) => short.format(new Date(`${week}T00:00:00Z`));
+  const slots = Math.max(w.opened.weeks.length, w.merged.weeks.length);
+  const row = (m, noun, verb) => {
+    const i = m.weeks.indexOf(r.week);
+    if (m.short) return { text: `No routine range for pull requests ${verb}: ${m.short}.`, strip: "", flag: "" };
+    const low = Math.max(0, Math.ceil(m.lower - 1e-9));
+    const high = Math.floor(m.upper + 1e-9);
+    const top = Math.max(m.upper, ...m.values) || 1;
+    const size = (x) => ((x / top) * 100).toFixed(1);
+    const cols = m.values.map((v, k) => `<span class="${[m.flags[k] ? "out" : "", k === i ? "chosen" : ""].filter(Boolean).join(" ")}" style="height:${Math.max(2, Number(size(v))).toFixed(1)}%" title="${esc(`Week of ${day(m.weeks[k])}: ${fmt(v)} ${verb}`)}"></span>`).join("");
+    const flag = i < 0 ? "" : m.flags[i];
+    const where = i < 0 ? `The first week of the window is left out for merges, since merges of pull requests opened before the search are missing from it.`
+      : flag ? `This week's ${fmt(m.values[i])} is ${flag === "high" ? "above" : "below"} it.` : `This week's ${fmt(m.values[i])} is inside it.`;
+    const run = m.run && i >= m.run.from && i <= m.run.to ? ` It is one of ${fmt(m.run.to - m.run.from + 1)} weeks in a row ${m.run.side === "high" ? "above" : "below"} your average, which reads as a shift, not one odd week.` : "";
+    // Other weeks outside the range are coloured in the strip, so the text names them too.
+    const others = m.flags.map((f, k) => (f && k !== i ? `${day(m.weeks[k])} (${fmt(m.values[k])})` : "")).filter(Boolean);
+    const elsewhere = others.length ? ` Outside it in this window: the ${others.length === 1 ? "week" : "weeks"} of ${others.join(", ")}.` : "";
+    const label = `Pull requests ${verb} in each of ${fmt(m.weeks.length)} completed weeks, oldest first. Routine range ${fmt(low)} to ${fmt(high)} a week.`;
+    return {
+      flag: flag || (run ? "run" : ""),
+      text: `${noun}: across ${fmt(m.weeks.length)} completed weeks you ${verb} about ${fmt(Math.round(m.mean * 10) / 10)} a week, and a routine week runs from ${fmt(low)} to ${fmt(high)}. ${where}${run}${elsewhere}`,
+      // A week left out of one count keeps its slot, so the same week lines up in both strips.
+      strip: `<div class="weekly routine" role="img" aria-label="${esc(label)}"><i class="band" style="bottom:${size(m.lower)}%;height:${size(m.upper - m.lower)}%"></i>${'<span class="skip"></span>'.repeat(slots - m.weeks.length)}${cols}</div>`,
+    };
+  };
+  const rows = [row(w.opened, "Opened", "opened"), row(w.merged, "Merged", "merged")];
+  const ranged = [w.opened, w.merged].filter((m) => !m.short).length;
+  const reading = !ranged ? ""
+    : rows.some((x) => x.flag) ? "This week stands apart from your routine. Find what changed that week before crediting or blaming a practice below."
+    : "This week's counts do not stand apart from your routine, so a difference from last week is no reason to change course. With about a dozen weeks only a large change would show, so this does not say nothing changed.";
+  return `<div class="routine-block"><h4>A routine week?</h4>
+    ${rows.map((x) => `${x.strip}<p class="note">${esc(x.text)}</p>`).join("")}
+    ${reading ? `<p class="routine-reading">${esc(reading)}</p>` : ""}
+    <p class="note">Each completed UTC week counts once, so no pull request is in two columns. The band is your average week plus or minus 2.66 times the average change from one week to the next. A range is drawn only from a complete search of ten or more weeks that average three pull requests.</p></div>`;
+}
+
 function weeklyPanel(sample) {
   const r = reviewFor(sample);
   if (!r) return '<section class="card"><h3>Weekly retrospective</h3><p class="note">The authored search is unavailable. Refresh or search a repository to review a week.</p></section>';
@@ -2615,6 +2715,7 @@ function weeklyPanel(sample) {
     </div>
     <p class="weekly-counts">${limited ? "<strong>Limited sample</strong> · " : ""}${fmt(r.opened)} opened · ${fmt(r.merged)} merged <span class="muted">in loaded PRs</span></p>
     <p class="note">Opening and merge dates count separately. Four-week context runs from ${from} to ${to} UTC. ${clipped ? `This comparison is partial. The search starts with PRs opened on ${r.since}.` : "PRs opened before the search window can be missing."}</p>
+    ${routineBlock(sample, r)}
     <div class="weekly-grid">
       <div><h4>Keep doing</h4>${keepDoing(r)}</div>
       <div><h4>Reconsider</h4>${reconsider(r)}</div>

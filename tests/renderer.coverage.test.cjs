@@ -61,6 +61,7 @@ function loadRenderer(bridge = {}) {
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     console,
     DESK_TEST: {},
+    URL, // a suggestion card names the host of each source it cites
     setTimeout,
     clearTimeout,
   };
@@ -499,4 +500,144 @@ test("Suggestions scopes from the repository picker and keeps a payload out of H
   assert.match(injected, /org\/tool&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(injected, /<img src=x/);
   assert.doesNotMatch(injected, /"><img/);
+});
+
+// Pull requests as the public search shapes them, in one repository. rows: [days ago, hours open, outcome].
+function searched(rows, repo = "me/r", now = Date.parse("2026-11-20T12:00:00Z")) {
+  const iso = (t) => new Date(t).toISOString();
+  const info = Object.fromEntries(rows.map(([daysAgo, hours, outcome = "merged"], i) => {
+    const created = now - daysAgo * 864e5;
+    const end = outcome === "open" ? null : iso(created + hours * 36e5);
+    return insights.normalizeSearchPullRequest({ repo, number: i + 1, title: `Change ${i + 1}`, state: outcome === "open" ? "open" : "closed", draft: false,
+      author: "me", authorType: "User", createdAt: iso(created), closedAt: end, mergedAt: outcome === "merged" ? end : null });
+  }).map((pr) => [insights.prKey(pr.repo, pr.number), pr]));
+  const authored = { info, loaded: rows.length, total: rows.length, capped: false, partial: false, days: 90, public: true };
+  return { public: true, user: { id: 1, login: "me" }, prInfo: info, refreshedAt: new Date(now), errors: {}, events: [], liveEventIds: [], tokens: {}, cards: {},
+    prLookup: { authored, referenced: { total: 0, covered: 0, asked: 0, found: 0 }, commits: null } };
+}
+
+test("Patterns reads pull requests by age once the search has ten, six merged, and says what it needs before", async () => {
+  // Ten merges after 2, 5, ... 29 hours, two closed unmerged after 200 and 300, six still open for 2 to 30 days.
+  const rows = [...Array.from({ length: 10 }, (_, i) => [80 - i * 3, 2 + i * 3]), [50, 200, "closed"], [45, 300, "closed"],
+    ...[30, 20, 12, 8, 6, 2].map((days) => [days, null, "open"])];
+  const card = (html) => html.slice(html.indexOf("<h4>How long pull requests stay open</h4>"), html.indexOf("<h4>Working and waiting</h4>"));
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState(searched(rows));
+  const html = card(desk.patternsHtml());
+  assert.match(html, /<th scope="col">Of those still open, merged by 8 days<\/th><th scope="col">Still open at 8 days<\/th><th scope="col">Watched that long<\/th>/);
+  // By six hours 2 of 18 had merged. Eight more merged by 8 days, the last ending with five still watched:
+  // 8/18 over the 16/18 still open, and four in ten of those were still open then (8/18 x 4/5 after the
+  // close at 200 hours, with five watched). Past one day only three finished by
+  // then, so both shares are left unsaid, though ten and then seven were watched that long: still being
+  // open is not the same as never merging.
+  assert.match(html, /<th scope="row">6 hours<\/th><td>11%<\/td><td>0%<\/td><td>89%<\/td><td>50%<\/td><td>40%<\/td><td>16<\/td>/);
+  assert.match(html, /<th scope="row">1 day<\/th><td>44%<\/td><td>0%<\/td><td>56%<\/td><td>—<\/td><td>—<\/td><td>10<\/td>/);
+  assert.match(html, /<th scope="row">3 days<\/th><td>56%<\/td><td>0%<\/td><td>44%<\/td><td>—<\/td><td>—<\/td><td>7<\/td>/);
+  assert.match(html, /by 8 days: the last age at which one finished while 5 were still being watched/);
+  assert.match(html, /\(for these 10 merges it is 16 h\)/);
+  assert.match(html, /<dt>Half of what you open merges within<\/dt><dd>26 h<\/dd>/);
+  assert.match(html, /18 pull requests from the search: 10 merged, 2 closed unmerged, 6 still open\./);
+  assert.doesNotMatch(html, /30 days<\/th>/, "only one pull request was watched past 30 days");
+
+  const few = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  few.setState(searched(rows.slice(0, 8)));
+  const short = card(few.patternsHtml());
+  assert.match(short, /Needs 10 pull requests you opened in the search, six of them merged\./);
+  assert.doesNotMatch(short, /merged by/);
+});
+
+test("the age card keeps a share that is exact, and says Not reached where half never merge", async () => {
+  const card = (html) => html.slice(html.indexOf("<h4>How long pull requests stay open</h4>"), html.indexOf("<h4>Working and waiting</h4>"));
+  const stat = (html, label) => html.match(new RegExp(`<dt>${label}</dt><dd>([^<]*)</dd>`))[1];
+  // Forty merges within ten hours and nothing open: no pull request lasted a day, yet every one had merged by then.
+  const fast = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  fast.setState(searched(Array.from({ length: 40 }, (_, i) => [80 - i, 0.25 + i * 0.23])));
+  assert.deepEqual([stat(card(fast.patternsHtml()), "Merged within a day"), stat(card(fast.patternsHtml()), "Merged within a week")], ["100%", "100%"]);
+  // Six merges and nine still open for weeks: fewer than half merge, and one open for two days leaves a week unknown.
+  const slow = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  slow.setState(searched([...Array.from({ length: 6 }, (_, i) => [80 - i, 2 + i]), [2, null, "open"], ...Array.from({ length: 8 }, (_, i) => [20 + i, null, "open"])]));
+  const html = card(slow.patternsHtml());
+  assert.deepEqual([stat(html, "Half of what you open merges within"), stat(html, "Merged within a day"), stat(html, "Merged within a week")], ["Not reached", "40%", "40%"]);
+  // Twelve merges within twelve hours and three still open for 2, 5 and 10 hours: by a day nothing is
+  // watched and three have not finished, so the share is unknown, not 80%.
+  const young = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  young.setState(searched([...Array.from({ length: 12 }, (_, i) => [80 - i, 1 + i]), [2 / 24, null, "open"], [5 / 24, null, "open"], [10 / 24, null, "open"]]));
+  assert.equal(stat(card(young.patternsHtml()), "Merged within a day"), "—");
+});
+
+test("a card that fired on a share shows its range, tags an early signal, and escapes the repository name", async () => {
+  const payload = `org/tool"><img src=x onerror=alert(1)>`;
+  const card = (html) => {
+    const at = html.indexOf('id="suggestion-agree-before-building"');
+    return html.slice(html.lastIndexOf("<article", at), html.indexOf("</article>", at));
+  };
+  const account = (closed) => searched([...Array.from({ length: 10 - closed }, (_, i) => [60 - i * 3, 5]),
+    ...Array.from({ length: closed }, (_, i) => [40 - i * 3, 9, "closed"])], payload);
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState(account(4));
+  const early = card(desk.suggestionsHtml());
+  assert.match(early, /<span class="src early" title="[^"<]*">Early signal<\/span>/);
+  // 4 of 10: statsmodels gives the Wilson range as 0.168180 to 0.687326.
+  assert.match(early, /<div class="evidence"><p class="basis">4 of 10 is 40%\. With 10 to go on, a 95% range for the share runs from 17% to 69%, which reaches below the 30% this card looks for, so read it as an early signal\.<\/p>/);
+  assert.match(early, /<span class="span-fill partial" style="left:16\.8%;width:51\.9%"><\/span><span class="range-point" style="left:40\.0%"><\/span><span class="range-line" style="left:30\.0%"><\/span>/);
+  assert.match(early, /data-reading="brown-2001">Interval Estimation for a Binomial Proportion<\/button>/);
+  assert.match(early, /<li>org\/tool&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt; #7<\/li>/);
+  assert.doesNotMatch(desk.suggestionsHtml(), /<img|onerror=alert\(1\)>/);
+
+  // 9 of 10: the range starts at 0.595850, past the line.
+  desk.setState(account(9));
+  const clear = card(desk.suggestionsHtml());
+  assert.match(clear, />Clear at this sample<\/span>/);
+  assert.match(clear, /runs from 60% to 98%, all of it at or past the 30% this card looks for\./);
+  assert.doesNotMatch(clear, /Early signal|span-fill partial/);
+});
+
+test("the weekly panel draws a routine range from a complete search and says why a capped one has none", async () => {
+  const at = Date.parse("2026-06-08T00:00:00Z");
+  // Twelve completed weeks, opening and merging three and six in turn.
+  const rows = Array.from({ length: 12 }, (_, week) => Array.from({ length: week % 2 ? 6 : 3 }, (_, k) => [(12 - week) * 7 - k / 24 - 1, 1])).flat();
+  const block = (html) => html.slice(html.indexOf('<div class="routine-block">'), html.indexOf('<div class="weekly-grid">'));
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const state = searched(rows, "org/tool", at);
+  desk.setState(state);
+  const full = block(desk.suggestionsHtml());
+  assert.match(full, /<h4>A routine week\?<\/h4>/);
+  // Average 4.5, average change 3: 4.5 + 2.66 x 3 = 12.48, and the lower limit stops at 0.
+  assert.match(full, /Opened: across 12 completed weeks you opened about 4\.5 a week, and a routine week runs from 0 to 12\. This week&#39;s 6 is inside it\./);
+  assert.match(full, /Merged: across 11 completed weeks you merged about 4\.6 a week/);
+  assert.match(full, /aria-label="Pull requests opened in each of 12 completed weeks, oldest first\. Routine range 0 to 12 a week\."/);
+  assert.equal(full.match(/class="chosen"/g).length, 2, "the chosen week is outlined in both strips");
+  assert.match(full, /This week&#39;s counts do not stand apart from your routine/);
+
+  // The first week of the window is counted for opening but left out of merges.
+  desk.setState({ reviewWeek: "2026-03-16" });
+  const first = block(desk.suggestionsHtml());
+  assert.equal(first.match(/class="chosen"/g).length, 1);
+  assert.match(first, /The first week of the window is left out for merges, since merges of pull requests opened before the search are missing from it\./);
+  assert.match(first, /<span class="skip"><\/span>/);
+  desk.setState({ reviewWeek: null });
+
+  // A burst in the latest week: twenty opened against a routine of three to six.
+  const burst = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  burst.setState(searched([...rows, ...Array.from({ length: 14 }, (_, k) => [7 - k / 24 - 1.5, 1])], "org/tool", at));
+  const loud = block(burst.suggestionsHtml());
+  assert.match(loud, /This week&#39;s 20 is above it\./);
+  assert.match(loud, /<span class="out chosen"/);
+  assert.match(loud, /This week stands apart from your routine\. Find what changed that week/);
+  assert.doesNotMatch(loud, /do not stand apart/);
+
+  desk.setState({ prLookup: { ...state.prLookup, authored: { ...state.prLookup.authored, total: 300, capped: true } } });
+  const capped = block(desk.suggestionsHtml());
+  assert.match(capped, /<h4>A routine week\?<\/h4>/);
+  assert.match(capped, /No routine range for pull requests opened: needs a complete search: a capped or partial one leaves weeks short\./);
+  assert.match(capped, /No routine range for pull requests merged: needs a complete search/);
+  assert.doesNotMatch(capped, /class="weekly routine"|routine-reading|a routine week runs from/);
 });
