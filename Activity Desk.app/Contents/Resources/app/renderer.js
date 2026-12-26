@@ -975,8 +975,8 @@ async function refresh() {
     let conversations = flat?.usable ? { ...flat, loadedAt: new Date() } : null;
     const talkProblem = talk.reason?.message || talkData?.errors?.[0]?.message || "GitHub did not return a usable conversation search.";
     if (!conversations && account.conversations && account.user?.id === user.id) {
-      conversations = account.conversations;
-      errors.conversations = `Conversations did not refresh. ${talkProblem} Showing the previous load.`;
+      conversations = { ...account.conversations, stale: true };
+      errors.conversations = `Conversations did not refresh. ${talkProblem} Stream still shows the previous load.`;
     } else if (!conversations) errors.conversations = `Conversations did not load. ${talkProblem}`;
     else {
       const parts = [];
@@ -1078,6 +1078,19 @@ function summarizeCurrentEvents() {
   });
 }
 
+// Keep old conversations in Stream after a failed refresh, but never use them to decide
+// who needs a reply now. A repository filter inherits the limits of each source it filters.
+function waitingFor(authored, prInfo, requests, conversations, now) {
+  const waiting = I.summarizeWaiting({ requests, conversations, prInfo: authored ? prInfo : null, login: state.user?.login, now });
+  waiting.authoredLimited = Boolean(authored && !I.completePullRequestSearch(authored));
+  waiting.limited = [
+    waiting.authoredLimited && "pull requests you opened",
+    requests && (requests.limited || state.errors.requests) && "review requests",
+    conversations && (conversations.limitedPulls || state.errors.conversations) && "conversations",
+  ].filter(Boolean);
+  return waiting;
+}
+
 function computed() {
   const ev = summarizeCurrentEvents();
   const pr = I.summarizePullRequests(state.prInfo, state.user && state.user.login);
@@ -1098,7 +1111,8 @@ function computed() {
   const setup = state.prLookup.setup?.repos || null;
   const agents = a ? memo("agents", [state.prInfo, login, state.refreshedAt, outcomes, setup], () => I.summarizeAgentOps(state.prInfo, login, state.refreshedAt, outcomes, setup)) : null;
   const requests = state.requests ? I.summarizeReviewRequests(state.requests.search, state.user && state.user.login, state.refreshedAt) : null;
-  const waiting = I.summarizeWaiting({ requests, conversations: state.conversations, prInfo: a ? state.prInfo : null, login: state.user && state.user.login, now: state.refreshedAt });
+  const conversations = state.conversations?.stale ? null : state.conversations;
+  const waiting = waitingFor(a, state.prInfo, requests, conversations, state.refreshedAt);
   // One chance budget across every check on the page, which findings and suggestions both use.
   const chance = memo("chance", [prPatterns, outcomes, trajectory, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, trajectory, agents }));
   // Public search records carry no branch names, so a branch cannot be matched to its pull request there,
@@ -1125,16 +1139,16 @@ function computed() {
     // Public search records carry no branch names, so branches cannot be matched to pull requests there.
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
     prPatterns: prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? state.prInfo : null,
-    trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
+    trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations, token,
     collab: state.reviewed ? collab : null, requests, waiting, outcomes, agents, observations, chance, publicView: state.public,
   }), state.public ? {} : state.cards, state.refreshedAt, null, snapshots);
-  const scoped = scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests });
+  const scoped = scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests, conversations });
   return { years, ev, pr, notes, health, year: state.contributions, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, agents, observations, footprint, suggestions, chance, snapshots, scoped, requests, waiting };
 }
 
 // Suggestions for one repository: the pull request rules run on that repository's pull requests,
 // with their own chance budget, while feed, calendar, traffic, and token rules stay account-wide.
-function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests }) {
+function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests, conversations }) {
   const repo = state.suggestScope;
   if (!repo) return null;
   const login = state.user.login;
@@ -1155,14 +1169,14 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
   const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
   const inRepo = requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) };
-  const threads = state.conversations && { ...state.conversations, items: state.conversations.items.filter((c) => c.thread.repo === repo) };
-  const waiting = I.summarizeWaiting({ requests: inRepo, conversations: threads, prInfo: a ? prInfo : null, login, now });
+  const threads = conversations && { ...conversations, items: conversations.items.filter((c) => c.thread.repo === repo) };
+  const waiting = waitingFor(a, prInfo, inRepo, threads, now);
   const result = I.deriveSuggestions({
     login, now, scope: repo,
     ev: eventsLoaded ? ev : null, sessions: eventsLoaded ? sessions : null,
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
     prPatterns: a || prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
-    trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
+    trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations, token,
     collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public, requests: inRepo, waiting,
   });
   const cardScope = direct ? `${repo.toLowerCase()}@direct` : repo;
@@ -1174,7 +1188,8 @@ const WAITING_ROWS = 5;
 // opens on github.com from a link the main process builds.
 function waitingRow(item, detail) {
   const label = `${item.repo} #${item.number}`;
-  return `<li><span class="age${item.hours >= I.REQUEST_LATE_HOURS ? " late" : ""}" title="${esc(`Waiting since ${new Date(item.at).toLocaleString()}`)}">${esc(I.durationLabel(item.hours))}</span>
+  const clock = item.since === "opened" ? "Opened" : item.since === "team-estimate" ? "Estimated since" : "Waiting since";
+  return `<li><span class="age${item.since !== "opened" && item.hours >= I.REQUEST_LATE_HOURS ? " late" : ""}" title="${esc(`${clock} ${new Date(item.at).toLocaleString()}`)}">${esc(I.durationLabel(item.hours))}</span>
     <div><div class="t"><button type="button" class="link where-link" data-open-repo="${esc(item.repo)}" data-open-number="${item.number}" title="${esc(`Open ${label} on github.com`)}">${esc(`${shortRepo(item.repo)} #${item.number}`)}</button> ${esc(item.title)}</div>
     <div class="d">${esc(detail)}</div></div></li>`;
 }
@@ -1201,14 +1216,14 @@ function renderWaiting(c) {
   const unavailable = state.public ? NEEDS_TOKEN.requests : state.errors.requests || "Review requests did not load.";
   $("waiting").innerHTML = [
     waitingGroup("Review requests", r ? w.reviews : null, r ? "No open pull request asks you for a review." : unavailable, reviewDetail),
-    waitingGroup("Replies to answer", w.replies, state.conversations ? "No open thread you opened or wrote in ends with someone else's reply." : (state.public ? NEEDS_TOKEN.conversations : state.errors.conversations || "Conversations did not load."), replyDetail),
+    waitingGroup("Replies to answer", w.replies, w.replies ? "No open thread you opened or wrote in ends with someone else's reply." : state.errors.conversations || "Conversations did not load.", replyDetail),
     waitingGroup("Changes requested on your pull requests", state.prLookup.authored && !state.public ? w.changes : null, state.public ? "Review verdicts need a token. GitHub's public search lists pull requests without their reviews."
-      : state.prLookup.authored ? "No open pull request of yours has changes requested as its latest verdict." : state.errors.authored || "Pull requests you opened did not load.", changeDetail),
+      : state.prLookup.authored ? "No requested changes found in the complete review histories." : state.errors.authored || "Pull requests you opened did not load.", changeDetail),
   ].join("");
   const notes = [];
   if (r) notes.push(`Direct review requests are timed from the latest ask. For team requests, GitHub does not identify which pending team includes you. GitHub drops a request from the search once you review.${state.errors.requests ? ` ${state.errors.requests}` : ""}`);
   if (w.replies) notes.push("Replies come from Conversations: open threads you opened or wrote in, whose latest comment from a person is someone else's.");
-  if (w.unsure) notes.push(`${fmt(w.unsure)} open ${w.unsure === 1 ? "pull request has" : "pull requests have"} more than 10 reviews, so its latest verdict is unknown and it is left out.`);
+  if (w.unsure) notes.push(`${fmt(w.unsure)} open ${w.unsure === 1 ? "pull request has" : "pull requests have"} an incomplete review history. The latest verdict is unknown and left out.`);
   $("waiting-caption").textContent = w.count ? `${fmt(w.count)} ${w.count === 1 ? "item" : "items"}, oldest first` : "";
   $("waiting").insertAdjacentHTML("beforeend", notes.length ? `<p class="note waiting-note">${esc(notes.join(" "))}</p>` : "");
 }
@@ -1234,7 +1249,9 @@ function renderOverview(c) {
 
   // Waiting on you replaces the streak: a streak rewards activity for its own sake, while the queue
   // says what someone is blocked on. The streak stays in the contribution year's line.
-  const waitingParts = [w.reviews && `${fmt(w.reviews.length)} reviews`, w.replies && `${fmt(w.replies.length)} replies`, state.prLookup.authored && !state.public && `${fmt(w.changes.length)} changes requested`].filter(Boolean);
+  const waitingParts = [w.reviews && `${fmt(w.reviews.length)} ${w.reviews.length === 1 ? "review" : "reviews"}`,
+    w.replies && `${fmt(w.replies.length)} ${w.replies.length === 1 ? "reply" : "replies"}`,
+    state.prLookup.authored && !state.public && `${fmt(w.changes.length)} ${w.changes.length === 1 ? "change" : "changes"} requested`].filter(Boolean);
   const base = outcomes?.baseline;
   const kpis = [
     ["Contribution year", year ? fmt(year.total) : "—", year ? `${fmt(year.activeDays)} active days of ${fmt(year.dayCount)} · streak ${fmt(year.currentStreak)} d` : esc(state.errors.year || "")],

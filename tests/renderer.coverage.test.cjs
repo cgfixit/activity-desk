@@ -389,7 +389,8 @@ test("a repository's suggestions read only what waits on you there, under that r
   const info = Object.fromEntries([merged(1), merged(2), merged(3), pr("org/tool", 4, asked), pr("me/other", 5, asked)]);
   const ask = (repo, number) => ({ __typename: "PullRequest", number, title: "Ask", isDraft: false, createdAt: iso(3), additions: 1, deletions: 0,
     repository: { nameWithOwner: repo }, author: { __typename: "User", login: "mira" },
-    reviewRequests: { nodes: [{ requestedReviewer: { __typename: "User", login: "me" } }] }, timelineItems: { nodes: [] } });
+    reviewRequests: { nodes: [{ requestedReviewer: { __typename: "User", login: "me" } }] },
+    timelineItems: { nodes: [{ createdAt: iso(3), requestedReviewer: { __typename: "User", login: "me" } }] } });
   desk.setState({ user: { login: "me", id: 1 }, refreshedAt: new Date(now), prInfo: info, prLookup: { authored: { info, loaded: 5, total: 5, days: 90 } },
     requests: { search: { issueCount: 2, nodes: [ask("org/tool", 50), ask("me/other", 51)] } },
     conversations: insights.flattenConversations({ issues: { issueCount: 0, nodes: [] }, pullRequests: { issueCount: 0, nodes: [] } }, "me") });
@@ -412,6 +413,40 @@ test("a repository's suggestions read only what waits on you there, under that r
   assert.equal(card(), "");
   desk.setState({ suggestScope: "" });
   assert.match(card(), /data-card="unstick-open-prs"/);
+});
+
+test("a partial search or cached conversation cannot show a smaller trial count in any scope", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const repo = "org/tool";
+  const at = new Date("2026-06-08T00:00:00Z");
+  const info = Object.fromEntries([1, 2, 3].map((number) => [insights.prKey(repo, number), {
+    repo, number, author: "me", state: "MERGED", merged: true, title: "Synthetic",
+    createdAt: "2026-05-10T00:00:00Z", mergedAt: "2026-05-11T00:00:00Z",
+  }]));
+  const load = { info, loaded: 3, total: 3, days: 90 };
+  const conversations = insights.flattenConversations({ issues: { nodes: [], issueCount: 0 }, pullRequests: { issueCount: 2,
+    nodes: [7, 8].map((number) => ({ number, __typename: "PullRequest", repository: { nameWithOwner: repo }, author: { login: "me" },
+      prState: "OPEN", comments: { totalCount: 1, nodes: [{ author: { login: "alice" }, createdAt: "2026-06-04T00:00:00Z" }] } })) } }, "me");
+  const trial = { state: "trying", at: "2026-06-07T00:00:00Z",
+    metric: { label: "Open pull requests waiting on you for 2 days or more", value: 4, unit: "count" } };
+  const cards = Object.fromEntries(["", "@org/tool", "@org/tool@direct"].map((suffix) => ["unstick-open-prs" + suffix, trial]));
+  desk.setState({ user: { login: "me", id: 1 }, refreshedAt: at, prInfo: info, cards, requests: { search: { issueCount: 0, nodes: [] } } });
+  for (const scope of ["account", "filtered", "direct"]) {
+    const sample = (data) => ({ prLookup: { authored: scope === "direct" ? load : data }, suggestScope: scope === "account" ? "" : repo,
+      repoSample: scope === "direct" ? { repo, load: data, at } : null });
+    desk.setState({ ...sample(load), conversations });
+    assert.match(desk.suggestionsHtml(), /4 → <strong>2<\/strong> \(lower\)/);
+    desk.setState(sample({ ...load, total: 30, capped: true }));
+    const capped = desk.suggestionsHtml();
+    assert.match(capped, /At least 2 open pull requests/);
+    assert.match(capped, /is not measurable/);
+    desk.setState({ ...sample(load), conversations: { ...conversations, stale: true } });
+    const stale = desk.suggestionsHtml();
+    assert.doesNotMatch(stale, /id="suggestion-(?:unstick-open-prs|answer-waiting-threads)"|\(lower\)/);
+    assert.match(stale, /conversations did not load/);
+    assert.match(stale, /is not measurable/);
+  }
 });
 
 test("weekly review keeps failed, partial and genuinely empty searches distinct and never prints raw titles", async () => {

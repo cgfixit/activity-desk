@@ -163,6 +163,16 @@ test("check results that could not be read are never counted as missing checks",
   assert.equal(checked("work-agent-queue").status, "unavailable");
 });
 
+test("an unread check does not lower the agent queue trial, including on a draft that could be failing", () => {
+  for (const isDraft of [false, true]) {
+    const { card } = read(account([
+      ["codex/slower", "OPEN", { checks: "passed" }], ["codex/fix", "OPEN", { checks: "failed" }],
+      ["codex/unread", "OPEN", { checks: null, isDraft }],
+    ]));
+    assert.equal(card("work-agent-queue").metric, null);
+  }
+});
+
 test("passing checks do not outrank requested changes, open threads or newer work", () => {
   const review = { login: "reviewer", bot: false, at: at(50), state: "changes_requested" };
   const checked = { checks: "passed", lastCommitAt: at(51) };

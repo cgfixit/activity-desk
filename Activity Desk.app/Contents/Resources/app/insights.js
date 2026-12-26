@@ -1712,7 +1712,8 @@ function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
   const openAgent = agentPrs.filter((pr) => pr.state === "OPEN").sort((a, b) => start(a) - start(b));
   const checkGroup = (pr) => (pr.checks === "failed" ? "failing" : pr.isDraft ? "draft" : pr.checks === "passed" ? "passed"
     : pr.checks === "pending" ? "running" : pr.checks === "none" ? "unchecked" : "unknown");
-  const queue = { open: openAgent.length, passed: [], failing: [], running: [], draft: [], unchecked: [], unknown: [] };
+  const queue = { open: openAgent.length, unread: openAgent.filter((pr) => !checked(pr)).length,
+    passed: [], failing: [], running: [], draft: [], unchecked: [], unknown: [] };
   for (const pr of openAgent) {
     queue[checkGroup(pr)].push({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), days: (nowTime - start(pr)) / DAY_MS,
       draft: Boolean(pr.isDraft), review: reviewEvidence(pr, me) });
@@ -2601,12 +2602,29 @@ const STUCK_KINDS = {
 // Open pull requests from openPrStates that have waited on you for two days or more, by what they wait on,
 // then longest first. A wait runs from the request or reply, or from the last commit for a check result,
 // whose own time is not read. One whose start is unknown is left out.
-function stuckNow(states, nowTime) {
+function currentWaits({ openPrs, waiting, prInfo }, nowTime) {
   const order = Object.keys(STUCK_KINDS);
   const hours = ({ stuck: w }) => (w.kind === "draft-idle" ? w.days * 24 : validTime(w.since) ? (nowTime - Date.parse(w.since)) / 36e5 : null);
-  return (states || []).filter((s) => s.stuck).map((s) => ({ ...s, hours: hours(s) }))
-    .filter((s) => s.hours >= SUGGEST_WAITING_DAYS * 24)
+  const stuck = (openPrs || []).filter((s) => s.stuck).map((s) => ({ ...s, hours: hours(s) }))
+    // A branch can predate its pull request. Neither clock alone proves a wait.
+    .filter((s) => s.hours >= SUGGEST_WAITING_DAYS * 24 && (s.days == null || s.days >= SUGGEST_WAITING_DAYS))
     .sort((a, b) => order.indexOf(a.stuck.kind) - order.indexOf(b.stuck.kind) || b.hours - a.hours);
+
+  // A short list can still point to useful work. Never compare that lower bound to a saved count.
+  const gaps = [];
+  const unread = [!prInfo && "pull requests you opened", !waiting?.reviews && "review requests", !waiting?.replies && "conversations"].filter(Boolean);
+  if (unread.length) gaps.push(`${unread.join(" and ")} did not load`);
+  if (waiting?.limited?.length) gaps.push(`incomplete searches for ${waiting.limited.join(" and ")}`);
+  if (waiting?.unsure) gaps.push(`incomplete review history on ${plural(waiting.unsure, "open pull request")}`);
+  const untimed = waiting?.reviews?.filter((r) => r.direct && !timedRequest(r)).length;
+  if (untimed) gaps.push(`no recorded time for ${plural(untimed, "direct review request")}`);
+  const own = (openPrs || []).filter((s) => s.own && s.days >= SUGGEST_WAITING_DAYS);
+  const unchecked = own.filter((s) => !s.stuck && s.checks == null).length;
+  if (unchecked) gaps.push(`check results could not be read on ${plural(unchecked, "open pull request")} of yours`);
+  const undated = own.filter((s) => !s.lastCommitAt && (s.stuck?.kind === "checks-failed" || s.stuck?.kind === "passed-waiting"
+    || (!s.stuck && s.draft && s.days >= SUGGEST_STALE_DAYS))).length;
+  if (undated) gaps.push(`no last-commit time on ${plural(undated, "open pull request")}`);
+  return { stuck, gaps };
 }
 const STUCK_STEPS = {
   "changes-requested": ({ stuck: w, lastCommitAt }, ago) => {
@@ -2624,16 +2642,10 @@ const SUGGESTION_RULES = [
   {
     id: "unstick-open-prs", area: "Pull requests", source: "Pull requests, review requests, and conversations",
     title: "Move the pull requests that wait on you",
-    check: ({ openPrs, prInfo, waiting }, { nowTime }) => {
+    check: ({ openPrs, waits: { stuck, gaps } }) => {
       if (!openPrs) return { unavailable: "The search for pull requests you opened, review requests, and conversations did not load." };
-      const unread = [!prInfo && "pull requests you opened", !waiting?.reviews && "review requests", !waiting?.replies && "conversations"].filter(Boolean);
-      const missing = unread.length > 1 ? `${unread.slice(0, -1).join(", ")} and ${unread.at(-1)}` : unread[0];
-      const unchecked = openPrs.filter((s) => s.own && !s.draft && !s.stuck && s.checks == null).length;
-      const stuck = stuckNow(openPrs, nowTime);
-      if (stuck.length < SUGGEST_PENDING_MIN) {
-        const gaps = [missing && `${missing} did not load`, unchecked && `check results could not be read on ${plural(unchecked, "open pull request")} of yours`].filter(Boolean);
-        return gaps.length ? { unavailable: `What waits on you is not fully known: ${gaps.join(", and ")}.` } : null;
-      }
+      const limit = gaps.length ? `What waits on you is not fully known: ${gaps.join(", ")}.` : "";
+      if (stuck.length < SUGGEST_PENDING_MIN) return limit ? { unavailable: limit } : null;
       const counts = Object.entries(STUCK_KINDS).map(([kind, label]) => [stuck.filter((s) => s.stuck.kind === kind).length, label])
         .filter(([n]) => n).map(([n, label]) => `${n} ${label}`);
       const checked = stuck.some((s) => s.stuck.kind === "checks-failed" || s.stuck.kind === "passed-waiting");
@@ -2641,11 +2653,9 @@ const SUGGESTION_RULES = [
         tone: "info", now: true,
         basis: `${plural(openPrs.length, "open pull request")} you opened, were asked to review, or have a reply waiting on`,
         targets: stuck.slice(0, SUGGEST_TARGETS).map((s) => ref(`${prLabel(s)}${s.draft ? " (draft)" : ""}${s.agent ? ` (${s.agent})` : ""}: ${STUCK_STEPS[s.stuck.kind](s, durationLabel(s.hours))}`, s.repo, s.number)),
-        seen: `${plural(stuck.length, "open pull request")} ${stuck.length === 1 ? "has" : "have"} waited on you for ${SUGGEST_WAITING_DAYS} days or more: ${counts.join(", ")}.`
-          + `${checked ? " A check result is timed from the last commit, and neither the check's name nor mergeability is read." : ""}`
-          + `${missing ? ` Not listed: anything in ${missing}, which did not load.` : ""}`
-          + `${unchecked ? ` Check results could not be read on ${plural(unchecked, "other open pull request")} of yours.` : ""}`
-          + `${waiting?.unsure ? ` ${plural(waiting.unsure, "open pull request")} of yours ${waiting.unsure === 1 ? "has" : "have"} an incomplete review history, so the latest verdict is unknown.` : ""}`,
+        seen: `${limit ? "At least " : ""}${plural(stuck.length, "open pull request")} have waited on you for ${SUGGEST_WAITING_DAYS} days or more: ${counts.join(", ")}.`
+          + (checked ? " Check results use the last commit date. The check's name and mergeability are unread." : "")
+          + (limit ? ` ${limit}` : ""),
         act: [["Start at the top of Where: each line names what that pull request waits on and the next step. Close any you no longer mean to finish with a one-line reason, so nobody keeps waiting on it."]],
       };
     },
@@ -2852,12 +2862,12 @@ const SUGGESTION_RULES = [
   {
     id: "work-agent-queue", area: "Agents", source: "Pull requests you opened", patterns: ["agent-queue"],
     title: "Review open agent pull requests with completed checks",
-    check: ({ agents }) => {
+    check: ({ agents, waiting }) => {
       if (!agents) return { unavailable: "The search for pull requests you opened did not load." };
       const q = agents.queue;
-      if (!q?.open) return null;
-      if (q.unknown.length === q.open) return { unavailable: "Check results could not be read on your open agent pull requests, so what each one waits on is unknown." };
-      if (q.passed.length + q.failing.length < AGENT_QUEUE_MIN) return null;
+      const limits = [waiting?.authoredLimited && "The authored search was incomplete.",
+        q?.unread && `Check results could not be read on ${plural(q.unread, "open agent pull request")}.`].filter(Boolean).join(" ");
+      if (!q?.open || q.passed.length + q.failing.length < AGENT_QUEUE_MIN) return limits ? { unavailable: limits } : null;
       const row = (r, what) => {
         const v = r.review;
         const notes = [what, v.incomplete ? "review history incomplete" : v.request && "changes requested",
@@ -2876,7 +2886,7 @@ const SUGGESTION_RULES = [
         title: q.passed.length ? undefined : "Send failing agent pull requests back with the failing check",
         basis: `${plural(q.open, "open agent pull request")} you opened`,
         targets: [...q.passed.map((r) => row(r, "checks passed")), ...q.failing.map((r) => row(r, "failing check"))].slice(0, SUGGEST_TARGETS),
-        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed.${waits.length ? ` Of those that passed, ${waits.join(", ")}.` : ""}${incomplete ? ` ${incomplete} ${incomplete === 1 ? "has" : "have"} an incomplete review history, so requested changes there are unknown.` : ""} Mergeability is not read, so it needs a check on GitHub.`,
+        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed.${waits.length ? ` Of those that passed, ${waits.join(", ")}.` : ""}${incomplete ? ` ${incomplete} ${incomplete === 1 ? "has" : "have"} an incomplete review history, so requested changes there are unknown.` : ""}${limits ? ` ${limits}` : ""} Mergeability is not read, so it needs a check on GitHub.`,
         why: [
           ["DORA's guidance for teams says that spreading people across several tasks makes tasks take longer to finish, and that its research shows limits on work in process help improve software delivery performance.", "dora-wip"],
           ...(q.passed.length ? [["Auto-merge merges a pull request automatically after all required reviews and status checks pass. It must be enabled for the repository first, and on GitHub Free it is available in public repositories.", "gh-auto-merge"]] : []),
@@ -3014,7 +3024,7 @@ const SUGGESTION_RULES = [
       if (!collab && !requests) return { unavailable: "The searches for pull requests you reviewed and for review requests did not load." };
       const history = collab && collab.outTimed >= SUGGEST_OUT_MIN ? collab : null;
       const slow = history && history.outMedianHours >= SUGGEST_REVIEW_WAIT_HOURS;
-      const pending = requests ? requests.items.filter((r) => r.direct && r.hours >= REQUEST_LATE_HOURS) : [];
+      const pending = requests ? requests.items.filter((r) => timedRequest(r) && r.hours >= REQUEST_LATE_HOURS) : [];
       const asked = pending.length >= SUGGEST_PENDING_MIN;
       if (!slow && !asked) {
         if (!history) return { short: `Needs ${SUGGEST_OUT_MIN} pull requests by others with a readable time for your first review (${collab ? `${collab.outTimed} loaded` : "that search did not load"}), or ${SUGGEST_PENDING_MIN} review requests to you by name that have waited a day (${pending.length} ${pending.length === 1 ? "has" : "have"}).` };
@@ -3467,8 +3477,8 @@ const SUGGESTION_RULES = [
 const rateMetric = (label, k, n) => ({ label, value: k / n, unit: "share", range: wilsonInterval(k, n) });
 const SUGGESTION_METRICS = {
   // Counted only when every source of a wait loaded, so a source that failed never reads as fewer waits.
-  "unstick-open-prs": ({ openPrs, prInfo, waiting, now }) => openPrs && prInfo && waiting?.reviews && waiting?.replies
-    && { label: `Open pull requests waiting on you for ${SUGGEST_WAITING_DAYS} days or more`, value: stuckNow(openPrs, now == null ? Date.now() : new Date(now).getTime()).length, unit: "count" },
+  "unstick-open-prs": ({ waits }) => !waits.gaps.length
+    && { label: `Open pull requests waiting on you for ${SUGGEST_WAITING_DAYS} days or more`, value: waits.stuck.length, unit: "count" },
   "trace-follow-up-fixes": ({ outcomes: o }) => o && o.rework.settled >= REWORK_MIN_SETTLED && rateMetric("Merges named in fix titles", o.rework.followed, o.rework.settled),
   "limit-open-work": ({ outcomes: o }) => o?.baseline && { label: "Median time to merge", value: o.baseline.medianHours, unit: "hours", range: o.baseline.medianRange },
   "merge-finished-work": ({ outcomes: o }) => o?.split && o.split.waitingShare != null && { label: "Open hours after the last commit", value: o.split.waitingShare, unit: "share" },
@@ -3478,7 +3488,8 @@ const SUGGESTION_METRICS = {
     : r && r.merged >= SUGGEST_MIN_MERGES && rateMetric("Merges with no review from another person", r.noHuman, r.merged)),
   "review-agent-branches": ({ prPatterns: p }) => p && p.agent.count >= SUGGEST_MIN_MERGES && rateMetric("Agent merges with no recorded review", p.agent.unreviewed, p.agent.count),
   "brief-agents": ({ agents: a }) => a && a.total.merged + a.total.closed >= AGENT_MIN_FINISHED && rateMetric("Agent pull requests closed without merging", a.total.closed, a.total.merged + a.total.closed),
-  "work-agent-queue": ({ agents: a }) => a?.queue && a.queue.open > a.queue.unknown.length && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.passed.length + a.queue.failing.length, unit: "count" },
+  "work-agent-queue": ({ agents: a, waiting }) => a?.queue?.open && !a.queue.unread && !waiting?.authoredLimited
+    && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.passed.length + a.queue.failing.length, unit: "count" },
   "settle-ai-threads": ({ agents: a }) => a?.threads?.n >= THREAD_MIN && { label: "AI review threads left open", value: a.threads.open / a.threads.n, unit: "share" },
   "write-agent-instructions": ({ agents: a }) => a?.setup && a.setup.rows.some((r) => r.merges >= AGENT_MIN_MERGES && Array.isArray(r.instructions)) && { label: "Repositories with agent merges and no agent instructions", value: a.setup.rows.filter((r) => r.merges >= AGENT_MIN_MERGES && r.instructions?.length === 0).length, unit: "count" },
   "auto-merge-agent-work": ({ agents: a }) => a?.wait && { label: "Median wait after an agent's last commit", value: a.wait.medianHours, unit: "hours" },
@@ -3903,6 +3914,7 @@ function deriveSuggestions(input) {
   x.openPrs = openPrStates({ prInfo: x.prInfo, waiting: x.waiting, agents: x.agents, login: x.login, now: x.now, scope: x.scope });
   const me = String(x.login || "").toLowerCase();
   const nowTime = x.now == null ? Date.now() : new Date(x.now).getTime();
+  x.waits = currentWaits(x, nowTime);
   const shown = new Map();
   const checked = [];
   for (const rule of SUGGESTION_RULES) {
@@ -3967,7 +3979,16 @@ function deriveSuggestions(input) {
 // A re-request restarts the clock. For teams, show the oldest of the current asks as an estimate,
 // since the search identifies the PR but does not say which pending team included you.
 const REQUEST_LATE_HOURS = 24; // Google's one-business-day guideline, rounded to a day, as elsewhere
+// Team estimates and opening dates help sort Overview, but neither dates a personal request.
+const timedRequest = (r) => r.direct && r.since === "request" && validTime(r.at);
 const isTeamReviewer = (r) => r?.__typename === "Team" || r?.__typename === "EnterpriseTeam";
+// Preserve a cap or a missing search before joining tokens. New rows from the other token
+// can bring the combined count up to the larger total without covering the missing rows.
+function limitedSearch(search) {
+  return !Array.isArray(search?.nodes) || search.limited || search.issueCount !== search.nodes.length
+    || search.nodes.some((n) => !n?.repository || !Number.isInteger(n.number));
+}
+
 function summarizeReviewRequests(search, login, now) {
   if (!search || !Array.isArray(search.nodes)) return null;
   const me = String(login || "").toLowerCase();
@@ -3998,9 +4019,10 @@ function summarizeReviewRequests(search, login, now) {
     items,
     loaded: items.length,
     total: Number.isInteger(search.issueCount) ? Math.max(search.issueCount, items.length) : items.length,
+    limited: limitedSearch(search) || items.length !== search.nodes.length,
     direct: items.filter((r) => r.direct).length,
-    late: items.filter((r) => r.hours >= REQUEST_LATE_HOURS).length,
-    lateDirect: items.filter((r) => r.direct && r.hours >= REQUEST_LATE_HOURS).length,
+    late: items.filter((r) => r.since !== "opened" && r.hours >= REQUEST_LATE_HOURS).length,
+    lateDirect: items.filter((r) => timedRequest(r) && r.hours >= REQUEST_LATE_HOURS).length,
   };
 }
 
@@ -4016,10 +4038,10 @@ function summarizeWaiting({ requests, conversations, prInfo, login, now } = {}) 
   const changes = [];
   let unsure = 0;
   for (const pr of Object.values(prInfo || {})) {
-    if (!pr?.title || pr.state !== "OPEN" || String(pr.author || "").toLowerCase() !== me || !Array.isArray(pr.reviewList)) continue;
+    if (!pr?.title || pr.state !== "OPEN" || String(pr.author || "").toLowerCase() !== me) continue;
     const { request, incomplete } = reviewEvidence(pr, me);
+    if (incomplete || !Array.isArray(pr.reviewList) || pr.reviewList.some((r) => !r.state)) { unsure += 1; continue; }
     if (!request) continue;
-    if (incomplete) { unsure += 1; continue; }
     changes.push({ repo: pr.repo, number: pr.number, title: pr.title, author: request.login, at: request.at,
       hours: Math.max(0, (nowTime - Date.parse(request.at)) / 36e5) });
   }
@@ -4053,14 +4075,15 @@ function openPrStates({ prInfo, waiting, agents, login, now, scope } = {}) {
     const c = changes.get(key);
     if (c) return { kind: "changes-requested", by: c.author, since: c.at };
     const q = reviews.get(key);
-    if (q) return { kind: "review-requested-of-you", by: q.author, since: q.at };
+    if (q && timedRequest(q)) return { kind: "review-requested-of-you", by: q.author, since: q.at };
     const r = replies.get(key);
     if (r) return { kind: "reply-owed", by: r.author, since: r.at };
     if (!own || !pr) return null;
     if (pr.checks === "failed") return { kind: "checks-failed", check: null, since: lastCommit(pr) };
     if (pr.isDraft) {
       const idle = lastCommit(pr) ? ageDays(nowTime, pr.lastCommitAt) : null;
-      return idle != null && idle >= SUGGEST_STALE_DAYS ? { kind: "draft-idle", days: idle } : null;
+      return idle >= SUGGEST_STALE_DAYS && ageDays(nowTime, pr.createdAt) >= SUGGEST_STALE_DAYS
+        ? { kind: "draft-idle", days: idle } : null;
     }
     if (pr.checks === "passed") return { kind: "passed-waiting", reason: passedReason(reviewEvidence(pr, me)), since: lastCommit(pr) };
     return null;
@@ -4079,6 +4102,7 @@ function openPrStates({ prInfo, waiting, agents, login, now, scope } = {}) {
     if (listed.has(key)) continue;
     listed.add(key);
     const pr = pulls.get(key) || null;
+    if (pr && pr.state !== "OPEN") continue; // A later repository search may have seen it close.
     add(key, w.repo, w.number, pr, Boolean(w.yours), pr ? Boolean(pr.isDraft) : typeof w.draft === "boolean" ? w.draft : null);
   }
   return rows;
@@ -4179,6 +4203,7 @@ function flattenConversations(data, login) {
   }
   const items = [];
   const truncated = { comments: 0, reviews: 0, reviewComments: 0, threads: 0 };
+  let limitedPulls = limitedSearch(data?.pullRequests);
   const person = (author) => {
     const name = author?.login || "ghost";
     return { author: name, bot: author?.__typename === "Bot" || isBotLogin(name), mine: name.toLowerCase() === me };
@@ -4211,7 +4236,10 @@ function flattenConversations(data, login) {
       if (r.comments?.totalCount > inline.length) truncated.reviewComments += 1;
       for (const c of inline) if (c) items.push({ kind: "inline", thread, ...person(c.author), at: c.createdAt, body: String(c.bodyText || ""), path: String(c.path || "") });
     }
-    if (truncated.comments + truncated.reviews + truncated.reviewComments > before) truncated.threads += 1;
+    if (truncated.comments + truncated.reviews + truncated.reviewComments > before) {
+      truncated.threads += 1;
+      if (isPr && thread.state === "open") limitedPulls = true;
+    }
   }
   const valid = items.filter((c) => Number.isFinite(Date.parse(c.at)));
   valid.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
@@ -4233,7 +4261,7 @@ function flattenConversations(data, login) {
     matched: found.reduce((sum, s) => sum + s.matched, 0),
     searches,
     usable: found.length > 0,
-    truncated,
+    truncated, limitedPulls,
   };
 }
 
@@ -4623,7 +4651,7 @@ function mergeReviewRequestSearches(loads) {
     (nodes) => nodes.filter((n) => n?.repository).map((n) => [prKey(n.repository.nameWithOwner, n.number), n]));
   const counts = loads.map(({ search }) => search.issueCount).filter(Number.isInteger);
   return {
-    search: { nodes: [...merged.values()], issueCount: Math.max(merged.size, ...counts) },
+    search: { nodes: [...merged.values()], issueCount: Math.max(merged.size, ...counts), limited: loads.some((l) => limitedSearch(l.search)) },
     only: { "fine-grained": 0, classic: 0, ...only },
   };
 }
@@ -4668,7 +4696,7 @@ function mergeConversationData(loads) {
       (a, b) => size(a) > size(b));
     for (const [slot, n] of Object.entries(seen)) only[slot] += n;
     const counts = found.map((l) => l.data[key].issueCount).filter(Number.isInteger);
-    data[key] = { nodes: [...merged.values()], issueCount: Math.max(merged.size, ...counts) };
+    data[key] = { nodes: [...merged.values()], issueCount: Math.max(merged.size, ...counts), limited: loads.some((l) => limitedSearch(l.data?.[key])) };
   }
   return { data, only };
 }

@@ -384,10 +384,22 @@ test("merges review requests while attributing each unique request to its token"
   const fine = { slot: "fine-grained", search: { nodes: [null, first, first], issueCount: 3 } };
   const classic = { slot: "classic", search: { nodes: [request(1, "second copy"), classicOnly], issueCount: 4 } };
   assert.deepEqual(insights.mergeReviewRequestSearches([fine, classic]), {
-    search: { nodes: [first, classicOnly], issueCount: 4 },
+    search: { nodes: [first, classicOnly], issueCount: 4, limited: true },
     only: { "fine-grained": 0, classic: 1 },
   });
   assert.deepEqual(insights.mergeReviewRequestSearches([fine]).only, { "fine-grained": 1, classic: 0 });
+});
+
+test("a second token's unique pulls cannot conceal a cap in review requests or conversations", () => {
+  const one = (number, issueCount) => ({ nodes: [{ __typename: "PullRequest", number, createdAt: "2026-10-01",
+    repository: { nameWithOwner: "me/app" } }], issueCount });
+  const loads = [{ slot: "fine-grained", search: one(1, 2) }, { slot: "classic", search: one(2, 1) }];
+  const { search } = insights.mergeReviewRequestSearches(loads);
+  const requests = insights.summarizeReviewRequests(search, "me", "2026-11-01");
+  assert.deepEqual([requests.loaded, requests.total, requests.limited], [2, 2, true]);
+  const talk = insights.mergeConversationData(loads.map(({ slot, search }) => ({ slot, data: { pullRequests: search } })));
+  const conversations = insights.flattenConversations(talk.data, "me");
+  assert.deepEqual([conversations.threads, conversations.matched, conversations.limitedPulls], [2, 2, true]);
 });
 
 test("checks group gaps and size correlations against random regrouping", () => {
@@ -577,7 +589,7 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
   // Two review requests that have waited three days add a card about items open now. It sorts ahead of the
   // patterns in past work, though it is a note, and those keep the order above.
   const asked = new Date(Date.parse(outcomeNow) - 3 * 864e5).toISOString();
-  const requests = { items: [21, 22].map((number) => ({ repo: "o/lib", number, title: "Ask", author: "mira", draft: false, at: asked, hours: 72, direct: true })) };
+  const requests = { items: [21, 22].map((number) => ({ repo: "o/lib", number, title: "Ask", author: "mira", draft: false, at: asked, hours: 72, direct: true, since: "request" })) };
   const waiting = insights.summarizeWaiting({ requests, conversations: { items: [] }, prInfo, login: "me", now: outcomeNow });
   const now = insights.deriveSuggestions({ login: "me", now: outcomeNow, prPatterns: prs, review, prInfo, outcomes: o, observations, waiting });
   assert.deepEqual(now.items.map((i) => [i.now, i.tone, i.confirmed, i.id]), [
@@ -848,7 +860,7 @@ test("lists review requests and threads that wait on you, oldest first", () => {
   ] }, "me", now);
   assert.deepEqual(requests.items.map((r) => [r.number, r.direct, r.since, Math.round(r.hours)]),
     [[51, false, "team-estimate", 49], [52, true, "opened", 30], [50, true, "request", 20]]);
-  assert.deepEqual([requests.late, requests.lateDirect], [2, 1]);
+  assert.deepEqual([requests.late, requests.lateDirect], [1, 0], "opening dates cannot establish a late request");
 
   const thread = (number, author, state, comments) => ({ __typename: "Issue", number, title: `Thread ${number}`, issueState: state, author: { login: author },
     repository: { nameWithOwner: "o/r" }, comments: { totalCount: comments.length, nodes: comments.map(([who, h]) => ({
@@ -864,8 +876,24 @@ test("lists review requests and threads that wait on you, oldest first", () => {
   const waiting = insights.summarizeWaiting({ requests, conversations: flat, prInfo: {}, login: "me", now });
   assert.deepEqual([waiting.reviews.length, waiting.replies.length, waiting.changes.length, waiting.count], [3, 2, 0, 5]);
 
-  // Two direct requests a day old are enough for the review-speed card, which names them.
-  const both = { ...requests, items: requests.items.map((r) => ({ ...r, direct: true })) };
+  // Neither an estimated team clock nor an old PR without a recorded ask is a personal deadline.
+  const older = now + 24 * H;
+  const undated = insights.summarizeReviewRequests({ issueCount: 3, nodes: [
+    node(51, now - 50 * H, [team("mine")], [[1, team("mine")]]),
+    node(52, now - 30 * H, [user("me")], []), node(53, now - 50 * H, [user("me")], []),
+  ] }, "me", older);
+  const limits = insights.summarizeWaiting({ requests: undated, conversations: flat, prInfo: {}, login: "me", now: older });
+  const view = insights.deriveSuggestions({ login: "me", now: older, prInfo: {}, requests: undated, waiting: limits });
+  assert.equal(view.items.some((i) => ["answer-review-requests", "unstick-open-prs"].includes(i.id)), false);
+  const missing = view.checked.find((i) => i.id === "unstick-open-prs");
+  assert.deepEqual([missing.status, missing.metric], ["unavailable", null]);
+  assert.match(missing.detail, /no recorded time for 2 direct review requests/);
+
+  const both = insights.summarizeReviewRequests({ issueCount: 2, nodes: [
+    node(51, now - 50 * H, [user("me")], [[1, user("me")]]),
+    node(52, now - 30 * H, [user("me")], [[6, user("me")]]),
+  ] }, "me", now);
+  assert.equal(both.lateDirect, 2);
   const card = insights.deriveSuggestions({ login: "me", now, requests: both }).items.find((i) => i.id === "answer-review-requests");
   assert.deepEqual(card.targets.slice(0, 2).map(({ repo, number }) => ({ repo, number })), [{ repo: "t/o", number: 51 }, { repo: "t/o", number: 52 }]);
   assert.equal(insights.deriveSuggestions({ login: "me", now, requests }).checked.find((c) => c.id === "answer-review-requests").status, "short");
@@ -1007,7 +1035,7 @@ function openWork(extra = {}) {
     pr(4, { headRef: "codex/feature", checks: "passed", lastCommitAt: at(4), aiThreads: { open: 2, n: 2 } }),
     pr(5, { checks: null }),
   ].map((p) => [insights.prKey(p.repo, p.number), p]));
-  const requests = { items: [{ repo: "o/lib", number: 9, title: "Ask", author: "mira", draft: false, at: at(3), hours: 72, direct: true }] };
+  const requests = { items: [{ repo: "o/lib", number: 9, title: "Ask", author: "mira", draft: false, at: at(3), hours: 72, direct: true, since: "request" }] };
   const waiting = insights.summarizeWaiting({ requests, conversations: { items: [] }, prInfo: info, login: "me", now });
   return { now, at, info, waiting };
 }
@@ -1039,13 +1067,35 @@ test("the card for what waits on you names each pull request's next step", () =>
     "o/lib #9: opened by mira, waiting 3 days for your review: review it, or reply with when you will",
     "me/app #3 (Claude): a check failed on the last commit, made 5 days ago: send it back to the agent or close it",
   ]);
-  assert.match(card.seen, /^5 open pull requests have waited on you for 2 days or more: 1 with changes requested, 1 asking for your review, 1 with a failing check, 1 waiting to merge after passing checks, 1 idle as a draft for two weeks or more\./);
-  assert.match(card.seen, /Check results could not be read on 1 other open pull request of yours\./);
-  assert.deepEqual(card.metric, { label: "Open pull requests waiting on you for 2 days or more", value: 5, unit: "count" });
+  assert.match(card.seen, /^At least 5 open pull requests have waited on you for 2 days or more: 1 with changes requested, 1 asking for your review, 1 with a failing check, 1 waiting to merge after passing checks, 1 idle as a draft for two weeks or more\./);
+  assert.match(card.seen, /check results could not be read on 1 open pull request of yours\./);
+  assert.equal(card.metric, null, "five known waits and one unread check are a lower bound");
   // A commit after the request turns the step to the reviewer.
   const pushed = openWork({ changed: { lastCommitAt: at(10) } });
   assert.equal(insights.deriveSuggestions({ login: "me", now, prInfo: pushed.info, waiting: pushed.waiting }).items.find((c) => c.id === "unstick-open-prs").targets[0].text,
     "me/app #1: alice requested changes 15 days ago, with a commit since: ask alice to review again");
+});
+
+test("a trial cannot improve because checks, commit dates or the end of a review history went missing", () => {
+  const { now, at, info } = openWork();
+  const id = "unstick-open-prs";
+  const metric = { label: "Open pull requests waiting on you for 2 days or more", value: 2, unit: "count" };
+  const run = (patch) => {
+    const prInfo = Object.values(info).slice(2, 4).map((p) => ({ ...p, ...patch }));
+    const waiting = insights.summarizeWaiting({ requests: { items: [] }, conversations: { items: [] }, prInfo, login: "me", now });
+    const cards = insights.deriveSuggestions({ login: "me", now, prInfo, waiting });
+    return insights.applyCardStates(cards, { [id]: { state: "trying", at: at(1), metric } }, now);
+  };
+  assert.deepEqual(run({}).items.find((i) => i.id === id).metric, metric);
+  for (const patch of [{ checks: null }, { lastCommitAt: null },
+    { checks: "pending", reviews: 11, reviewList: Array(10).fill({ login: "peer", at: at(3), state: "commented" }) }]) {
+    const trial = run(patch).trying[0];
+    assert.deepEqual([trial.status, trial.now, trial.better], ["unavailable", null, null]);
+  }
+  assert.equal(run({ checks: "pending" }).trying[0].better, true, "zero waits is still measurable");
+  for (const patch of [{ createdAt: at(1) }, { createdAt: at(13), isDraft: true, checks: "passed", lastCommitAt: at(40) }]) {
+    assert.equal(run(patch).trying[0].now, "0", "a commit before opening cannot age a new PR");
+  }
 });
 
 test("without a token, or with a source missing, the card for what waits on you never reads as nothing waiting", () => {
