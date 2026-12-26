@@ -6,7 +6,7 @@ Open **Suggestions** for the [Weekly retrospective](user-guide.md#weekly-retrosp
 
 ## What stays local
 
-The web version accepts no token. Signing in, notes, saved history, saved events and saved suggestion cards stay in the macOS app. Pages sites under `cgfixit.github.io` share browser storage. This view can remember the last username, seen timestamp and custom agent prefixes. **Sign out** removes the username. Weekly ratings and results stay in memory and disappear on reload or sign-out. Public search does not supply review or commit times, so it cannot assess changes after review.
+The web version accepts no token. Signing in, notes, saved history, saved events and saved suggestion cards stay in the macOS app. Pages sites under `cgfixit.github.io` share browser storage. This view can remember the last username, seen timestamp and custom agent prefixes. **Sign out** removes the username. Weekly ratings can change the experiment offered for later weeks in the same view. Ratings and results stay in memory and disappear on reload or sign-out. **Work by type (inferred)** can use public titles. Public search omits branch names, reviews and commit times, so it cannot assess changes after review. See the [weekly retrospective](user-guide.md#weekly-retrospective).
 
 ## How it is built
 

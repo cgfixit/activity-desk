@@ -477,6 +477,61 @@ function reviewState() {
     prLookup: { authored: { info: {}, loaded: 0, total: 0, days: 90 } } };
 }
 
+test("a capped rules page cannot prove absence and only denied fields need a second token", async () => {
+  const calls = [];
+  const desk = loadRenderer({ github: async (op, repos, slot) => {
+    calls.push([op, [...repos], slot]);
+    const data = {};
+    repos.forEach((repo, i) => {
+      const nodes = repo === "org/first" ? Array(50).fill({ type: "DELETION" }) : [];
+      data["s" + i] = { autoMergeAllowed: true, defaultBranchRef: { rules: { nodes }, refUpdateRule: null },
+        agentsFile: null, claudeFile: null, copilotFile: null, cursorRules: null };
+    });
+    const errors = slot ? [] : [{ path: ["s1", "defaultBranchRef", "rules"] }];
+    return { ok: true, via: slot || "fine-grained", body: JSON.stringify({ data, errors }) };
+  } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ user: { login: "me" }, tokens: { "fine-grained": true, classic: true } });
+  const setup = await desk.repoSetup(["org/first", "org/second"].map((repo) => ({ repo, merged: true, author: "me", headRef: "codex/work" })));
+  assert.deepEqual(calls, [["repoSetup", ["org/first", "org/second"], undefined], ["repoSetup", ["org/second"], "classic"]]);
+  assert.equal(setup.repos["org/first"].requiredCheck, null);
+  assert.equal(setup.repos["org/second"].requiredCheck, "none");
+  assert.equal(setup.second.repos, 1);
+  assert.match(setup.issue, /incomplete for org\/first/);
+});
+
+test("weekly ratings skip experiments only in the matching view and never create an empty response", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const state = reviewState();
+  const repo = "org/tool";
+  const info = Object.fromEntries([1, 2, 3].map((number) => [repo + "#" + number, insights.normalizeSearchPullRequest({
+    repo, number, author: "me", state: "closed", title: number === 1 ? "Bump <unsafe> version" : "ci: test",
+    createdAt: "2026-06-01T00:00:00Z", mergedAt: "2026-06-02T00:00:00Z",
+  })]));
+  const load = { ...state.prLookup.authored, public: true, info, loaded: 3, total: 3 };
+  const prior = { week: "2026-05-25", source: "filtered", repo, experiment: "integration", rating: "addressed", changed: null };
+  desk.setState({ ...state, public: true, prInfo: info, prLookup: { authored: load }, feedback: [prior] });
+  const html = desk.suggestionsHtml();
+  assert.match(html, /Work by type \(inferred\).*Dependencies · 1 opened · 1 merged/);
+  assert.doesNotMatch(html, /unsafe|Skipped based/);
+  assert.match(html, /test the combined changes/);
+  desk.setState({ suggestScope: repo });
+  const filtered = desk.suggestionsHtml();
+  assert.match(filtered, /write down one expected behavior/);
+  assert.match(filtered, /Combined changes \(Already addressed\)/);
+  desk.setState({ repoSample: { repo, load, at: state.refreshedAt } });
+  assert.match(desk.suggestionsHtml(), /test the combined changes/);
+  desk.setState({ repoSample: null, feedback: [prior, { ...prior, experiment: "record", rating: "incorrect" }] });
+  const exhausted = desk.suggestionsHtml();
+  assert.match(exhausted, /No other experiment fits/);
+  assert.doesNotMatch(exhausted, /data-rating=|undefined/);
+  await desk.rateReview({ rating: "correct" });
+  assert.equal(desk.getState().feedback.length, 2);
+  desk.setState({ feedback: [] });
+  assert.match(desk.suggestionsHtml(), /test the combined changes/);
+});
+
 test("weekly review flags the four-week comparison when it reaches beyond the search", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));

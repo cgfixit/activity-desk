@@ -421,15 +421,19 @@ async function lookupRepoSetup(account, info, login) {
   }
   const unread = repos.filter((repo) => !complete(out.repos[repo]));
   const other = SLOTS.find((slot) => slot !== via);
-  if (unread.length && dual(account) && via) {
+  const retry = unread.filter((repo) => {
+    const facts = out.repos[repo];
+    return !facts?.partialRules || facts.autoMerge == null || facts.instructions == null;
+  });
+  if (retry.length && dual(account) && via) {
     const before = unread.length;
-    await read(unread, other).catch((error) => { if (error.message === "Session changed.") throw error; });
+    await read(retry, other).catch((error) => { if (error.message === "Session changed.") throw error; });
     const filled = before - repos.filter((repo) => !complete(out.repos[repo])).length;
     if (filled) out.second = { slot: other, repos: filled };
   }
   // Said only for what is still unread after both tokens had their turn.
   const left = repos.filter((repo) => out.repos[repo] && !complete(out.repos[repo]));
-  if (left.length && !out.issue) out.issue = `GitHub refused part of the setup read for ${left.slice(0, 2).join(" and ")}${left.length > 2 ? ` and ${left.length - 2} more` : ""}, which can mean the token cannot read files or rules there.`;
+  if (left.length && !out.issue) out.issue = `Setup is incomplete for ${left.slice(0, 2).join(" and ")}${left.length > 2 ? ` and ${left.length - 2} more` : ""}. The rule list may be limited or the token may lack access to files or rules.`;
   return out;
 }
 
@@ -2548,17 +2552,33 @@ const weekLabel = (week) => {
 };
 
 function reviewFor(sample) {
-  const { info, repo, at, load } = sample;
+  const { info, repo, at, load, source } = sample;
   if (!info || !at || !load) return null;
   const weeks = I.completedWeeks(at, load.days);
   const week = weeks.includes(state.reviewWeek) ? state.reviewWeek : weeks[0];
   const login = state.user.login;
-  const review = memo("weekly", [info, login, repo, week, at, state.agentKey], () => I.weeklyReview({ info, login, repo, week, at }));
+  const feedback = state.feedback;
+  const review = memo("weekly", [info, login, repo, week, at, source, feedback, state.agentKey],
+    () => I.weeklyReview({ info, login, repo, week, at, source, feedback }));
   const since = new Date(new Date(at).getTime() - load.days * 864e5).toISOString().slice(0, 10);
   return review && { ...review, weeks, since };
 }
 
 const reviewLinks = (items) => items.slice(0, 3).map((p) => openLink(p.repo, p.number)).join(" · ");
+
+const WORK_LABELS = { deps: "Dependencies", feature: "Features", fix: "Fixes", docs: "Documentation", ci: "CI", other: "Other" };
+
+function weeklyWorkTable(work) {
+  if (!work.length) return "";
+  const deps = work.find((g) => g.kind === "deps");
+  const summary = deps ? ` · Dependencies · ${fmt(deps.opened)} opened · ${fmt(deps.merged)} merged` : "";
+  const rows = work.map((g) => `<tr><th scope="row">${WORK_LABELS[g.kind]}</th>
+    <td>${fmt(g.opened)}</td><td>${fmt(g.merged)}</td><td>${reviewLinks(g.examples)}</td></tr>`);
+  return `<details class="sample-method"><summary>Work by type (inferred)${summary}</summary>
+    <table class="compare"><caption>Inferred from titles and available branch names. Each PR keeps its place in the totals.</caption>
+      <thead><tr><th scope="col">Type</th><th scope="col">Opened</th><th scope="col">Merged</th><th scope="col">Examples</th></tr></thead>
+      <tbody>${rows.join("")}</tbody></table></details>`;
+}
 
 function keepDoing(r) {
   const { reviews, named, unassigned } = r;
@@ -2614,7 +2634,18 @@ function previousResults(item) {
   return `<p class="note prior-results">Earlier responses to this experiment in this view · ${esc(ratings.join(" · "))}</p>`;
 }
 
+const EXPERIMENT_NAMES = { freshness: "Review freshness", integration: "Combined changes", trace: "Linking fixes", evidence: "Reporting gaps", record: "Recording checks" };
+
+function experimentPanel(r) {
+  const step = r.experiment ? I.REVIEW_EXPERIMENTS[r.experiment]
+    : "No other experiment fits this week. Review or clear earlier ratings in Data & access.";
+  const skipped = r.skipped.map(({ experiment, rating, week }) => `${EXPERIMENT_NAMES[experiment]} (${I.REVIEW_RATINGS[rating]}) · ${weekLabel(week)}`);
+  return `<div class="experiment"><h4>Try next week</h4>${esc(step)}
+    ${skipped.length ? `<p class="note">Skipped based on earlier ratings in this view · ${esc(skipped.join(" · "))}</p>` : ""}</div>`;
+}
+
 function feedbackPanel(sample, r) {
+  if (!r.experiment) return "";
   if (!state.feedback) return '<p class="note">Feedback is unavailable. Refresh to reopen your saved responses.</p>';
   const item = responseFor(sample, r);
   const key = I.reviewKey(item);
@@ -2626,6 +2657,7 @@ function feedbackPanel(sample, r) {
   const where = state.public ? "Temporary for this visit. Reloading or signing out clears it." : "Encrypted on this Mac. Manage responses in Data & access.";
   return `<fieldset class="weekly-feedback"${state.feedbackPending ? " disabled" : ""}>
     <legend>Was this useful?</legend>
+    <p class="note">Incorrect and Already addressed skip this experiment in later weeks in this view.</p>
     <div class="answer-row">${buttons.join("")}
       ${I.hasResponse(item) ? '<button class="link" type="button" data-rating="">Clear response</button>' : ""}
     </div>
@@ -2667,7 +2699,7 @@ async function saveResponse(item, focus) {
 function rateReview(patch, focus) {
   const sample = suggestionSample(computed());
   const review = reviewFor(sample);
-  if (review && state.feedback) return saveResponse({ ...responseFor(sample, review), ...patch }, focus);
+  if (review?.experiment && state.feedback) return saveResponse({ ...responseFor(sample, review), ...patch }, focus);
 }
 
 // Whether the chosen week's counts sit inside what this account's weeks usually do. Each completed week
@@ -2729,12 +2761,13 @@ function weeklyPanel(sample) {
     </div>
     <p class="weekly-counts">${limited ? "<strong>Limited sample</strong> · " : ""}${fmt(r.opened)} opened · ${fmt(r.merged)} merged <span class="muted">in loaded PRs</span></p>
     <p class="note">Opening and merge dates count separately. Four-week context runs from ${from} to ${to} UTC. ${clipped ? `This comparison is partial. The search starts with PRs opened on ${r.since}.` : "PRs opened before the search window can be missing."}</p>
+    ${weeklyWorkTable(r.work)}
     ${routineBlock(sample, r)}
     <div class="weekly-grid">
       <div><h4>Keep doing</h4>${keepDoing(r)}</div>
       <div><h4>Reconsider</h4>${reconsider(r)}</div>
       <div><h4>Investigate</h4>${investigate(r.context)}</div>
-      <div class="experiment"><h4>Try next week</h4>${esc(I.REVIEW_EXPERIMENTS[r.experiment])}</div>
+      ${experimentPanel(r)}
     </div>
     ${feedbackPanel(sample, r)}
   </section>`;
@@ -4008,6 +4041,7 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
   Object.assign(globalThis.DESK_TEST, {
     getState: () => state,
     footprint: () => loadFootprint(state),
+    repoSetup: (info) => lookupRepoSetup(state, info, state.user.login),
     searchRepository,
     rateReview,
     responseList,

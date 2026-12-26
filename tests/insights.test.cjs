@@ -1058,6 +1058,25 @@ test("open pull request states say what each one waits on, and keep what was not
   assert.equal(insights.openPrStates({ login: "me", now }), null, "nothing loaded is unknown, not an empty list");
 });
 
+test("open dependency updates keep their agent, requested changes, draft and repository context", () => {
+  const { now, info, waiting } = openWork();
+  const [change, draft, , passed] = Object.values(info);
+  passed.title = "Bump toolkit to 2";
+  draft.headRef = "renovate/toolkit";
+  const prInfo = [change, draft, passed];
+  const agents = { setup: { rows: [{ repo: "me/app", read: true, requiredCheck: "ruleset" }] } };
+  const states = insights.openPrStates({ prInfo, waiting, agents, login: "me", now });
+  assert.deepEqual(states.slice(0, 3).map((s) => s.stuck.kind), ["changes-requested", "draft-idle", "passed-waiting"]);
+  assert.deepEqual(states[2].workKind, { kind: "deps", inferred: true });
+  assert.equal(states[2].agent, "Codex");
+  const input = { login: "me", now, prInfo, waiting: { ...waiting, reviews: [] } };
+  const ops = insights.summarizeAgentOps(prInfo, "me", now);
+  const card = insights.deriveSuggestions({ ...input, agents: { ...ops, ...agents } }).items.find((i) => i.id === "unstick-open-prs");
+  assert.match(card.targets[0].text, /alice requested changes/);
+  assert.match(card.targets[1].text, /open AI threads.*already requires a check.*looks like a dependency update/);
+  assert.match(card.targets[2].text, /a draft.*mark it ready/);
+});
+
 test("the card for what waits on you names each pull request's next step", () => {
   const { now, at, info, waiting } = openWork();
   const card = insights.deriveSuggestions({ login: "me", now, prInfo: info, waiting }).items.find((c) => c.id === "unstick-open-prs");
@@ -1239,7 +1258,7 @@ test("working alone, review findings and cards point at AI review and checks, no
   assert.match(solo.detail, /\(no AI review before merging\) against .* \(AI-reviewed before merging\)/, "acronyms keep their case mid-sentence");
   assert.equal(observations.some((o) => /reviewed only by bots|You merged \d+ of your/.test(o.title)), false, "no colleague-review findings when solo");
   const card = suggestions.items.find((i) => i.id === "review-before-merge");
-  assert.equal(card.title, "Put an AI review and a required check in front of every merge");
+  assert.equal(card.title, "Check merge requirements and add an AI review");
   assert.deepEqual(card.reading, ["gh-copilot-review", "gh-rulesets", "brown-2001"]);
   // The tracked share carries the 95% range of its 14 of 28 (statsmodels proportion_confint, method "wilson").
   assert.deepEqual({ ...card.metric, range: [card.metric.range.low.toFixed(6), card.metric.range.high.toFixed(6)] },
