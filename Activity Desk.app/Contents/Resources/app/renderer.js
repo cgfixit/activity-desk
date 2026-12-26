@@ -398,7 +398,9 @@ async function lookupRepoSetup(account, info, login) {
   const repos = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, SETUP_REPOS).map(([repo]) => repo);
   const out = { asked: repos.length, total: counts.size, repos: {}, issue: "", second: null };
   if (!repos.length) return out;
-  const complete = (f) => f && f.autoMerge != null && f.requiredCheck != null && f.copilotReview != null && f.instructions != null;
+  const fields = ["autoMerge", "requiredCheck", "copilotReview", "instructions"];
+  const incomplete = (repo) => fields.some((field) => out.repos[repo]?.[field] == null);
+  const added = [];
   const read = async (list, slot) => {
     const { data: result, via } = await api(account, "repoSetup", list, slot);
     const errors = Array.isArray(result?.errors) ? result.errors : [];
@@ -407,7 +409,8 @@ async function lookupRepoSetup(account, info, login) {
       const facts = I.setupFacts(result?.data?.[`s${i}`], denied);
       if (!facts) return;
       const kept = out.repos[repo];
-      // A second token only fills what the first left unread.
+      // Credit a second token even if another field in this repository stays unread.
+      if (slot && fields.some((field) => kept?.[field] == null && facts[field] != null)) added.push(repo);
       out.repos[repo] = kept ? Object.fromEntries(Object.entries(kept).map(([k, v]) => [k, v ?? facts[k]])) : facts;
     });
     return via;
@@ -419,20 +422,18 @@ async function lookupRepoSetup(account, info, login) {
     if (error.message === "Session changed.") throw error;
     out.issue = error.message;
   }
-  const unread = repos.filter((repo) => !complete(out.repos[repo]));
+  const unread = repos.filter(incomplete);
   const other = SLOTS.find((slot) => slot !== via);
   const retry = unread.filter((repo) => {
     const facts = out.repos[repo];
     return !facts?.partialRules || facts.autoMerge == null || facts.instructions == null;
   });
   if (retry.length && dual(account) && via) {
-    const before = unread.length;
-    await read(retry, other).catch((error) => { if (error.message === "Session changed.") throw error; });
-    const filled = before - repos.filter((repo) => !complete(out.repos[repo])).length;
-    if (filled) out.second = { slot: other, repos: filled };
+    const answered = await read(retry, other).catch((error) => { if (error.message === "Session changed.") throw error; });
+    if (added.length) out.second = { first: via, slot: answered, repos: added.length, names: added };
   }
   // Said only for what is still unread after both tokens had their turn.
-  const left = repos.filter((repo) => out.repos[repo] && !complete(out.repos[repo]));
+  const left = repos.filter(incomplete);
   if (left.length && !out.issue) out.issue = `Setup is incomplete for ${left.slice(0, 2).join(" and ")}${left.length > 2 ? ` and ${left.length - 2} more` : ""}. The rule list may be limited or the token may lack access to files or rules.`;
   return out;
 }
@@ -1876,6 +1877,13 @@ function agentCard(a, chance) {
     <p class="note">${how}${esc(tokens)}</p>`;
 }
 
+function setupTokenNote(setup, repo = "") {
+  const second = setup?.second;
+  if (!second || (repo && !second.names.includes(repo))) return "";
+  const where = repo ? "this repository" : `${fmt(second.repos)} ${second.repos === 1 ? "repository" : "repositories"}`;
+  return ` The ${second.slot} token added setup details for ${where} that the ${second.first} token could not read.`;
+}
+
 // The setup of each repository agents merged into, beside what merged there. "Unread" is never "no".
 function setupTable(setup) {
   const s = state.prLookup?.setup;
@@ -1884,7 +1892,7 @@ function setupTable(setup) {
   const check = (v) => ({ ruleset: "Ruleset", protection: "Branch protection", none: "None" })[v] || "Unread";
   const files = (v) => (v == null ? "Unread" : v.length ? v.map((f) => `<code>${esc(f)}</code>`).join(" ") : "None");
   const rows = setup.rows.filter((r) => r.read);
-  const second = s.second ? ` The ${esc(s.second.slot)} token filled what the other token left unread in ${fmt(s.second.repos)} ${s.second.repos === 1 ? "repository" : "repositories"}.` : "";
+  const second = esc(setupTokenNote(s));
   const more = s.total > s.asked ? ` Read for the ${fmt(s.asked)} repositories with the most agent merges, of ${fmt(s.total)}.` : "";
   if (!rows.length) return `<p class="note">The setup of the repositories your agents merge into could not be read.${s.issue ? ` ${esc(s.issue)}` : ""}</p>`;
   return `<table class="compare"><caption class="note">Setup of the repositories your agents merged into</caption>
@@ -2518,7 +2526,7 @@ function scopeBar(c, sample) {
   const coverage = load ? `${searchCount(load)}${state.public ? " public" : ""} PRs in the ${load.days}-day search${range}` : "Authored search unavailable";
   const read = at ? ` · read ${new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : "";
   const extra = [direct?.commits?.issue, direct?.setup?.issue].filter(Boolean).join(" ");
-  const joined = onlyNote(load?.only, "PR", "PRs");
+  const joined = onlyNote(load?.only, "PR", "PRs") + setupTokenNote(direct ? direct.setup : state.prLookup.setup, repo);
   const second = direct?.commits?.second;
   const checks = second ? ` The ${second.slot} token added ${fmt(second.checks)} check results.` : "";
   const checked = c.scoped?.chance;
@@ -3086,7 +3094,7 @@ function onlyNote(only, one, many) {
   const answered = SLOTS.filter((slot) => Object.hasOwn(only, slot));
   if (answered.length === 1) return ` Only the ${answered[0]} token returned a result.`;
   const parts = SLOTS.filter((slot) => only[slot]).map((slot) => `${fmt(only[slot])} ${only[slot] === 1 ? one : many} came only from the ${slot} token`);
-  return parts.length ? ` ${parts.join(", and ")}.` : " Both tokens returned the same set.";
+  return parts.length ? ` ${parts.join(", and ")}.` : ` Both tokens returned the same set of ${many}.`;
 }
 
 // Event totals mix this refresh with saved rows, which carry no token. The split is the live feed.

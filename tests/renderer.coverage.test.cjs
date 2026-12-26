@@ -500,6 +500,47 @@ test("a capped rules page cannot prove absence and only denied fields need a sec
   assert.match(setup.issue, /incomplete for org\/first/);
 });
 
+test("a second token can supply setup details while other fields stay unread, only in the matching sample", async () => {
+  const repo = "org/tool";
+  let first = "fine-grained";
+  let fill = true;
+  const desk = loadRenderer({ github: async (op, repos, slot) => {
+    const data = {}, errors = [];
+    repos.forEach((name, i) => {
+      const key = "s" + i;
+      data[key] = name !== repo ? null : { autoMergeAllowed: false, agentsFile: null, claudeFile: null, copilotFile: null,
+        cursorRules: null, defaultBranchRef: { rules: { nodes: [{ type: "REQUIRED_STATUS_CHECKS" }] }, refUpdateRule: null } };
+      errors.push({ path: [key, "agentsFile"] });
+      if (!slot || !fill) errors.push({ path: [key, "defaultBranchRef", "rules"] });
+    });
+    return { ok: true, via: slot || first, body: JSON.stringify({ data, errors }) };
+  } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const info = Object.fromEntries([repo, "org/other"].flatMap((name) => [1, 2, 3].map((number) => [insights.prKey(name, number), {
+    repo: name, number, author: "me", headRef: "codex/work", title: "Example", merged: true, state: "MERGED",
+    createdAt: "2026-06-01T12:00:00Z", mergedAt: "2026-06-02T12:00:00Z",
+  }])));
+  const at = new Date("2026-06-08T00:00:00Z");
+  desk.setState({ user: { login: "me" }, refreshedAt: at, tokens: { "fine-grained": true, classic: true }, prInfo: info });
+  const setup = await desk.repoSetup(info);
+  assert.equal(setup.repos[repo].requiredCheck, "ruleset");
+  assert.equal(setup.repos[repo].instructions, null);
+  assert.match(setup.issue, /org\/other/);
+  desk.setState({ prLookup: { setup, authored: { info, loaded: 6, total: 6, days: 90 } } });
+  assert.match(desk.patternsHtml(), /classic token added setup details for 1 repository.*fine-grained token/);
+  desk.setState({ suggestScope: "org/other" });
+  assert.doesNotMatch(desk.suggestionsHtml(), /added setup details/);
+  desk.setState({ suggestScope: repo });
+  assert.match(desk.suggestionsHtml(), /classic token added setup details for this repository/);
+  const load = { info: insights.scopePullRequests(info, repo), loaded: 3, total: 3, days: 90 };
+  first = "classic";
+  desk.setState({ repoSample: { repo, at, load, setup: await desk.repoSetup(load.info) } });
+  assert.match(desk.suggestionsHtml(), /fine-grained token added setup details for this repository.*classic token/);
+  fill = false;
+  desk.setState({ repoSample: { repo, at, load, setup: await desk.repoSetup(load.info) } });
+  assert.doesNotMatch(desk.suggestionsHtml(), /added setup details/);
+});
+
 test("weekly ratings skip experiments only in the matching view and never create an empty response", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));
