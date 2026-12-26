@@ -324,6 +324,8 @@ test("Suggestions compares direct and filtered medians without mutating account 
     suggestScope: "org/tool", prInfo: info, prLookup: { authored }, ledger: { authoredPullRequests: 3 } });
   assert.match(desk.suggestionsHtml(), /Account filter.*3 of 50 \(capped\)/);
   assert.match(desk.suggestionsHtml(), /This filter may miss work/);
+  assert.doesNotMatch(desk.suggestionsHtml(), /id="suggestion-unstick-open-prs"/);
+  assert.match(desk.suggestionsHtml(), /Move the pull requests that wait on you[\s\S]{0,300}Needs a token\. Review verdicts/);
   await desk.searchRepository("org/tool");
   const direct = desk.suggestionsHtml();
   assert.match(direct, /From account search.*3 opened · 3 merged · 7m 00s/);
@@ -373,6 +375,43 @@ test("repository searches keep trial comparisons separate from the account filte
   assert.match(desk.suggestionsHtml(), /8.0 h → <strong>2.0 h/);
   desk.setState({ repoSample: null });
   assert.doesNotMatch(desk.suggestionsHtml(), /trying-panel/);
+});
+
+test("a repository's suggestions read only what waits on you there, under that repository's card key", async () => {
+  const desk = loadRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const now = Date.parse("2026-06-08T00:00:00Z");
+  const iso = (days) => new Date(now - days * 864e5).toISOString();
+  const pr = (repo, number, fields = {}) => [insights.prKey(repo, number), { repo, number, title: "Synthetic", author: "me", state: "OPEN", merged: false,
+    isDraft: false, createdAt: iso(20), reviews: 0, reviewList: [], lastCommitAt: iso(19), checks: "pending", ...fields }];
+  const asked = { reviews: 1, reviewList: [{ login: "alice", at: iso(10), state: "changes_requested", bot: false }] };
+  const merged = (n) => pr("org/tool", n, { state: "MERGED", merged: true, createdAt: iso(31), mergedAt: iso(30) });
+  const info = Object.fromEntries([merged(1), merged(2), merged(3), pr("org/tool", 4, asked), pr("me/other", 5, asked)]);
+  const ask = (repo, number) => ({ __typename: "PullRequest", number, title: "Ask", isDraft: false, createdAt: iso(3), additions: 1, deletions: 0,
+    repository: { nameWithOwner: repo }, author: { __typename: "User", login: "mira" },
+    reviewRequests: { nodes: [{ requestedReviewer: { __typename: "User", login: "me" } }] }, timelineItems: { nodes: [] } });
+  desk.setState({ user: { login: "me", id: 1 }, refreshedAt: new Date(now), prInfo: info, prLookup: { authored: { info, loaded: 5, total: 5, days: 90 } },
+    requests: { search: { issueCount: 2, nodes: [ask("org/tool", 50), ask("me/other", 51)] } },
+    conversations: insights.flattenConversations({ issues: { issueCount: 0, nodes: [] }, pullRequests: { issueCount: 0, nodes: [] } }, "me") });
+  const card = () => (desk.suggestionsHtml().match(/<article[^>]*id="suggestion-unstick-open-prs"[\s\S]*?<\/article>/) || [""])[0];
+  const account = card();
+  assert.match(account, /data-card="unstick-open-prs"/);
+  assert.match(account, /4 open pull requests have waited on you/);
+  assert.match(account, /data-open-repo="me\/other"/);
+
+  desk.setState({ suggestScope: "org/tool" });
+  const scoped = card();
+  assert.match(scoped, /data-card="unstick-open-prs@org\/tool"/);
+  assert.match(scoped, /2 open pull requests have waited on you/);
+  assert.match(scoped, />org\/tool #4<\/button>: alice requested changes 10 days ago, no commit since: push the fix or reply/);
+  assert.match(scoped, />org\/tool #50<\/button>: opened by mira/);
+  assert.doesNotMatch(scoped, /me\/other/);
+  // Dismissed in the repository, the card stays in the account view.
+  desk.setState({ cards: { "unstick-open-prs@org/tool": { state: "dismissed", at: iso(1),
+    metric: { label: "Open pull requests waiting on you for 2 days or more", value: 2, unit: "count" } } } });
+  assert.equal(card(), "");
+  desk.setState({ suggestScope: "" });
+  assert.match(card(), /data-card="unstick-open-prs"/);
 });
 
 test("weekly review keeps failed, partial and genuinely empty searches distinct and never prints raw titles", async () => {
