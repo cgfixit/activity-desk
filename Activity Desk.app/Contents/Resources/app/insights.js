@@ -277,6 +277,95 @@ function chanceNote(p, lead, thing, clear = p != null && p < CHANCE_P) {
 }
 const GROUP_CHANCE = ["Random regroupings of the same merges", "a gap this large"];
 
+// ---------- Ranges and unfinished work ----------
+// A share or a median from a few dozen pull requests is an estimate. These give the range the sample
+// leaves open, and count pull requests that have not finished instead of leaving them out.
+const RANGE_Z = 1.959963984540054; // the normal quantile for a 95% range
+
+// Wilson's score interval for k of n. It stays inside 0 to 1 and keeps its width at 0 of n and n of n,
+// where the plain "share plus or minus" interval collapses to a point.
+function wilsonInterval(k, n) {
+  if (!Number.isInteger(k) || !Number.isInteger(n) || n < 1 || k < 0 || k > n) return null;
+  const p = k / n;
+  const z2 = RANGE_Z * RANGE_Z;
+  const scale = 1 + z2 / n;
+  const centre = (p + z2 / (2 * n)) / scale;
+  const half = (RANGE_Z / scale) * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n));
+  return { low: Math.max(0, centre - half), high: Math.min(1, centre + half), k, n };
+}
+
+// A range for a median that assumes no shape for the values: the pair of ranked values, counted in from
+// each end, that the true median falls between at least 95% of the time. Six values are the fewest that
+// can give one, since both tails of five still add up to more than 5%.
+function medianInterval(values) {
+  const v = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  const n = v.length;
+  let tail = 0;
+  let rank = 0;
+  let term = 0.5 ** n;
+  for (let k = 0; k < n; k += 1) {
+    if (2 * (tail + term) > 0.05 + RATIO_EPSILON) break;
+    tail += term;
+    rank = k + 1;
+    term = (term * (n - k)) / (k + 1);
+  }
+  return rank ? { low: v[rank - 1], high: v[n - rank], n, coverage: 1 - 2 * tail } : null;
+}
+
+// What became of a set of pull requests by each age, when some are still open. `rows` are
+// [hours, outcome] with outcome "merged", "closed" (without merging) or "open" (still open after that
+// long). At each age something finished, the share still open is split between the two endings among
+// the pull requests watched that long, so one still open counts for as long as it was watched and no
+// longer. Closing is its own ending, not a pull request that might merge later: counting it as "not yet
+// merged" would overstate merges. The three shares add up to 1 at every step.
+function outcomeCurve(rows) {
+  const list = rows.filter(([hours]) => Number.isFinite(hours) && hours >= 0).sort((a, b) => a[0] - b[0]);
+  const steps = [];
+  let open = 1;
+  let merged = 0;
+  let closed = 0;
+  for (let i = 0; i < list.length;) {
+    const hours = list[i][0];
+    const watched = list.length - i;
+    let m = 0;
+    let c = 0;
+    for (; i < list.length && list[i][0] === hours; i += 1) {
+      if (list[i][1] === "merged") m += 1;
+      else if (list[i][1] === "closed") c += 1;
+    }
+    if (!m && !c) continue;
+    merged += (open * m) / watched;
+    closed += (open * c) / watched;
+    open *= 1 - (m + c) / watched;
+    steps.push({ hours, watched, merged, closed, open });
+  }
+  return { n: list.length, steps, hours: list.map(([hours]) => hours), ended: list.filter(([, outcome]) => outcome === "merged" || outcome === "closed").map(([hours]) => hours) };
+}
+// The three shares at an age: the last step at or before it.
+function curveAt(curve, hours) {
+  let found = { hours: 0, watched: curve.n, merged: 0, closed: 0, open: 1 };
+  for (const s of curve.steps) { if (s.hours > hours) break; found = s; }
+  return found;
+}
+// Pull requests seen open for longer than an age, which is what a statement about that age rests on.
+const watchedPast = (curve, hours) => curve.hours.filter((h) => h > hours).length;
+// Of the pull requests still open at an age, the share that had merged by a later age, `by`: the last
+// age at which one finished while enough were still being watched, since past it one pull request can
+// swing the curve. `open` is the share of them still open at `by`, which may yet merge, so `chance` is
+// what had happened by then and `chance + open` is the most that can ever merge. It rests on the pull
+// requests that finished in between (`ended`), merged or closed. One that is still open says only that
+// it lasted this long, so where too few finished the answer is null, which is not the same as none merging.
+function mergesLater(curve, hours) {
+  if (!curve || !Number.isFinite(hours) || hours < 0) return null;
+  const end = curve.steps.filter((s) => s.watched >= LIFETIME_MIN_WATCHED).pop();
+  const here = curveAt(curve, hours);
+  if (!end || !(end.hours > hours) || !(here.open > RATIO_EPSILON)) return null;
+  const ended = curve.ended.filter((h) => h > hours && h <= end.hours).length;
+  if (ended < LIFETIME_MIN_WATCHED) return null;
+  const part = (x) => Math.min(1, Math.max(0, x / here.open));
+  return { chance: part(end.merged - here.merged), open: part(end.open), ended, by: end.hours };
+}
+
 function prKey(repo, number) {
   return `${repo}#${number}`;
 }
@@ -1089,6 +1178,12 @@ const BASELINE_MIN_MERGES = 6;  // merges before the user's own merge times set 
 const OVERDUE_FLOOR_HOURS = 24; // an open pull request younger than this is never called overdue
 const FLOW_PEAK = 5;            // open at once before the peak is worth a finding
 const SPLIT_MIN_MERGES = 6;     // merges with a last-commit time before work and waiting are split
+const LIFETIME_MIN = 10;        // pull requests from the search before their ages are read as a curve
+const LIFETIME_MIN_WATCHED = 5; // pull requests still watched at an age, or finished after it, before anything is said about it
+const LIFETIME_AGES = [1, 6, 24, 72, 168, 336, 720, 1440]; // hours: the ages the curve is read at, 1 h to 60 days
+const LIFETIME_AGE_LABELS = { 1: "1 hour", 6: "6 hours", 24: "1 day", 72: "3 days", 168: "1 week", 336: "2 weeks", 720: "30 days", 1440: "60 days" };
+const LIFETIME_UNLIKELY = 0.25;  // merged-later plus still-open shares at or below this count against a pull request open at that age
+const LIFETIME_GAP = 1.5;       // how far past your merges' median the all-pull-request median must be for a finding
 // A title that reads as a fix or a revert, allowing one leading [tag] and conventional "fix(scope):".
 const FIX_TITLE = /^\s*(?:\[[^\]]{1,40}\]\s*)?(?:fix(?:es|ed)?|hotfix|bugfix|revert(?:s|ed)?|roll\s?back)\b/i;
 // Whether an AI reviewer submitted a review before the merge. Known when one was found, or when every
@@ -1202,6 +1297,7 @@ function summarizeOutcomes(prInfo, login, now) {
     settled: settled.length,
     followed: followed.length,
     rate: settled.length ? followed.length / settled.length : null,
+    range: wilsonInterval(followed.length, settled.length),
     unassigned,
     medianHours: median(followed.map((pr) => hit.get(prKey(pr.repo, pr.number)).hours)),
     examples: followed.slice().sort((a, b) => mergedAt(b) - mergedAt(a)).map((pr) => {
@@ -1243,6 +1339,7 @@ function summarizeOutcomes(prInfo, login, now) {
   const mergeHours = merged.map(hours);
   const baseline = mergeHours.length >= BASELINE_MIN_MERGES ? {
     n: mergeHours.length, medianHours: median(mergeHours), p75Hours: quantile(mergeHours, 0.75), p90Hours: quantile(mergeHours, 0.9),
+    medianRange: medianInterval(mergeHours),
   } : null;
   const overdueAfterHours = baseline ? Math.max(baseline.p90Hours, OVERDUE_FLOOR_HOURS) : null;
   const overdue = baseline ? openNow.filter((pr) => pr.days * 24 > overdueAfterHours) : [];
@@ -1260,6 +1357,43 @@ function summarizeOutcomes(prInfo, login, now) {
       quick: { n: quick.length, merged: sum(won(quick)) },
       p: slow.length >= REWORK_MIN_GROUP && quick.length >= REWORK_MIN_GROUP ? permutationP(won(slow), won(quick), rateGap) : null,
     };
+  }
+
+  // ----- How long pull requests stay open -----
+  // The baseline above reads merges alone, so a pull request that is still open, or closed unmerged,
+  // says nothing in it, and the slow ones are the ones most likely to be missing. Here every pull
+  // request the search returned counts for as long as it was watched (see outcomeCurve). One known only
+  // from the Events feed was found because something happened to it lately, which favours long-lived
+  // ones, so it is left out of the curve. The search selects by opening date, so each pull request is
+  // watched from its start; one opened last week has been watched a week, whatever happens to it later.
+  const watchedRows = spans.filter((s) => s.pr.source !== "events").map((s) => {
+    const outcome = merged.includes(s.pr) ? "merged" : s.pr.state === "CLOSED" && s.end <= nowTime ? "closed" : "open";
+    return [(Math.min(s.end, nowTime) - s.start) / 36e5, outcome];
+  });
+  const countOf = (outcome) => watchedRows.filter((r) => r[1] === outcome).length;
+  let lifetime = null;
+  if (watchedRows.length >= LIFETIME_MIN && countOf("merged") >= BASELINE_MIN_MERGES) {
+    const curve = outcomeCurve(watchedRows);
+    // The age by which half of what you open has merged. Null when the curve does not get there while
+    // enough pull requests are still being watched; never the merges-only median in its place.
+    const half = curve.steps.find((s) => s.merged >= 0.5 - RATIO_EPSILON);
+    lifetime = {
+      n: watchedRows.length, merged: countOf("merged"), closed: countOf("closed"), open: countOf("open"),
+      horizonHours: curve.hours[curve.hours.length - 1],
+      // The last age at which one finished while enough were still being watched: "merged later" stops here.
+      reachHours: curve.steps.filter((s) => s.watched >= LIFETIME_MIN_WATCHED).pop()?.hours ?? null,
+      medianHours: half && half.watched >= LIFETIME_MIN_WATCHED ? half.hours : null,
+      // The median of the merges in this same set, to set beside it: the baseline also counts merges
+      // known only from the Events feed, so a gap from it could come from which pull requests are counted.
+      mergedMedianHours: median(watchedRows.filter((r) => r[1] === "merged").map((r) => r[0])),
+      // The curve read at fixed ages, as far as enough pull requests were watched.
+      ages: LIFETIME_AGES.filter((hours) => watchedPast(curve, hours) >= LIFETIME_MIN_WATCHED).map((hours) => {
+        const s = curveAt(curve, hours);
+        return { hours, label: LIFETIME_AGE_LABELS[hours], merged: s.merged, closed: s.closed, open: s.open, watched: watchedPast(curve, hours), later: mergesLater(curve, hours) };
+      }),
+      curve,
+    };
+    for (const pr of openNow) pr.later = mergesLater(curve, pr.days * 24);
   }
 
   // ----- Working and waiting -----
@@ -1291,7 +1425,7 @@ function summarizeOutcomes(prInfo, login, now) {
   } : null;
   const commits = { asked: merged.length, read: parts.length };
 
-  return { authored: mine.length, merged: merged.length, rework, flow, baseline, overdueAfterHours, overdue, late, split, commits };
+  return { authored: mine.length, merged: merged.length, rework, flow, baseline, overdueAfterHours, overdue, late, lifetime, split, commits };
 }
 
 // ---------- Weekly snapshots ----------
@@ -2029,7 +2163,13 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
     if (baseline && outcomes.overdue.length) {
       const o = outcomes.overdue[0];
       add("warn", MINE, `${plural(outcomes.overdue.length, "open pull request")} ${outcomes.overdue.length === 1 ? "has" : "have"} outlived your usual merge time`,
-        `Open longer than ${durationLabel(outcomes.overdueAfterHours)}. 90% of your ${plural(baseline.n, "merge")} finished within ${durationLabel(baseline.p90Hours)}. Oldest is ${o.repo} #${o.number}, open ${plural(Math.floor(o.days), "day")}.`, "open-too-long");
+        `Open longer than ${durationLabel(outcomes.overdueAfterHours)}. 90% of your ${plural(baseline.n, "merge")} finished within ${durationLabel(baseline.p90Hours)}. Oldest is ${o.repo} #${o.number}, open ${plural(Math.floor(o.days), "day")}.${laterText(outcomes.lifetime, outcomes.overdueAfterHours)}`, "open-too-long");
+    }
+    // Merge times alone leave out what has not merged. Said only when counting it moves the middle clearly.
+    const life = outcomes.lifetime;
+    if (life && life.open + life.closed > 0 && life.medianHours != null && life.medianHours >= life.mergedMedianHours * LIFETIME_GAP && life.medianHours - life.mergedMedianHours >= 1) {
+      add("info", MINE, "Counting unfinished work, your pull requests take longer than your merges show",
+        `Half of your ${plural(life.merged, "merge")} from the search finished within ${durationLabel(life.mergedMedianHours)}. Counting ${[life.open ? `the ${life.open} still open` : "", life.closed ? `the ${life.closed} closed without merging` : ""].filter(Boolean).join(" and ")} as well, half of what you open merges within ${durationLabel(life.medianHours)}. A pull request that has not merged is missing from merge times, and the slow ones are the likeliest to be missing.`, "unfinished-work-slower");
     }
     const split = outcomes.split;
     if (split && split.waitingShare != null) {
@@ -2256,6 +2396,15 @@ function flowText(flow, clear) {
   const more = split.cut === 0 ? "at least one of your others already open" : `more than ${formatCount(split.cut)} of your others already open`;
   return `Median ${durationLabel(split.busy.medianHours)} to merge across ${split.busy.n} opened with ${more}, ${durationLabel(split.quiet.medianHours)} across the other ${split.quiet.n}. Rank correlation ρ ${load.rho.toFixed(2)} across ${plural(load.n, "merge")}.${chanceNote(load.p, "Random pairings of the same counts and times", "a correlation this strong", clear)}`;
 }
+// What became of your own pull requests that stayed open as long as `hours`, as a sentence, or "" where
+// too few were watched that long to say.
+// "about 30% had merged by 14 days and 20% were still open then": what had happened, and what still could.
+const laterShares = (l) => `${l.chance < 0.005 ? "none" : `about ${share(l.chance)}`} had merged by ${durationLabel(l.by)} and ${l.open < 0.005 ? "none" : share(l.open)} were still open then`;
+function laterText(lifetime, hours) {
+  const l = lifetime && mergesLater(lifetime.curve, hours);
+  if (!l) return "";
+  return ` Of your pull requests still open after ${durationLabel(hours)}, ${laterShares(l)}, going by the ${l.ended} that finished in between.`;
+}
 function lateText(late, clear) {
   return `Counting finished pull requests you opened that outlasted the slowest quarter of your merges. Of those that finished sooner, ${late.quick.merged} of ${late.quick.n} merged.${chanceNote(late.p, "Random regroupings of the same pull requests", "a gap this large", clear)}`;
 }
@@ -2306,6 +2455,10 @@ const READING = Object.freeze({
   "claude-code-practices": { title: "Best practices for Claude Code", by: "Claude Code Docs", kind: "Guide", url: "https://code.claude.com/docs/en/best-practices" },
   "gh-conversation-resolution": { title: "About protected branches: require conversation resolution before merging", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-conversation-resolution-before-merging" },
   "gh-protected-branches": { title: "About protected branches", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#do-not-allow-bypassing-the-above-settings" },
+  "gousios-2014": { title: "An Exploratory Study of the Pull-based Software Development Model", by: "Gousios, Pinzger, and van Deursen, ICSE 2014", kind: "Study", url: "https://doi.org/10.1145/2568225.2568260" },
+  "dey-2020": { title: "Effect of Technical and Social Factors on Pull Request Quality for the NPM Ecosystem", by: "Dey and Mockus, ESEM 2020", kind: "Study", url: "https://doi.org/10.1145/3382494.3410685" },
+  "austin-2016": { title: "Introduction to the Analysis of Survival Data in the Presence of Competing Risks", by: "Austin, Lee, and Fine, Circulation 2016", kind: "Study", url: "https://doi.org/10.1161/CIRCULATIONAHA.115.017719" },
+  "brown-2001": { title: "Interval Estimation for a Binomial Proportion", by: "Brown, Cai, and DasGupta, Statistical Science 2001", kind: "Study", url: "https://doi.org/10.1214/ss/1009213286" },
   "watanabe-2025": { title: "On the Use of Agentic Coding: An Empirical Study of Pull Requests on GitHub", by: "Watanabe, Li, Kashiwa, Reid, Iida, and Hassan, 2025", kind: "Study", url: "https://doi.org/10.48550/arXiv.2509.14745" },
 });
 
@@ -2336,6 +2489,9 @@ const ref = (text, repo, number) => ({ text, repo, number: Number.isInteger(numb
 // `patterns` names the Patterns findings a rule acts on, so each can point at the other.
 // `confirmed` marks a suggestion that rests on a gap or correlation that passed its chance check.
 // `fold` names a rule that gives the same advice: when both apply, this one is shown inside it.
+// `evidence` is [k, n, line] for a card that fired because k of n reached the share `line`. The card
+// then shows the range that sample leaves open, and reads as an early signal while the range still
+// reaches below the line. Only for counts of separate pull requests or branches, which the range assumes.
 // Said on the person-to-person review cards when nobody else reviews, so "not enough data" reads as expected.
 const soloNote = (agents) => (!agents?.solo.solo ? "" : agents.solo.withPerson
   ? ` Another person reviewed only ${agents.solo.withPerson} of your ${plural(agents.solo.known, "merge")} in this window, too few to measure. Review for solo work is read by the required check and AI review card.`
@@ -2380,10 +2536,12 @@ function soloGate(agents, outcomes) {
   const failing = ck.failedList.slice(0, SUGGEST_TARGETS).map((r) => ref(`${prLabel(r)}: last commit shows a failing check`, r.repo, r.number));
   const noAi = ai.gaps.slice(0, SUGGEST_TARGETS).map(([repo, n]) => ref(`${repo}: ${plural(n, "merge")} with no AI review`, repo));
   const tone = backed ? "warn" : "info";
+  // The merges with neither gate, against the share the card goes quiet at.
+  const evidence = m && m.covered / m.known < GATE_COVERED - RATIO_EPSILON ? [m.known - m.covered, m.known, 1 - GATE_COVERED] : null;
   // Checks were read and too few merges passed them: the check comes first, the AI reviewer second.
   if (checksRead && !checksCovered) {
     return {
-      tone, basis, seen, title: "Put a required check in front of every merge",
+      tone, basis, seen, evidence, title: "Put a required check in front of every merge",
       targets: [...gapTargets, ...noCheck.filter((t) => !checkGaps.some((r) => r.repo === t.repo)), ...failing].slice(0, SUGGEST_TARGETS),
       why: [RULESET_CHECK, ...(checkGaps.length ? [PROTECTION_BYPASS] : []), ...(agents.operator ? [AGENT_NEEDS_CHECK] : [])],
       act: [
@@ -2397,13 +2555,13 @@ function soloGate(agents, outcomes) {
   // Checks pass nearly everywhere, and the user's own merges still say something gets through.
   if (checksCovered) {
     return {
-      tone, basis, seen, title: "Add an AI review to what your checks let through", targets: noAi,
+      tone, basis, seen, evidence, title: "Add an AI review to what your checks let through", targets: noAi,
       why: [COPILOT_REVIEW],
       act: [["Turn on automatic AI review for the pull requests you open, with Copilot code review or the reviewer your agent provides, and read its findings beside the diff before you merge. Where a follow-up fix names what the check missed, add that case to the check."]],
     };
   }
   return {
-    tone, basis, seen, title: "Put an AI review and a required check in front of every merge", targets: noAi,
+    tone, basis, seen, evidence, title: "Put an AI review and a required check in front of every merge", targets: noAi,
     why: [COPILOT_REVIEW, RULESET_CHECK],
     act: [["Turn on automatic AI review for the pull requests you open, with Copilot code review or the reviewer your agent provides, and add a ruleset on the default branch that requires your tests to pass. Read the AI review and the diff before you merge."]],
   };
@@ -2447,7 +2605,7 @@ const SUGGESTION_RULES = [
       const g = r.standouts.find((x) => x.a.followed / x.a.n > x.b.followed / x.b.n);
       const aimed = g ? [[START[g.key]]] : [];
       return {
-        tone: "warn", confirmed: r.standouts.length > 0,
+        tone: "warn", confirmed: r.standouts.length > 0, evidence: [r.followed, r.settled, REWORK_RATE],
         basis: `${plural(r.settled, "merged pull request")} you opened, each at least ${REWORK_HOURS / 24} days old`,
         targets: r.examples.map((e) => ref(`${prLabel(e)}${e.lines != null || e.agent ? ` (${[e.lines != null ? `${lines(e.lines)} lines` : "", e.agent ? "agent" : ""].filter(Boolean).join(", ")})` : ""}: #${e.by} followed after ${durationLabel(e.hours)}`, e.repo, e.number)),
         why: [["DORA measures the instability of software delivery partly by change fail rate: the share of deployments that need immediate intervention afterwards, likely a rollback or a hotfix.", "dora-metrics"]],
@@ -2521,12 +2679,13 @@ const SUGGESTION_RULES = [
       const seen = `${review.noHuman} of your ${plural(review.merged, "merged pull request")} had no review from another person.${approved}${bots}${cut}${reworkNote(outcomes, "review")}`;
       const basis = `${plural(review.merged, "merged pull request")} you opened`;
       const tone = backedByOutcomes(outcomes, "review") ? "warn" : "info";
+      const evidence = [review.noHuman, review.merged, 0.5];
       // Rulesets are set per repository, so name the repositories where unreviewed merges collect.
       const targets = review.byRepo.filter((r) => r.noHuman).sort((a, b) => b.noHuman - a.noHuman || a.repo.localeCompare(b.repo))
         .slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.repo}: ${r.noHuman} of ${plural(r.merged, "merge")} with no review from another person`, r.repo));
       if (!review.reviewers.length && !review.truncated) {
         return {
-          tone, basis, targets,
+          tone, basis, targets, evidence,
           seen: `${seen} Nobody else reviewed your pull requests in this window.`,
           why: [
             ["GitHub does not let authors approve their own pull requests, so a required approval has to come from someone else.", "gh-approve"],
@@ -2536,7 +2695,7 @@ const SUGGESTION_RULES = [
         };
       }
       return {
-        tone, basis, targets,
+        tone, basis, targets, evidence,
         seen: `${seen}${review.selfMerged ? ` You merged ${review.selfMerged} yourself.` : ""}`,
         why: [["At Microsoft, finding defects was the main reason developers gave for review, but reviews turned out less about defects than expected and also spread knowledge, team awareness, and alternative solutions.", "bacchelli-2013"]],
         act: [["Add a ruleset on your default branch with Require a pull request before merging and one required approval.", "gh-rulesets"]],
@@ -2553,6 +2712,8 @@ const SUGGESTION_RULES = [
       const o = p.other;
       const gap = o.count >= SUGGEST_MIN_MERGES && a.unreviewed / a.count - o.unreviewed / o.count >= 0.3 - RATIO_EPSILON;
       if (a.unreviewed / a.count < 0.5 && !gap) return null;
+      // Only when the share itself is what fired: a gap over other merges has its own chance check.
+      const evidence = a.unreviewed / a.count >= 0.5 ? [a.unreviewed, a.count, 0.5] : null;
       // Working alone, the agent's own check is the review that scales: the operator reads, the check proves.
       if (agents?.solo.solo) {
         const t = agents.total;
@@ -2561,7 +2722,7 @@ const SUGGESTION_RULES = [
         if (checksRead && t.checksPassed / t.checksKnown >= GATE_COVERED - RATIO_EPSILON && !backedByOutcomes(outcomes, "agent")) return null;
         const checkSeen = checksRead ? ` Checks passed on the last commit of ${t.checksPassed} of ${plural(t.checksKnown, "agent merge")} whose result could be read.` : "";
         return {
-          tone: backedByOutcomes(outcomes, "agent") ? "warn" : "info", confirmed: gap && passes(chance, "agent-review", p.agentReviewP),
+          tone: backedByOutcomes(outcomes, "agent") ? "warn" : "info", confirmed: gap && passes(chance, "agent-review", p.agentReviewP), evidence,
           title: "Give each agent a check to run before you read its diff",
           basis: `${plural(a.count, "agent merge")}${o.count ? ` and ${plural(o.count, "other merge")}` : ""}`,
           targets: p.largestUnreviewedAgent.map((r) => ref(`${prLabel(r)}: ${lines(r.lines)} lines, no recorded review`, r.repo, r.number)),
@@ -2574,7 +2735,7 @@ const SUGGESTION_RULES = [
         };
       }
       return {
-        tone: backedByOutcomes(outcomes, "agent") ? "warn" : "info", confirmed: gap && passes(chance, "agent-review", p.agentReviewP),
+        tone: backedByOutcomes(outcomes, "agent") ? "warn" : "info", confirmed: gap && passes(chance, "agent-review", p.agentReviewP), evidence,
         basis: `${plural(a.count, "agent merge")}${o.count ? ` and ${plural(o.count, "other merge")}` : ""}`,
         targets: p.largestUnreviewedAgent.map((r) => ref(`${prLabel(r)}: ${lines(r.lines)} lines, no recorded review`, r.repo, r.number)),
         seen: `${a.unreviewed} of ${plural(a.count, "agent merge")} had no recorded review${o.count ? `, against ${o.unreviewed} of ${o.count} other merges` : ""}. Agent pull requests are recognised by branch prefix, such as claude/ or codex/, or by a commit an agent authored.${reworkNote(outcomes, "agent")}`,
@@ -2606,6 +2767,7 @@ const SUGGESTION_RULES = [
       const partial = agents.branchUnknown ? ` Agent work could be told apart on ${agents.branchKnown} of the ${plural(agents.opened, "pull request")} you opened.` : "";
       return {
         tone: "info",
+        evidence: closedHit ? [t.closed, finished, AGENT_CLOSED_SHARE] : [t.commitsKnown - t.asOpened, t.commitsKnown, 0.5],
         title: closedHit ? undefined : "Brief agents before they start, where their pull requests need another round",
         basis: closedHit ? `${plural(finished, "finished agent pull request")} you opened` : `${plural(t.commitsKnown, "merged agent pull request")} you opened with a last-commit time`,
         targets: closedHit ? agents.closedList.slice(0, SUGGEST_TARGETS).map((c) => ref(`${prLabel(c)} (${c.agent}): closed without merging`, c.repo, c.number))
@@ -2851,7 +3013,7 @@ const SUGGESTION_RULES = [
     },
   },
   {
-    id: "settle-stale-prs", area: "Pull requests", source: "Pull requests you opened", patterns: ["open-too-long", "slow-rarely-merge"],
+    id: "settle-stale-prs", area: "Pull requests", source: "Pull requests you opened", patterns: ["open-too-long", "slow-rarely-merge", "unfinished-work-slower"],
     // Mostly open agent pull requests: the agent queue card already lists them by what each waits on.
     fold: ({ outcomes }) => (outcomes?.baseline && mostlyAgents(outcomes.overdue) ? "work-agent-queue" : null),
     title: "Settle pull requests that have been open for weeks",
@@ -2861,7 +3023,11 @@ const SUGGESTION_RULES = [
         ["Decide each one: merge it, close it with a one-line reason, or convert it to a draft so it stops reading as ready.", "gh-draft"],
         ["Where outside contributors open pull requests, actions/stale can label inactive ones and close them later.", "actions-stale"],
       ];
-      const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}`, r.repo, r.number);
+      // Where enough of your own pull requests were watched past this one's age, say what became of them.
+      // Where too few finished after that age, say so, so a missing share does not read as a better outlook.
+      const laterNote = (r) => (r.later ? `; of yours open this long, ${laterShares(r.later)} (${r.later.ended} finished in between)`
+        : outcomes?.lifetime ? "; too few of yours lasted this long and finished to compare" : "");
+      const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}${laterNote(r)}`, r.repo, r.number);
       // Mostly agent work: rerunning the task is often cheaper than reviving a stale branch.
       const agentAct = (list) => (mostlyAgents(list)
         ? [["Most of these are agent pull requests. Close any you would not merge as they are and rerun the task from the current default branch with a sharper brief, instead of rebasing an old attempt."]] : []);
@@ -2870,6 +3036,14 @@ const SUGGESTION_RULES = [
       if (b) {
         const over = outcomes.overdue;
         if (!over.length || (over.length < 2 && over[0].days < 7)) return null;
+        // Your own record says which of these are unlikely to merge as they stand.
+        // Counting every one still open at that later age as a merge, so merges after it cannot lift the share past the line.
+        const isUnlikely = (r) => Boolean(r.later && r.later.chance + r.later.open <= LIFETIME_UNLIKELY + RATIO_EPSILON);
+        const unlikely = over.filter(isUnlikely);
+        const unlikelyAct = unlikely.length ? [[`Your own record is against ${unlikely.length} of the ${over.length}: of your pull requests that stayed open that long, an estimated one in four or fewer merged, even if every one still open goes on to. It rests on a handful of pull requests, so take it as a prompt to decide whether you still mean to finish ${unlikely.length === 1 ? "it" : "them"}, not as a verdict.`]] : [];
+        // Oldest first, as before. Only one your record favours steps back, so the oldest are never pushed off the list.
+        const favoured = (r) => Boolean(r.later && !isUnlikely(r));
+        const listed = [...over.filter((r) => !favoured(r)), ...over.filter(favoured)];
         const l = outcomes.late;
         const odds = l && l.slow.n >= REWORK_MIN_GROUP
           ? ` Of ${plural(l.slow.n, "finished pull request")} that were still open after ${durationLabel(l.afterHours)}, ${l.slow.merged} merged, against ${l.quick.merged} of ${l.quick.n} that finished sooner.${chanceNote(l.p, "Random regroupings of the same pull requests", "a gap this large", passes(chance, "late", l.p))}` : "";
@@ -2877,9 +3051,15 @@ const SUGGESTION_RULES = [
           tone: "warn", confirmed: Boolean(l && passes(chance, "late", l.p)),
           title: "Settle pull requests that have outlived your usual merge time",
           basis: `${plural(b.n, "merged pull request")} you opened and ${plural(outcomes.flow.openNow.length, "open one")}`,
-          targets: over.slice(0, SUGGEST_TARGETS).map(target),
-          seen: `${plural(over.length, "pull request")} you opened ${over.length === 1 ? "has" : "have"} been open longer than ${durationLabel(outcomes.overdueAfterHours)}. 90% of your ${plural(b.n, "merge")} finished within ${durationLabel(b.p90Hours)}, and half within ${durationLabel(b.medianHours)}.${odds}`,
-          act: [...act, ...agentAct(over)],
+          targets: listed.slice(0, SUGGEST_TARGETS).map(target),
+          seen: `${plural(over.length, "pull request")} you opened ${over.length === 1 ? "has" : "have"} been open longer than ${durationLabel(outcomes.overdueAfterHours)}. 90% of your ${plural(b.n, "merge")} finished within ${durationLabel(b.p90Hours)}, and half within ${durationLabel(b.medianHours)}.${odds}${laterText(outcomes.lifetime, outcomes.overdueAfterHours)}`,
+          why: [
+            ["In a study of 291 open-source projects, pull requests that ended unmerged took about five times as long to close as merged ones: a median of 2,250 minutes against 434.", "gousios-2014"],
+            ["In a study of closed pull requests to popular npm packages, the probability that a pull request was accepted dropped steadily with its age.", "dey-2020"],
+          ],
+          // The source for the merged and closed-unmerged shares; "merged later" is worked out from them here.
+          more: laterText(outcomes.lifetime, outcomes.overdueAfterHours) || listed.slice(0, SUGGEST_TARGETS).some((r) => r.later) ? ["austin-2016"] : [],
+          act: [...act, ...unlikelyAct, ...agentAct(over)],
         };
       }
       const stale = ownOpenPrs(prInfo, me, nowTime).filter((r) => r.days >= SUGGEST_STALE_DAYS)
@@ -2911,7 +3091,7 @@ const SUGGESTION_RULES = [
       if (closed / decided < 0.3) return null;
       const agents = source.closed.filter((c) => c.agent).length;
       return {
-        tone: "info",
+        tone: "info", evidence: [closed, decided, 0.3],
         source: fromSearch ? "Pull requests you opened" : "Recent events",
         basis: `${plural(decided, "finished pull request")} you opened${fromSearch ? "" : " in the loaded events"}`,
         targets: source.closed.slice(0, SUGGEST_TARGETS).map((c) => ref(`${prLabel(c)}${c.agent ? " (agent)" : ""}`, c.repo, c.number)),
@@ -2930,7 +3110,7 @@ const SUGGESTION_RULES = [
       if (n / follow.settled < 0.5) return null;
       const o = follow.withoutPr[0];
       return {
-        tone: "info",
+        tone: "info", evidence: [n, follow.settled, 0.5],
         basis: `${plural(follow.settled, "branch", "branches")} created in the loaded events`,
         targets: follow.withoutPr.slice(0, SUGGEST_TARGETS).map((b) => ref(`${b.ref} in ${b.repo}: ${plural(Math.floor(b.days), "day")} old`, b.repo)),
         seen: `${n} of ${plural(follow.settled, "branch", "branches")} created in the loaded events have no matching pull request in the loaded data${follow.agentWithoutPr ? `, ${follow.agentWithoutPr} of them agent branches` : ""}. Oldest: ${o.ref} in ${o.repo}.`,
@@ -3197,22 +3377,24 @@ const SUGGESTION_RULES = [
 // ---------- Card states ----------
 // The number each suggestion's advice should move, read the same way whether or not the card shows,
 // so a card marked "trying" can report the number then against now even after it stops appearing.
-// Every number here is better lower. Each needs the minimum sample its finding uses.
+// Every number here is better lower. Each needs the minimum sample its finding uses. `range` is the
+// 95% range the sample leaves open, where the number is a share of separate pull requests or a median.
+const rateMetric = (label, k, n) => ({ label, value: k / n, unit: "share", range: wilsonInterval(k, n) });
 const SUGGESTION_METRICS = {
-  "trace-follow-up-fixes": ({ outcomes: o }) => o && o.rework.settled >= REWORK_MIN_SETTLED && { label: "Merges named in fix titles", value: o.rework.rate, unit: "share" },
-  "limit-open-work": ({ outcomes: o }) => o?.baseline && { label: "Median time to merge", value: o.baseline.medianHours, unit: "hours" },
+  "trace-follow-up-fixes": ({ outcomes: o }) => o && o.rework.settled >= REWORK_MIN_SETTLED && rateMetric("Merges named in fix titles", o.rework.followed, o.rework.settled),
+  "limit-open-work": ({ outcomes: o }) => o?.baseline && { label: "Median time to merge", value: o.baseline.medianHours, unit: "hours", range: o.baseline.medianRange },
   "merge-finished-work": ({ outcomes: o }) => o?.split && o.split.waitingShare != null && { label: "Open hours after the last commit", value: o.split.waitingShare, unit: "share" },
   // Working alone, merges without another person stay at 100% whatever you change, so the card follows AI review.
   "review-before-merge": ({ review: r, agents: a }) => (a?.solo.solo
-    ? ((m) => m && { label: m.label, value: 1 - m.covered / m.known, unit: "share" })(soloMeasure(a))
-    : r && r.merged >= SUGGEST_MIN_MERGES && { label: "Merges with no review from another person", value: r.noHuman / r.merged, unit: "share" }),
-  "review-agent-branches": ({ prPatterns: p }) => p && p.agent.count >= SUGGEST_MIN_MERGES && { label: "Agent merges with no recorded review", value: p.agent.unreviewed / p.agent.count, unit: "share" },
-  "brief-agents": ({ agents: a }) => a && a.total.merged + a.total.closed >= AGENT_MIN_FINISHED && { label: "Agent pull requests closed without merging", value: a.total.closed / (a.total.merged + a.total.closed), unit: "share" },
+    ? ((m) => m && rateMetric(m.label, m.known - m.covered, m.known))(soloMeasure(a))
+    : r && r.merged >= SUGGEST_MIN_MERGES && rateMetric("Merges with no review from another person", r.noHuman, r.merged)),
+  "review-agent-branches": ({ prPatterns: p }) => p && p.agent.count >= SUGGEST_MIN_MERGES && rateMetric("Agent merges with no recorded review", p.agent.unreviewed, p.agent.count),
+  "brief-agents": ({ agents: a }) => a && a.total.merged + a.total.closed >= AGENT_MIN_FINISHED && rateMetric("Agent pull requests closed without merging", a.total.closed, a.total.merged + a.total.closed),
   "work-agent-queue": ({ agents: a }) => a?.queue && a.queue.open > a.queue.unknown.length && { label: "Open agent pull requests that passed or failed their checks", value: a.queue.passed.length + a.queue.failing.length, unit: "count" },
   "settle-ai-threads": ({ agents: a }) => a?.threads?.n >= THREAD_MIN && { label: "AI review threads left open", value: a.threads.open / a.threads.n, unit: "share" },
   "write-agent-instructions": ({ agents: a }) => a?.setup && a.setup.rows.some((r) => r.merges >= AGENT_MIN_MERGES && Array.isArray(r.instructions)) && { label: "Repositories with agent merges and no agent instructions", value: a.setup.rows.filter((r) => r.merges >= AGENT_MIN_MERGES && r.instructions?.length === 0).length, unit: "count" },
   "auto-merge-agent-work": ({ agents: a }) => a?.wait && { label: "Median wait after an agent's last commit", value: a.wait.medianHours, unit: "hours" },
-  "route-agents": ({ agents: a }) => a?.versus && { label: `Merges named in fix titles, ${a.versus.a.name} and ${a.versus.b.name}`, value: (a.versus.a.followed + a.versus.b.followed) / (a.versus.a.n + a.versus.b.n), unit: "share" },
+  "route-agents": ({ agents: a }) => a?.versus && rateMetric(`Merges named in fix titles, ${a.versus.a.name} and ${a.versus.b.name}`, a.versus.a.followed + a.versus.b.followed, a.versus.a.n + a.versus.b.n),
   "faster-first-review": ({ review: r }) => r && r.withHumanReview >= 3 && r.medianFirstReviewHours != null && { label: "Median wait for a first review", value: r.medianFirstReviewHours, unit: "hours" },
   "answer-review-requests": ({ collab: c }) => c && c.outTimed >= SUGGEST_OUT_MIN && c.outMedianHours != null && { label: "Median time to your first review of others' work", value: c.outMedianHours, unit: "hours" },
   "spread-reviews": ({ review: r }) => r && r.withHumanReview >= 4 && r.topReviewerShare != null && { label: "Reviews by your most frequent reviewer", value: r.topReviewerShare, unit: "share" },
@@ -3239,6 +3421,22 @@ const metricText = (m, value) => (m.unit === "share" ? share(value) : m.unit ===
 // A saved number is compared with today's only when both measure the same thing. One rule can switch
 // measures as data grows, such as settle-stale-prs moving from a two-week cutoff to your own merges.
 const sameMeasure = (saved, current) => Boolean(saved && current && saved.unit === current.unit && saved.label === current.label);
+// Where the number saved when a trial started sits against the range today's sample leaves open:
+// "lower" or "higher" when today's whole range is on one side of it, "within" when the old number is
+// still inside the range, so the move could be the sample alone. Null without a range. This reads one
+// point against one range, though the old number had a range about as wide, so with nothing changed it
+// still lands outside about one time in six, and more often for a trial begun while the number ran
+// high. Outside is where to look, not a settled change, and the display says so.
+function trialVerdict(saved, metric) {
+  const r = metric?.range;
+  if (!r || !Number.isFinite(saved?.value) || !Number.isFinite(r.low) || !Number.isFinite(r.high)) return null;
+  const verdict = saved.value > r.high + RATIO_EPSILON ? "lower" : saved.value < r.low - RATIO_EPSILON ? "higher" : "within";
+  const low = metricText(metric, r.low);
+  const high = metricText(metric, r.high);
+  // Outside by less than the display rounds to, so the two numbers print alike.
+  const edge = verdict !== "within" && metricText(metric, saved.value) === (verdict === "lower" ? high : low);
+  return { verdict, low, high, edge };
+}
 function clearlyWorse(unit, then, now) {
   return Number.isFinite(then) && Number.isFinite(now) && now - then > (WORSE_FLOOR[unit] ?? 0) && now >= then * 1.25;
 }
@@ -3362,6 +3560,71 @@ function weeklyReview({ info, login, repo, week, at }) {
   };
 }
 
+// ---------- A routine week ----------
+// Whether a week's count of pull requests opened or merged is outside what your own weeks usually do.
+// Each completed UTC week is one value, so no pull request counts in two of them; the saved weekly
+// snapshots cannot be read this way, since each covers the same rolling window as its neighbours. The
+// range is the average week plus or minus 2.66 times the average change from one week to the next
+// (an individuals chart). A week is flagged when it falls outside that range, or is the eighth in a
+// row on one side of the average. With about twelve weeks only a large change shows, so "inside the
+// range" means nothing stood out, not that nothing changed.
+const ROUTINE_MIN_WEEKS = 10;   // completed weeks before a range is drawn
+const ROUTINE_MIN_MEAN = 3;     // pull requests a week, on average: rarer counts give false alarms
+const ROUTINE_RUN = 8;          // weeks in a row on one side of the average that count as a shift
+const ROUTINE_LIMIT = 2.66;     // 3 / 1.128, the constant that turns an average two-point range into three sigma
+const ROUTINE_RANGE_LIMIT = 3.268;
+
+// values: one number per week, oldest first. Returns { short } with the reason when no range can be
+// drawn, or the range, each week's flag, and any run.
+function routineRange(values) {
+  const v = values.filter((x) => Number.isFinite(x));
+  if (v.length < ROUTINE_MIN_WEEKS) return { short: `needs ${ROUTINE_MIN_WEEKS} completed weeks; ${v.length} loaded` };
+  const mean = sum(v) / v.length;
+  const moves = v.slice(1).map((x, i) => Math.abs(x - v[i]));
+  const move = sum(moves) / moves.length;
+  if (mean < ROUTINE_MIN_MEAN) return { short: `needs an average of ${ROUTINE_MIN_MEAN} a week; yours is ${formatCount(Math.round(mean * 10) / 10)}` };
+  // Whole-number counts that barely move leave too few possible values inside the range to judge by.
+  if (ROUTINE_RANGE_LIMIT * move <= 3) return { short: "the count changes too little from week to week to set a range" };
+  const upper = mean + ROUTINE_LIMIT * move;
+  const lower = Math.max(0, mean - ROUTINE_LIMIT * move);
+  const flags = v.map((x) => (x > upper ? "high" : x < lower ? "low" : ""));
+  // The longest stretch ending at each week on one side of the average; a week on the average breaks it.
+  let run = null;
+  let length = 0;
+  let side = "";
+  v.forEach((x, i) => {
+    const now = x > mean ? "high" : x < mean ? "low" : "";
+    length = now && now === side ? length + 1 : now ? 1 : 0;
+    side = now;
+    if (length >= ROUTINE_RUN) run = { side, from: i - length + 1, to: i };
+  });
+  return { mean, move, upper, lower, flags, run };
+}
+
+// The two weekly counts for one view, from the same pull requests the weekly retrospective reads.
+// `complete` says the search returned every pull request opened in its window: a capped or partial
+// search leaves weeks short by an unknown amount, so no range is drawn from it. Merges of pull
+// requests opened before the window are missing, mostly from its first week, so merges start a week later.
+function weeklyRoutine({ info, login, repo, at, days, complete }) {
+  const weeks = completedWeeks(at, days).reverse();
+  const me = String(login || "").toLowerCase();
+  if (!info || !me || !weeks.length) return null;
+  const mine = Object.values(info).filter((pr) => pr?.author?.toLowerCase() === me && (!repo || repo.toLowerCase() === String(pr.repo).toLowerCase()));
+  const tally = (key, from) => {
+    const counted = weeks.slice(from);
+    const index = new Map(counted.map((w, i) => [w, i]));
+    const values = counted.map(() => 0);
+    for (const pr of mine) {
+      if (key === "mergedAt" && !(pr.merged && Date.parse(pr.mergedAt) >= Date.parse(pr.createdAt))) continue;
+      const i = index.get(weekOf(pr[key]));
+      if (i != null) values[i] += 1;
+    }
+    const range = complete ? routineRange(values) : { short: "needs a complete search: a capped or partial one leaves weeks short" };
+    return { weeks: counted, values, ...range };
+  };
+  return { opened: tally("createdAt", 0), merged: tally("mergedAt", 1) };
+}
+
 // The weekly series for a trial: the last saved week at or before the trial started, then every week
 // since. Null unless at least two weeks are known, so a single number never reads as a trend. Long
 // series keep the start and the latest weeks.
@@ -3440,7 +3703,7 @@ function applyCardStates(suggestions, allStates, now, scope = null, snapshots = 
     if (!st || pinned) { items.push(item); continue; }
     if (st.state === "trying") {
       const then = sameMeasure(st.metric, item.metric) ? metricText(st.metric, st.metric.value) : null;
-      items.push({ ...item, trying: { ...st, then, now: item.metric ? metricText(item.metric, item.metric.value) : null } });
+      items.push({ ...item, trying: { ...st, then, now: item.metric ? metricText(item.metric, item.metric.value) : null, range: then ? trialVerdict(st.metric, item.metric) : null } });
       continue;
     }
     if (st.state === "snoozed" && Date.parse(st.until) > nowTime) { snoozed.push({ ...item, until: st.until }); continue; }
@@ -3471,6 +3734,7 @@ function applyCardStates(suggestions, allStates, now, scope = null, snapshots = 
       // The measure changed since you started, so the saved number is named but not compared.
       started: st.metric && metric && !same ? { label: st.metric.label, value: metricText(st.metric, st.metric.value) } : null,
       better: same ? metric.value < st.metric.value : null,
+      range: same ? trialVerdict(st.metric, metric) : null,
       series: scope ? null : trialSeries(id, st.at, snapshots),
       weekly: !scope && Boolean(TRIAL_SNAPSHOTS[id]),
     });
@@ -3520,6 +3784,30 @@ const PUBLIC_NEEDS = {
   "add-community-files": "Needs a token. The public view stays inside GitHub's 60 requests an hour, so it does not read community profiles.",
 };
 
+// The chance of k or more of n when the true share sits exactly on `line`.
+function atLeastChance(k, n, line) {
+  let term = (1 - line) ** n;
+  let below = 0;
+  for (let i = 0; i < k; i += 1) {
+    below += term;
+    term = (term * (n - i) * line) / ((i + 1) * (1 - line));
+  }
+  return Math.max(0, 1 - below);
+}
+// The range behind a card that fired on a share: k of n against the line it had to reach. `clear` says
+// the whole range sits at or above the line, so a few pull requests going the other way would not have
+// kept the card away. On four or five pull requests the range can clear a line that an exact count does
+// not (3 of 4 against 30%), so `clear` also needs k of n to be rarer than 1 in 40 at the line itself.
+// `reaches` says whether the range does dip below the line. Null when the share is not what fired the card.
+function evidenceOf(evidence) {
+  if (!Array.isArray(evidence)) return null;
+  const [k, n, line] = evidence;
+  const range = wilsonInterval(k, n);
+  if (!range || !(line > 0 && line < 1) || k / n < line - RATIO_EPSILON) return null;
+  const reaches = range.low < line - RATIO_EPSILON;
+  return { k, n, line, low: range.low, high: range.high, reaches, clear: !reaches && atLeastChance(k, n, line) <= 0.025 + RATIO_EPSILON };
+}
+
 function deriveSuggestions(input) {
   // Follow-up comparisons are judged by the page's chance budget when the caller passes one.
   const x = input ? { ...input, outcomes: withBudget(input.outcomes, input.chance) } : {};
@@ -3540,7 +3828,7 @@ function deriveSuggestions(input) {
     else if (result.short) checked.push({ ...base, status: "short", detail: x.scope && !accountWide ? `${result.short} Counted in ${x.scope} only.` : result.short });
     else {
       shown.set(rule.id, { ...base, title: result.title || rule.title, tone: result.tone, seen: result.seen, why: result.why || [], act: result.act || [],
-        more: result.more || [], basis: result.basis || "", targets: whereTargets(result.targets),
+        more: result.more || [], basis: result.basis || "", targets: whereTargets(result.targets), evidence: evidenceOf(result.evidence),
         confirmed: Boolean(result.confirmed), patterns: rule.patterns || [], also: [], folded: [] });
       checked.push({ ...base, title: result.title || rule.title, status: "shown" });
     }
@@ -3569,14 +3857,17 @@ function deriveSuggestions(input) {
   const items = [...shown.values()].map(({ more, patterns, ...item }) => {
     // Number the sources in the order the text cites them, then any further reading.
     const cited = [...item.why, ...item.act].flatMap((segment) => segment.slice(1));
-    const reading = [...new Set([...cited, ...more])].filter((id) => Object.hasOwn(READING, id));
+    // A card that shows a range lists the range's source; a card another one folded into does not inherit it.
+    const reading = [...new Set([...cited, ...more, ...(item.evidence ? ["brown-2001"] : [])])].filter((id) => Object.hasOwn(READING, id));
     const from = findings.filter((o) => patterns.includes(o.id)).map((o) => ({ id: o.id, title: o.title }));
     for (const f of from) if (!links[f.id]) links[f.id] = { id: item.id, title: item.title };
     return { ...item, reading, patterns: from };
   });
-  // Warnings first. Within a tone, a suggestion whose pattern passed a chance check comes first.
+  // Warnings first. Within a tone, a suggestion whose pattern passed a chance check comes first, and
+  // one whose share could still sit below its line at this sample comes after the rest.
   const rank = { warn: 0, info: 1 };
-  items.sort((a, b) => rank[a.tone] - rank[b.tone] || Number(b.confirmed) - Number(a.confirmed));
+  const early = (item) => Number(Boolean(item.evidence && !item.evidence.clear));
+  items.sort((a, b) => rank[a.tone] - rank[b.tone] || Number(b.confirmed) - Number(a.confirmed) || early(a) - early(b));
   return { items, checked, links };
 }
 
@@ -4604,6 +4895,11 @@ const api = {
   quantile,
   permutationP,
   rankCorrelation,
+  wilsonInterval,
+  medianInterval,
+  outcomeCurve,
+  curveAt,
+  mergesLater,
   prKey,
   prRefsFromEvents,
   describeEvent,
@@ -4643,10 +4939,14 @@ const api = {
   deriveSuggestions,
   applyCardStates,
   trialSeries,
+  trialVerdict,
+  evidenceOf,
   TRIAL_SNAPSHOTS,
   scopeRepos,
   completedWeeks,
   weeklyReview,
+  routineRange,
+  weeklyRoutine,
   REVIEW_EXPERIMENTS,
   REVIEW_RATINGS,
   REVIEW_LIMIT,
@@ -4662,6 +4962,8 @@ const api = {
   SNOOZE_DAYS,
   READING,
   REWORK_HOURS,
+  LIFETIME_MIN,
+  LIFETIME_MIN_WATCHED,
   durationLabel,
   clockText,
   filterEvents,
