@@ -1540,6 +1540,16 @@ function reviewEvidence(pr, me, through = Infinity) {
     openThreads: pr.aiThreads?.open ?? null,
   };
 }
+// What a pull request whose checks passed waits on, most pressing first, and the step for each. The
+// agent queue sorts by it. Mergeability is not read, so the last reason sends you to GitHub for it.
+const PASSED_STEPS = {
+  "changes-requested": "Read the requested changes",
+  "open-ai-threads": "Read the open AI threads",
+  "commit-after-review": "Check the commit after the last review",
+  "review-or-merge-check": "Check reviews and merge requirements",
+};
+const passedReason = (r) => (r.request && !r.incomplete ? "changes-requested" : r.openThreads ? "open-ai-threads"
+  : r.afterReview ? "commit-after-review" : "review-or-merge-check");
 
 function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
   const me = String(login || "").toLowerCase();
@@ -1707,8 +1717,8 @@ function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
     queue[checkGroup(pr)].push({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), days: (nowTime - start(pr)) / DAY_MS,
       draft: Boolean(pr.isDraft), review: reviewEvidence(pr, me) });
   }
-  const priority = ({ review: r }) => r.request && !r.incomplete ? 3 : r.openThreads ? 2 : r.afterReview ? 1 : 0;
-  queue.passed.sort((a, b) => priority(b) - priority(a));
+  const priority = Object.keys(PASSED_STEPS);
+  queue.passed.sort((a, b) => priority.indexOf(passedReason(a.review)) - priority.indexOf(passedReason(b.review)));
 
   // The two agents with the most settled merges, compared on follow-up fixes once each has enough.
   let versus = null;
@@ -2488,6 +2498,7 @@ const ref = (text, repo, number) => ({ text, repo, number: Number.isInteger(numb
 // specific repositories, pull requests, branches, threads, or people to start with.
 // `patterns` names the Patterns findings a rule acts on, so each can point at the other.
 // `confirmed` marks a suggestion that rests on a gap or correlation that passed its chance check.
+// `now` marks a suggestion about items open right now, which sorts ahead of patterns in past work.
 // `fold` names a rule that gives the same advice: when both apply, this one is shown inside it.
 // `evidence` is [k, n, line] for a card that fired because k of n reached the share `line`. The card
 // then shows the range that sample leaves open, and reads as an early signal while the range still
@@ -2582,7 +2593,63 @@ function autoMergeStep(agents) {
 // More than half of these pull requests are agent work.
 const mostlyAgents = (list) => list.filter((r) => r.agent).length * 2 > list.length;
 
+// What an open pull request can wait on, in the order openPrStates gives it and the card lists it.
+const STUCK_KINDS = {
+  "changes-requested": "with changes requested", "review-requested-of-you": "asking for your review", "reply-owed": "with a reply to answer",
+  "checks-failed": "with a failing check", "passed-waiting": "waiting to merge after passing checks", "draft-idle": "idle as a draft for two weeks or more",
+};
+// Open pull requests from openPrStates that have waited on you for two days or more, by what they wait on,
+// then longest first. A wait runs from the request or reply, or from the last commit for a check result,
+// whose own time is not read. One whose start is unknown is left out.
+function stuckNow(states, nowTime) {
+  const order = Object.keys(STUCK_KINDS);
+  const hours = ({ stuck: w }) => (w.kind === "draft-idle" ? w.days * 24 : validTime(w.since) ? (nowTime - Date.parse(w.since)) / 36e5 : null);
+  return (states || []).filter((s) => s.stuck).map((s) => ({ ...s, hours: hours(s) }))
+    .filter((s) => s.hours >= SUGGEST_WAITING_DAYS * 24)
+    .sort((a, b) => order.indexOf(a.stuck.kind) - order.indexOf(b.stuck.kind) || b.hours - a.hours);
+}
+const STUCK_STEPS = {
+  "changes-requested": ({ stuck: w, lastCommitAt }, ago) => {
+    const pushed = lastCommitAt ? Date.parse(lastCommitAt) > Date.parse(w.since) : null;
+    return `${w.by} requested changes ${ago} ago${pushed == null ? "" : pushed ? ", with a commit since" : ", no commit since"}: ${pushed ? `ask ${w.by} to review again` : "push the fix or reply"}`;
+  },
+  "review-requested-of-you": ({ stuck: w }, ago) => `opened by ${w.by}, waiting ${ago} for your review: review it, or reply with when you will`,
+  "reply-owed": ({ stuck: w }, ago) => `${w.by} wrote last, ${ago} ago: answer or resolve the thread`,
+  "checks-failed": ({ agent }, ago) => `a check failed on the last commit, made ${ago} ago: ${agent ? "send it back to the agent" : "fix it"} or close it`,
+  "passed-waiting": ({ stuck: w }, ago) => `checks passed on the last commit, made ${ago} ago: ${lowerFirst(PASSED_STEPS[w.reason])}`,
+  "draft-idle": ({ stuck: w }) => `a draft with no commit for ${plural(Math.floor(w.days), "day")}: mark it ready for review, or close it with a one-line reason`,
+};
+
 const SUGGESTION_RULES = [
+  {
+    id: "unstick-open-prs", area: "Pull requests", source: "Pull requests, review requests, and conversations",
+    title: "Move the pull requests that wait on you",
+    check: ({ openPrs, prInfo, waiting }, { nowTime }) => {
+      if (!openPrs) return { unavailable: "The search for pull requests you opened, review requests, and conversations did not load." };
+      const unread = [!prInfo && "pull requests you opened", !waiting?.reviews && "review requests", !waiting?.replies && "conversations"].filter(Boolean);
+      const missing = unread.length > 1 ? `${unread.slice(0, -1).join(", ")} and ${unread.at(-1)}` : unread[0];
+      const unchecked = openPrs.filter((s) => s.own && !s.draft && !s.stuck && s.checks == null).length;
+      const stuck = stuckNow(openPrs, nowTime);
+      if (stuck.length < SUGGEST_PENDING_MIN) {
+        const gaps = [missing && `${missing} did not load`, unchecked && `check results could not be read on ${plural(unchecked, "open pull request")} of yours`].filter(Boolean);
+        return gaps.length ? { unavailable: `What waits on you is not fully known: ${gaps.join(", and ")}.` } : null;
+      }
+      const counts = Object.entries(STUCK_KINDS).map(([kind, label]) => [stuck.filter((s) => s.stuck.kind === kind).length, label])
+        .filter(([n]) => n).map(([n, label]) => `${n} ${label}`);
+      const checked = stuck.some((s) => s.stuck.kind === "checks-failed" || s.stuck.kind === "passed-waiting");
+      return {
+        tone: "info", now: true,
+        basis: `${plural(openPrs.length, "open pull request")} you opened, were asked to review, or have a reply waiting on`,
+        targets: stuck.slice(0, SUGGEST_TARGETS).map((s) => ref(`${prLabel(s)}${s.draft ? " (draft)" : ""}${s.agent ? ` (${s.agent})` : ""}: ${STUCK_STEPS[s.stuck.kind](s, durationLabel(s.hours))}`, s.repo, s.number)),
+        seen: `${plural(stuck.length, "open pull request")} ${stuck.length === 1 ? "has" : "have"} waited on you for ${SUGGEST_WAITING_DAYS} days or more: ${counts.join(", ")}.`
+          + `${checked ? " A check result is timed from the last commit, and neither the check's name nor mergeability is read." : ""}`
+          + `${missing ? ` Not listed: anything in ${missing}, which did not load.` : ""}`
+          + `${unchecked ? ` Check results could not be read on ${plural(unchecked, "other open pull request")} of yours.` : ""}`
+          + `${waiting?.unsure ? ` ${plural(waiting.unsure, "open pull request")} of yours ${waiting.unsure === 1 ? "has" : "have"} an incomplete review history, so the latest verdict is unknown.` : ""}`,
+        act: [["Start at the top of Where: each line names what that pull request waits on and the next step. Close any you no longer mean to finish with a one-line reason, so nobody keeps waiting on it."]],
+      };
+    },
+  },
   {
     id: "trace-follow-up-fixes", area: "Quality", source: "Pull requests you opened", patterns: ["fixes-follow-merges", "agent-leak-fixes"],
     title: "Find what your follow-up fixes have in common",
@@ -2797,18 +2864,26 @@ const SUGGESTION_RULES = [
           v.openThreads && plural(v.openThreads, "open AI thread"), v.afterReview && "commit after review"].filter(Boolean);
         return ref(`${prLabel(r)} (${r.agent}): ${notes.join(", ")}, open ${plural(Math.floor(r.days), "day")}`, r.repo, r.number);
       };
+      // The passed ones are already sorted by what they wait on, so the first one's step leads.
+      const first = q.passed[0];
+      const reason = first && passedReason(first.review);
+      const count = (k) => q.passed.filter((r) => passedReason(r.review) === k).length;
+      const waits = [["changes-requested", "changes requested"], ["open-ai-threads", "open AI threads"], ["commit-after-review", "a commit after the last review"]]
+        .filter(([k]) => count(k)).map(([k, what]) => `${count(k)} ${count(k) === 1 ? "has" : "have"} ${what}`);
+      const incomplete = q.passed.filter((r) => r.review.incomplete).length;
       return {
-        tone: "info",
+        tone: "info", now: true,
         title: q.passed.length ? undefined : "Send failing agent pull requests back with the failing check",
         basis: `${plural(q.open, "open agent pull request")} you opened`,
         targets: [...q.passed.map((r) => row(r, "checks passed")), ...q.failing.map((r) => row(r, "failing check"))].slice(0, SUGGEST_TARGETS),
-        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed. Review status and mergeability need a separate check on GitHub.`,
+        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed.${waits.length ? ` Of those that passed, ${waits.join(", ")}.` : ""}${incomplete ? ` ${incomplete} ${incomplete === 1 ? "has" : "have"} an incomplete review history, so requested changes there are unknown.` : ""} Mergeability is not read, so it needs a check on GitHub.`,
         why: [
           ["DORA's guidance for teams says that spreading people across several tasks makes tasks take longer to finish, and that its research shows limits on work in process help improve software delivery performance.", "dora-wip"],
           ...(q.passed.length ? [["Auto-merge merges a pull request automatically after all required reviews and status checks pass. It must be enabled for the repository first, and on GitHub Free it is available in public repositories.", "gh-auto-merge"]] : []),
         ],
         act: [
-          ...(q.passed.length ? [["Read requested changes and open review threads first. Compare any newer commits with the reviewed diff, then check the merge requirements on GitHub."]] : []),
+          ...(first ? [[`${PASSED_STEPS[reason]} on ${prLabel(first)} first, then the others in the order listed. ${reason === "review-or-merge-check"
+            ? "Passing checks alone cannot establish mergeability." : "Before merging any of them, check reviews and merge requirements on GitHub: passing checks alone cannot establish mergeability."}`]] : []),
           ...(q.failing.length ? [["Give each failing one back to its agent with the name of the failing check, or close it and rerun the task from the current default branch."]] : []),
         ],
       };
@@ -2952,7 +3027,7 @@ const SUGGESTION_RULES = [
       const people = slow ? history.people.filter((p) => p.outTimed >= 2 && p.outMedianHours >= SUGGEST_REVIEW_WAIT_HOURS)
         .sort((a, b) => b.outMedianHours - a.outMedianHours).map((p) => `${p.login}: median ${durationLabel(p.outMedianHours)} across ${p.outTimed}`) : [];
       return {
-        tone: "info",
+        tone: "info", now: asked,
         source: asked ? (slow ? "Pull requests you reviewed, and review requests" : "Review requests") : undefined,
         basis: basis.join(", and "),
         targets: [...pending.map((r) => ref(`${prLabel(r)}: asked ${durationLabel(r.hours)} ago, by ${r.author}`, r.repo, r.number)), ...people].slice(0, SUGGEST_TARGETS),
@@ -3017,17 +3092,27 @@ const SUGGESTION_RULES = [
     // Mostly open agent pull requests: the agent queue card already lists them by what each waits on.
     fold: ({ outcomes }) => (outcomes?.baseline && mostlyAgents(outcomes.overdue) ? "work-agent-queue" : null),
     title: "Settle pull requests that have been open for weeks",
-    check: ({ prInfo, outcomes, chance }, { me, nowTime }) => {
+    check: ({ prInfo, outcomes, chance, openPrs }, { me, nowTime }) => {
       if (!prInfo) return { unavailable: "The search for pull requests you opened did not load." };
-      const act = [
-        ["Decide each one: merge it, close it with a one-line reason, or convert it to a draft so it stops reading as ready.", "gh-draft"],
-        ["Where outside contributors open pull requests, actions/stale can label inactive ones and close them later.", "actions-stale"],
-      ];
+      const asked = new Map((openPrs || []).filter((s) => s.stuck?.kind === "changes-requested").map((s) => [prKey(s.repo, s.number), s.stuck]));
+      const askedOf = (r) => asked.get(prKey(r.repo, r.number));
+      // A draft already reads as unfinished, so it is never told to become one.
+      const act = (list) => {
+        const drafts = list.filter((r) => r.draft).length;
+        const changes = list.filter(askedOf).length;
+        return [
+          ...(changes ? [[`${changes === 1 ? "One of these has" : `${changes} of these have`} changes requested as the latest review: push the fix or answer the reviewer before deciding ${changes === 1 ? "it" : "them"}.`]] : []),
+          ...(drafts < list.length ? [[`Decide each ${drafts ? "ready one" : "one"}: merge it, close it with a one-line reason, or convert it to a draft so it stops reading as ready.`, "gh-draft"]] : []),
+          ...(drafts ? [["Decide each draft: mark it ready for review once it is, or close it with a one-line reason.", "gh-draft"]] : []),
+          ["Where outside contributors open pull requests, actions/stale can label inactive ones and close them later.", "actions-stale"],
+        ];
+      };
       // Where enough of your own pull requests were watched past this one's age, say what became of them.
       // Where too few finished after that age, say so, so a missing share does not read as a better outlook.
       const laterNote = (r) => (r.later ? `; of yours open this long, ${laterShares(r.later)} (${r.later.ended} finished in between)`
         : outcomes?.lifetime ? "; too few of yours lasted this long and finished to compare" : "");
-      const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}${laterNote(r)}`, r.repo, r.number);
+      const changesNote = (c) => (c ? `, changes requested by ${c.by} ${durationLabel((nowTime - Date.parse(c.since)) / 36e5)} ago` : "");
+      const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}${changesNote(askedOf(r))}${laterNote(r)}`, r.repo, r.number);
       // Mostly agent work: rerunning the task is often cheaper than reviving a stale branch.
       const agentAct = (list) => (mostlyAgents(list)
         ? [["Most of these are agent pull requests. Close any you would not merge as they are and rerun the task from the current default branch with a sharper brief, instead of rebasing an old attempt."]] : []);
@@ -3048,7 +3133,7 @@ const SUGGESTION_RULES = [
         const odds = l && l.slow.n >= REWORK_MIN_GROUP
           ? ` Of ${plural(l.slow.n, "finished pull request")} that were still open after ${durationLabel(l.afterHours)}, ${l.slow.merged} merged, against ${l.quick.merged} of ${l.quick.n} that finished sooner.${chanceNote(l.p, "Random regroupings of the same pull requests", "a gap this large", passes(chance, "late", l.p))}` : "";
         return {
-          tone: "warn", confirmed: Boolean(l && passes(chance, "late", l.p)),
+          tone: "warn", now: true, confirmed: Boolean(l && passes(chance, "late", l.p)),
           title: "Settle pull requests that have outlived your usual merge time",
           basis: `${plural(b.n, "merged pull request")} you opened and ${plural(outcomes.flow.openNow.length, "open one")}`,
           targets: listed.slice(0, SUGGEST_TARGETS).map(target),
@@ -3059,7 +3144,7 @@ const SUGGESTION_RULES = [
           ],
           // The source for the merged and closed-unmerged shares; "merged later" is worked out from them here.
           more: laterText(outcomes.lifetime, outcomes.overdueAfterHours) || listed.slice(0, SUGGEST_TARGETS).some((r) => r.later) ? ["austin-2016"] : [],
-          act: [...act, ...unlikelyAct, ...agentAct(over)],
+          act: [...act(over), ...unlikelyAct, ...agentAct(over)],
         };
       }
       const stale = ownOpenPrs(prInfo, me, nowTime).filter((r) => r.days >= SUGGEST_STALE_DAYS)
@@ -3067,10 +3152,10 @@ const SUGGESTION_RULES = [
       if (!stale.length || (stale.length < 2 && stale[0].days < 30)) return null;
       const o = stale[0];
       return {
-        tone: "warn",
+        tone: "warn", now: true,
         targets: stale.slice(0, SUGGEST_TARGETS).map(target),
         seen: `${plural(stale.length, "pull request")} you opened ${stale.length === 1 ? "has" : "have"} been open more than two weeks. Oldest: ${o.repo} #${o.number}${o.draft ? " (draft)" : ""}, ${plural(Math.floor(o.days), "day")}.`,
-        act: [...act, ...agentAct(stale)],
+        act: [...act(stale), ...agentAct(stale)],
       };
     },
   },
@@ -3141,7 +3226,7 @@ const SUGGESTION_RULES = [
       if (waiting.length < 2) return null;
       const o = waiting[0];
       return {
-        tone: "info",
+        tone: "info", now: true,
         targets: waiting.slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.c.thread.repo} #${r.c.thread.number}: ${r.c.author}, ${plural(Math.floor(r.days), "day")} ago`, r.c.thread.repo, r.c.thread.number)),
         seen: `${waiting.length} open issues or pull requests you opened end with a reply from someone else, ${SUGGEST_WAITING_DAYS} or more days old. Oldest: ${o.c.thread.repo} #${o.c.thread.number}, from ${o.c.author}, ${plural(Math.floor(o.days), "day")} ago.`,
         act: [["Reply, resolve, or close each thread. If one no longer needs you, close it with a note so nobody keeps waiting."]],
@@ -3262,7 +3347,7 @@ const SUGGESTION_RULES = [
       const kinds = Object.entries(DIRECT_REASONS).map(([reason, label]) => [label, waiting.filter((n) => n.reason === reason).length])
         .filter(([, n]) => n).map(([label, n]) => `${n} ${label}`);
       return {
-        tone: "warn",
+        tone: "warn", now: true,
         basis: `${plural(notes.unread, "unread notification")}${notesNote ? " on the first page" : ""}`,
         targets: waiting.slice(0, SUGGEST_TARGETS).map((n) => ref(`${n.number ? `${n.repo} #${n.number}` : n.repo} · ${n.title}: ${DIRECT_REASONS[n.reason]}, unread ${durationLabel((nowTime - Date.parse(n.at)) / 36e5)}`, n.repo, n.number)),
         seen: `${plural(waiting.length, "unread notification")} that name you have waited more than ${SUGGEST_WAITING_DAYS} days: ${kinds.join(", ")}.`,
@@ -3305,7 +3390,7 @@ const SUGGESTION_RULES = [
       const ages = hit.map((r) => r.alerts.oldestDays).filter((d) => d != null);
       const age = !capped && ages.length ? ` The oldest has been open ${durationLabel(Math.max(...ages) * 24)}.` : "";
       return {
-        tone: "warn",
+        tone: "warn", now: true,
         basis: `open alerts in ${plural(health.alertsRead, "repository", "repositories")}`,
         targets: hit.slice(0, SUGGEST_TARGETS).map((r) => ref(`${r.repo}: ${r.alerts.critical} critical, ${r.alerts.high} high${r.alerts.more ? ", and more past the first 100" : ""}`, r.repo)),
         seen: `${capped ? "At least " : ""}${plural(serious, "open critical or high alert")} in ${plural(hit.length, "repository", "repositories")}${critical ? `, ${critical} of them critical` : ""}.${age}`,
@@ -3354,7 +3439,7 @@ const SUGGESTION_RULES = [
       // fine-grained one cannot read.
       if (token.paired) {
         return {
-          tone: "warn",
+          tone: "warn", now: true,
           title: "Narrow the classic token",
           seen: `The classic token saved beside your fine-grained token has ${scopes}. Activity Desk only reads.${token.classicChecks > 0 ? ` In this refresh it also read the check result on ${plural(token.classicChecks, "pull request")} of yours where the fine-grained token returned none, so a token with only the notifications scope would leave those unread.` : ""}`,
           why: [["GitHub recommends fine-grained tokens over classic ones whenever possible.", "gh-pat"]],
@@ -3362,7 +3447,7 @@ const SUGGESTION_RULES = [
         };
       }
       return {
-        tone: "warn",
+        tone: "warn", now: true,
         seen: `This classic token has ${scopes}. Activity Desk only reads.`,
         why: [["GitHub recommends fine-grained tokens over classic ones whenever possible.", "gh-pat"]],
         act: [["Create a fine-grained token with only the read permissions in Quick start and sign in with it. Keep a classic token with just the notifications scope beside it if you want the unread inbox, and revoke this one."]],
@@ -3381,6 +3466,9 @@ const SUGGESTION_RULES = [
 // 95% range the sample leaves open, where the number is a share of separate pull requests or a median.
 const rateMetric = (label, k, n) => ({ label, value: k / n, unit: "share", range: wilsonInterval(k, n) });
 const SUGGESTION_METRICS = {
+  // Counted only when every source of a wait loaded, so a source that failed never reads as fewer waits.
+  "unstick-open-prs": ({ openPrs, prInfo, waiting, now }) => openPrs && prInfo && waiting?.reviews && waiting?.replies
+    && { label: `Open pull requests waiting on you for ${SUGGEST_WAITING_DAYS} days or more`, value: stuckNow(openPrs, now == null ? Date.now() : new Date(now).getTime()).length, unit: "count" },
   "trace-follow-up-fixes": ({ outcomes: o }) => o && o.rework.settled >= REWORK_MIN_SETTLED && rateMetric("Merges named in fix titles", o.rework.followed, o.rework.settled),
   "limit-open-work": ({ outcomes: o }) => o?.baseline && { label: "Median time to merge", value: o.baseline.medianHours, unit: "hours", range: o.baseline.medianRange },
   "merge-finished-work": ({ outcomes: o }) => o?.split && o.split.waitingShare != null && { label: "Open hours after the last commit", value: o.split.waitingShare, unit: "share" },
@@ -3766,6 +3854,7 @@ function whereTargets(list = []) {
 // enough data" or as a source that failed.
 const SEARCH_LACKS = (what) => `Needs a token. GitHub's public search lists pull requests without ${what}.`;
 const PUBLIC_NEEDS = {
+  "unstick-open-prs": "Needs a token. Review verdicts, review requests, conversations and check results are not public, so what waits on you cannot be read.",
   "review-before-merge": SEARCH_LACKS("reviews"), "review-agent-branches": SEARCH_LACKS("branch names and reviews"),
   // The public Events feed names the branch of the pull requests it mentions, which is enough for this one.
   "brief-agents": (x) => (x.agents?.branchKnown ? null : `${SEARCH_LACKS("branch names, so agent work cannot be told apart")} The public Events feed named none of their branches either.`),
@@ -3811,6 +3900,7 @@ function evidenceOf(evidence) {
 function deriveSuggestions(input) {
   // Follow-up comparisons are judged by the page's chance budget when the caller passes one.
   const x = input ? { ...input, outcomes: withBudget(input.outcomes, input.chance) } : {};
+  x.openPrs = openPrStates({ prInfo: x.prInfo, waiting: x.waiting, agents: x.agents, login: x.login, now: x.now, scope: x.scope });
   const me = String(x.login || "").toLowerCase();
   const nowTime = x.now == null ? Date.now() : new Date(x.now).getTime();
   const shown = new Map();
@@ -3829,7 +3919,7 @@ function deriveSuggestions(input) {
     else {
       shown.set(rule.id, { ...base, title: result.title || rule.title, tone: result.tone, seen: result.seen, why: result.why || [], act: result.act || [],
         more: result.more || [], basis: result.basis || "", targets: whereTargets(result.targets), evidence: evidenceOf(result.evidence),
-        confirmed: Boolean(result.confirmed), patterns: rule.patterns || [], also: [], folded: [] });
+        confirmed: Boolean(result.confirmed), now: Boolean(result.now), patterns: rule.patterns || [], also: [], folded: [] });
       checked.push({ ...base, title: result.title || rule.title, status: "shown" });
     }
   }
@@ -3863,11 +3953,12 @@ function deriveSuggestions(input) {
     for (const f of from) if (!links[f.id]) links[f.id] = { id: item.id, title: item.title };
     return { ...item, reading, patterns: from };
   });
-  // Warnings first. Within a tone, a suggestion whose pattern passed a chance check comes first, and
-  // one whose share could still sit below its line at this sample comes after the rest.
+  // Items open right now first, then patterns in past work. Within each, warnings first; within a tone, a
+  // suggestion whose pattern passed a chance check comes first, and one whose share could still sit below
+  // its line at this sample comes after the rest.
   const rank = { warn: 0, info: 1 };
   const early = (item) => Number(Boolean(item.evidence && !item.evidence.clear));
-  items.sort((a, b) => rank[a.tone] - rank[b.tone] || Number(b.confirmed) - Number(a.confirmed) || early(a) - early(b));
+  items.sort((a, b) => Number(b.now) - Number(a.now) || rank[a.tone] - rank[b.tone] || Number(b.confirmed) - Number(a.confirmed) || early(a) - early(b));
   return { items, checked, links };
 }
 
@@ -3936,6 +4027,61 @@ function summarizeWaiting({ requests, conversations, prInfo, login, now } = {}) 
   const reviews = requests ? requests.items : null;
   const count = (reviews?.length || 0) + (replies?.length || 0) + changes.length;
   return { reviews, replies, changes, unsure, count };
+}
+
+// What each open pull request waits on, read once from what is already loaded: your own open pull requests,
+// and other people's that ask for your review or end with a reply to you. The first that applies wins:
+// requested changes, a review asked of you, a reply owed, a failing check, a draft with no commit for two
+// weeks, then passing checks not merged with the agent queue's reason. `stuck` is null when nothing it
+// waits on is visible, which is not the same as nothing: an unread check result stays null in `checks`.
+// A failing check's name is not read. `guard` is null where the repository's setup was not read. Null when
+// neither your pull requests nor the waiting lists loaded.
+function openPrStates({ prInfo, waiting, agents, login, now, scope } = {}) {
+  if (!prInfo && !waiting) return null;
+  const me = String(login || "").toLowerCase();
+  const nowTime = now == null ? Date.now() : new Date(now).getTime();
+  const inScope = (w) => Boolean(w?.repo) && (!scope || w.repo === scope);
+  const byKey = (list) => new Map((list || []).filter(inScope).map((w) => [prKey(w.repo, w.number), w]));
+  const pulls = byKey(Object.values(prInfo || {}));
+  const changes = byKey(waiting?.changes);
+  const reviews = byKey(waiting?.reviews);
+  const replies = byKey(waiting?.replies?.filter((r) => r.isPr));
+  const guards = new Map((agents?.setup?.rows || []).filter((r) => r.read)
+    .map((r) => [r.repo, { repo: r.repo, requiredCheck: r.requiredCheck, autoMergeAllowed: r.autoMerge }]));
+  const lastCommit = (pr) => (validTime(pr?.lastCommitAt) ? pr.lastCommitAt : null);
+  const stuckOf = (key, pr, own) => {
+    const c = changes.get(key);
+    if (c) return { kind: "changes-requested", by: c.author, since: c.at };
+    const q = reviews.get(key);
+    if (q) return { kind: "review-requested-of-you", by: q.author, since: q.at };
+    const r = replies.get(key);
+    if (r) return { kind: "reply-owed", by: r.author, since: r.at };
+    if (!own || !pr) return null;
+    if (pr.checks === "failed") return { kind: "checks-failed", check: null, since: lastCommit(pr) };
+    if (pr.isDraft) {
+      const idle = lastCommit(pr) ? ageDays(nowTime, pr.lastCommitAt) : null;
+      return idle != null && idle >= SUGGEST_STALE_DAYS ? { kind: "draft-idle", days: idle } : null;
+    }
+    if (pr.checks === "passed") return { kind: "passed-waiting", reason: passedReason(reviewEvidence(pr, me)), since: lastCommit(pr) };
+    return null;
+  };
+  const rows = [];
+  const add = (key, repo, number, pr, own, draft) => rows.push({
+    repo, number, own, draft, days: validTime(pr?.createdAt) ? ageDays(nowTime, pr.createdAt) : null, agent: pr ? agentOfPull(pr) || null : null,
+    checks: typeof pr?.checks === "string" ? pr.checks : null, lastCommitAt: lastCommit(pr), stuck: stuckOf(key, pr, own), guard: guards.get(repo) || null,
+  });
+  for (const [key, pr] of pulls) {
+    if (!pr.title || pr.state !== "OPEN" || !me || String(pr.author || "").toLowerCase() !== me || !(ageDays(nowTime, pr.createdAt) >= 0)) continue;
+    add(key, pr.repo, pr.number, pr, true, Boolean(pr.isDraft));
+  }
+  const listed = new Set(rows.map((s) => prKey(s.repo, s.number)));
+  for (const [key, w] of [...reviews, ...replies]) {
+    if (listed.has(key)) continue;
+    listed.add(key);
+    const pr = pulls.get(key) || null;
+    add(key, w.repo, w.number, pr, Boolean(w.yours), pr ? Boolean(pr.isDraft) : typeof w.draft === "boolean" ? w.draft : null);
+  }
+  return rows;
 }
 
 // Reasons a notification names you rather than a repository you watch. Review requests are left out:
@@ -4911,6 +5057,9 @@ const api = {
   summarizeRepoHealth,
   summarizeReviewRequests,
   summarizeWaiting,
+  openPrStates,
+  passedReason,
+  PASSED_STEPS,
   REQUEST_LATE_HOURS,
   summarizeRhythm,
   summarizeSessions,

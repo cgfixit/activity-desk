@@ -1126,7 +1126,7 @@ function computed() {
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
     prPatterns: prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? state.prInfo : null,
     trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
-    collab: state.reviewed ? collab : null, requests, outcomes, agents, observations, chance, publicView: state.public,
+    collab: state.reviewed ? collab : null, requests, waiting, outcomes, agents, observations, chance, publicView: state.public,
   }), state.public ? {} : state.cards, state.refreshedAt, null, snapshots);
   const scoped = scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, trajectory, notes, footprint, health, token, requests });
   return { years, ev, pr, notes, health, year: state.contributions, rhythm, sessions, prPatterns, trajectory, follow, review, collab, outcomes, agents, observations, footprint, suggestions, chance, snapshots, scoped, requests, waiting };
@@ -1154,14 +1154,16 @@ function scopedSuggestions({ ev, eventsLoaded, sessions, follow, prsLoaded, traj
   const agents = a ? memo("scoped:agents", [prInfo, login, now, outcomes, setup], () => I.summarizeAgentOps(prInfo, login, now, outcomes, setup)) : null;
   // The trajectory belongs to the whole account, so the repository's budget leaves it out.
   const chance = memo("scoped:chance", [prPatterns, outcomes, agents], () => I.chanceBudget({ prs: prPatterns, outcomes, agents }));
+  const inRepo = requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) };
+  const threads = state.conversations && { ...state.conversations, items: state.conversations.items.filter((c) => c.thread.repo === repo) };
+  const waiting = I.summarizeWaiting({ requests: inRepo, conversations: threads, prInfo: a ? prInfo : null, login, now });
   const result = I.deriveSuggestions({
     login, now, scope: repo,
     ev: eventsLoaded ? ev : null, sessions: eventsLoaded ? sessions : null,
     follow: eventsLoaded && prsLoaded && !state.public ? follow : null,
     prPatterns: a || prsLoaded ? prPatterns : null, review: a ? review : null, prInfo: a ? prInfo : null,
     trajectory, notes, notesNote: state.errors.notifications || "", footprint, health, conversations: state.conversations, token,
-    collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public,
-    requests: requests && { ...requests, items: requests.items.filter((r) => r.repo === repo) },
+    collab: state.reviewed ? collab : null, outcomes, agents, observations: [], chance, publicView: state.public, requests: inRepo, waiting,
   });
   const cardScope = direct ? `${repo.toLowerCase()}@direct` : repo;
   return { ...I.applyCardStates(result, state.public ? {} : state.cards, now, cardScope), chance, repo, direct };
@@ -1814,12 +1816,7 @@ function agentCard(a, chance) {
       .filter(([list]) => list.length).map(([list, one, many]) => `<strong>${fmt(list.length)}</strong> ${list.length === 1 ? one : many}`);
     notes.push(`Open agent pull requests, ${fmt(q.open)}: ${parts.join(", ")}.`);
     const first = q.passed[0];
-    if (first) {
-      const r = first.review;
-      const reason = !r.incomplete && r.request ? "Read the requested changes" : r.openThreads ? "Read the open AI threads"
-        : r.afterReview ? "Check the commit after the last review" : "Check reviews and merge requirements";
-      notes.push(`${reason} on ${openLink(first.repo, first.number)}. Passing checks alone cannot establish mergeability.`);
-    }
+    if (first) notes.push(`${I.PASSED_STEPS[I.passedReason(first.review)]} on ${openLink(first.repo, first.number)}. Passing checks alone cannot establish mergeability.`);
   }
   if (ck.known) notes.push(`Checks on the last commit of your merges: ${fmt(ck.passed)} of ${fmt(ck.known)} passed, ${fmt(ck.none)} had none${ck.failed ? `, ${fmt(ck.failed)} ${ck.failed === 1 ? "shows" : "show"} a failure` : ""}${ck.pending ? `, ${fmt(ck.pending)} had not finished` : ""}${ck.unread ? `; ${fmt(ck.unread)} could not be read` : ""}.`);
   else if (ck.unread && !state.public) notes.push(`No check result could be read on your ${fmt(ck.unread)} merges${ck.unreadRepos.length ? ` (${esc(ck.unreadRepos.slice(0, 2).map(([repo]) => repo).join(", "))})` : ""}: either no check runs on pull requests there, or the token cannot read them. GitHub serves check results in a private repository to a classic token with the repo scope, which Activity Desk does not ask for.`);

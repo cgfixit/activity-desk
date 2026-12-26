@@ -177,7 +177,10 @@ test("passing checks do not outrank requested changes, open threads or newer wor
   assert.equal(queue.targets[0].number, 3);
   assert.match(queue.targets[0].text, /changes requested.*2 open AI threads/);
   assert.match(queue.targets[1].text, /commit after review/);
-  assert.match(queue.act[0][0], /requested changes/);
+  // The step follows the queue's own first reason, as Overview does, and an incomplete history stays unknown.
+  assert.match(queue.act[0][0], /^Read the requested changes on me\/app #3 first, then the others in the order listed\. Before merging any of them, check reviews and merge requirements/);
+  assert.match(queue.seen, /Of those that passed, 1 has changes requested, 1 has a commit after the last review\. 1 has an incomplete review history, so requested changes there are unknown\./);
+  assert.equal(queue.now, true);
   assert.doesNotMatch(queue.title + queue.seen, /ready|wait on you/);
   assert.equal(agents.queue.passed.find((r) => r.number === 4).review.incomplete, true);
   assert.equal(insights.summarizeWaiting({ prInfo: info, login: "me", now: NOW }).changes[0].number, 3);
