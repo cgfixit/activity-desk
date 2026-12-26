@@ -106,7 +106,7 @@ test("the public Events feed names branches that the public search leaves out", 
   assert.equal(insights.applyEventBranches(null, null), 0);
 });
 
-test("solo operator with no checks: the card asks for a required check, not for a colleague", () => {
+test("solo operator with no checks verifies unread settings before changing them", () => {
   const { agents, observations, checked, card } = read(account([
     ...rows(8, (i) => [`claude/t${i}`, "MERGED", { checks: "none" }]),
     ...rows(4, (i) => [`feature-${i}`, "MERGED", { checks: "none" }]),
@@ -116,7 +116,9 @@ test("solo operator with no checks: the card asks for a required check, not for 
   assert.deepEqual([agents.gate.known, agents.gate.covered], [12, 0]);
   assert.deepEqual(agents.checks.gaps, [["me/app", 12]]);
   const gate = card("review-before-merge");
-  assert.equal(gate.title, "Put a required check in front of every merge");
+  assert.equal(gate.title, "Verify the check requirements before merging");
+  assert.match(gate.act[0][0], /Required checks were not read for me\/app/);
+  assert.doesNotMatch(JSON.stringify(gate.act), /add a ruleset/);
   assert.equal(gate.metric.label, "Merges with no passing check and no AI review");
   assert.equal(gate.metric.value, 1);
   assert.doesNotMatch(JSON.stringify(gate.act), /colleague|another person|second reviewer/i);
@@ -137,7 +139,7 @@ test("solo operator: passing checks leave AI review as the gap, and both togethe
   assert.ok(checksOnly.observations.some((o) => o.title === "Nearly every merge now shows passing checks"));
 
   const mixed = read(account(rows(10, (i) => [`claude/t${i}`, "MERGED", { checks: i < 6 ? "passed" : "none" }])));
-  assert.equal(mixed.card("review-before-merge").title, "Put a required check in front of every merge");
+  assert.equal(mixed.card("review-before-merge").title, "Verify the check requirements before merging");
   assert.equal(mixed.card("review-before-merge").metric.value, 0.4);
 
   const ai = [{ login: "copilot-pull-request-reviewer", at: at(0), state: "commented", bot: true }];
@@ -155,7 +157,7 @@ test("check results that could not be read are never counted as missing checks",
   assert.deepEqual(agents.checks.unreadRepos, [["me/app", 8]]);
   assert.equal(observations.some((o) => o.id === "merges-without-checks"), false);
   const gate = card("review-before-merge");
-  assert.equal(gate.title, "Put an AI review and a required check in front of every merge");
+  assert.equal(gate.title, "Check merge requirements and add an AI review");
   assert.equal(gate.metric.label, "Merges with no AI review", "falls back to what it can read");
   assert.match(gate.seen, /No check result could be read in me\/app/);
   assert.doesNotMatch(gate.seen, /had no check/);
@@ -380,6 +382,37 @@ test("repository setup facts say where a required check comes from, and keep wha
   assert.equal(insights.setupFacts(null), null);
 });
 
+test("repository setup keeps positive rules and leaves absences unknown on capped or incomplete pages", () => {
+  const facts = (nodes, protection = null, denied) => insights.setupFacts(setupNode({
+    defaultBranchRef: { rules: { nodes }, refUpdateRule: protection },
+  }), denied);
+  const page = rows(50, () => ({ type: "DELETION" }));
+  assert.equal(facts(page.slice(1)).requiredCheck, "none");
+  assert.equal(facts(page).requiredCheck, null);
+  assert.equal(facts(page).copilotReview, null);
+  assert.equal(facts([null]).requiredCheck, null);
+  assert.equal(facts([], {}).requiredCheck, null);
+  assert.equal(facts([], { requiredStatusCheckContexts: ["test"] }, ["defaultBranchRef.refUpdateRule"]).requiredCheck, null);
+  page[49] = { type: "REQUIRED_WORKFLOW_STATUS_CHECKS" };
+  assert.equal(facts(page).requiredCheck, "ruleset");
+  page[48] = { type: "COPILOT_CODE_REVIEW" };
+  assert.equal(facts(page).copilotReview, true);
+});
+
+test("a ruleset already requiring a check prompts verification even if results are unread", () => {
+  for (const checks of ["none", null]) {
+    const info = account(rows(8, (i) => [`codex/work${i}`, "MERGED", { checks }]));
+    const outcomes = insights.summarizeOutcomes(info, "me", NOW);
+    const rule = { defaultBranchRef: { refUpdateRule: null, rules: { nodes: [{ type: "REQUIRED_STATUS_CHECKS" }] } } };
+    const agents = insights.summarizeAgentOps(info, "me", NOW, outcomes, { "me/app": insights.setupFacts(setupNode(rule)) });
+    const gate = read(info, { agents }).card("review-before-merge");
+    assert.match(gate.act[0][0], /me\/app.*ruleset already requires a check/);
+    assert.doesNotMatch(JSON.stringify(gate.act), /add a ruleset|bypass/);
+    assert.ok(!gate.reading.includes("gh-protected-branches"));
+    if (checks) assert.ok(insights.deriveObservations({ agents }).some((o) => o.id === "agent-setup" && /merge requirements/.test(o.title)));
+  }
+});
+
 test("setup beside outcomes: current checks versus required checks, the missing instructions file, and auto-merge to allow", () => {
   // Twelve agent merges: six in me/app (three without a passing check), six in me/api with no check at all.
   const info = {};
@@ -414,11 +447,12 @@ test("setup beside outcomes: current checks versus required checks, the missing 
   assert.deepEqual(files.targets.map((t) => t.text), ["me/api: 6 agent merges, no agent instructions at the root"]);
   assert.deepEqual(files.reading, ["claude-code-practices", "gh-agent-instructions"]);
   assert.equal(files.metric.value, 1);
-  assert.match(card("auto-merge-agent-work").act[0][0], /^Auto-merge is not allowed in me\/api: select Allow auto-merge/);
-  // Without the setup read, the cards fall back to their earlier advice and the new card says why it is quiet.
+  assert.match(gate.act[1][0], /^In me\/api, no check is required.*add a ruleset/);
+  assert.match(card("auto-merge-agent-work").act[0][0], /^Auto-merge is not allowed in me\/api.*already allowed in me\/app/);
+  // An unread value cannot justify enabling a setting.
   const bare = read(info);
   assert.equal(bare.checked("write-agent-instructions").status, "unavailable");
-  assert.match(bare.card("auto-merge-agent-work").act[0][0], /^Enable auto-merge in these repositories/);
+  assert.match(bare.card("auto-merge-agent-work").act[0][0], /^Auto-merge setup was not read/);
   assert.ok(!bare.observations.some((o) => o.id === "agent-setup"));
   // Unread files never count as missing.
   const unread = { "me/app": setup["me/app"], "me/api": insights.setupFacts(setupNode(), ["agentsFile", "claudeFile", "copilotFile", "cursorRules"]) };

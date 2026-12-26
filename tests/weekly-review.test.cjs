@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { weeklyReview, completedWeeks, REVIEW_LIMIT, updateFeedback } = require("../Activity Desk.app/Contents/Resources/app/insights.js");
+const { weeklyReview, completedWeeks, REVIEW_LIMIT, updateFeedback, summarizeOutcomes, snapshotOf, agentOfPull } = require("../Activity Desk.app/Contents/Resources/app/insights.js");
 
 const week = "2026-06-01";
 const at = "2026-06-08T00:00:00Z";
@@ -89,6 +89,62 @@ test("recurring data gaps and unclear references are prompts, not defect counts"
   assert.equal(titles.unassigned[0].candidates, 3);
   assert.deepEqual(titles.named, [{ repo: "org/tool", number: 6 }]);
   assert.doesNotMatch(JSON.stringify(titles), /crash|Unknown search|folder/);
+});
+
+test("weekly work groups include dependency updates without changing snapshots or authorship", () => {
+  const pulls = [
+    pr(1, -10, 10, { headRef: "dependabot/npm/pkg", title: "fix: update package" }),
+    pr(2, 0, 11, { headRef: "renovate/example" }), pr(3, 0, null, { title: "Bump lib from 1 to 2" }),
+    pr(4, 0, 13, { title: "chore(deps-dev): update tool", headRef: "codex/update" }),
+    pr(5, 0, 14, { title: "feat(api): add search" }), pr(6, 0, 15, { headRef: "fix/button" }),
+    pr(7, 0, 16, { title: "Docs: quick start" }), pr(8, 0, 17, { headRef: "ci/lint" }),
+    pr(9, 0, 18, { title: "Investigate bump in traffic" }),
+  ];
+  const snapshot = () => snapshotOf(summarizeOutcomes(pulls, "me", at));
+  const before = snapshot();
+  const r = review([...pulls, pulls[0], pr(10, 0, 12, { author: "other" })]);
+  assert.deepEqual(r.work.map((g) => [g.kind, g.opened, g.merged]), [
+    ["deps", 3, 3], ["feature", 1, 1], ["fix", 1, 1], ["docs", 1, 1], ["ci", 1, 1], ["other", 1, 1],
+  ]);
+  assert.deepEqual([r.opened, r.merged, before.merged], [8, 8, 8]);
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(pulls.slice(0, 4).map(agentOfPull), ["", "", "", "Codex"]);
+  assert.equal(new Set(r.work[0].examples.map((p) => p.number)).size, 3);
+  assert.doesNotMatch(JSON.stringify(r.work), /toolkit|renovate|traffic|codex|Bump/);
+});
+
+test("weekly work types recognize explicit bracketed tags without interpreting unrelated prefixes", () => {
+  const titles = ["[fix] - Keep tabs", "[docs] Guide", "[feat] - Search", "[CI] Build", "[deps] - Update",
+    "[area] - Bump package", "[test] - More examples", "[infrastructure] - Move", "An unclassified change"];
+  const result = review(titles.map((title, i) => pr(i + 1, 0, null, { title })));
+  assert.deepEqual(Object.fromEntries(result.work.map((g) => [g.kind, g.opened])),
+    { fix: 1, docs: 1, feature: 1, ci: 1, deps: 2, other: 3 });
+  assert.equal(result.opened, titles.length);
+});
+
+test("weekly experiments use only the latest prior rating for this view and fall through in evidence order", () => {
+  const pulls = [
+    pr(1, 1, 30, { reviews: 1, reviewList: [{ login: "reader", at: iso(10) }], lastCommitAt: iso(20) }),
+    pr(2, 0, 31, { title: "Report partial results" }), pr(3, 0, 32, { title: "Missing counts" }),
+    pr(4, 40, null, { title: "Fix crash" }),
+  ];
+  const response = { source: "filtered", repo: "org/tool", week: "2026-05-18", experiment: "freshness", rating: "incorrect", changed: null };
+  const pick = (feedback, opts = {}) => review(pulls, { repo: "Org/Tool", source: "filtered", feedback, ...opts });
+  for (const patch of [{ source: "direct" }, { repo: "org/other" }, { week }, { week: "2026-06-08" },
+    { rating: "correct" }, { rating: "changed" }, { rating: null, changed: 0 }]) {
+    assert.equal(pick([{ ...response, ...patch }]).experiment, "freshness");
+  }
+  assert.equal(pick([response], { source: "account", repo: "" }).experiment, "freshness");
+  assert.equal(pick([response, { ...response, week: "2026-05-25", rating: "correct" }]).experiment, "freshness");
+  const feedback = [response];
+  for (const experiment of ["integration", "trace", "evidence", "record"]) {
+    assert.equal(pick(feedback).experiment, experiment);
+    feedback.push({ ...response, experiment, rating: "addressed" });
+  }
+  assert.equal(pick(feedback).experiment, null);
+  assert.equal(pick(feedback).skipped.length, 5);
+  assert.equal(pick(null).experiment, "freshness");
+  assert.equal(pick(updateFeedback(feedback, { ...response, rating: null })).experiment, "freshness");
 });
 
 test("weekly feedback is bounded per account and replacing a response keeps the other experiment", () => {
