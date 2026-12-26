@@ -573,6 +573,17 @@ test("counts follow-up fixes, the user's own merge baseline, and what slow pull 
   assert.equal(s.checked.find((c) => c.id === "review-agent-branches").status, "folded");
   assert.deepEqual(s.links["agent-skip-review"], { id: "review-before-merge", title: "Get a second look before merging" });
   assert.equal(s.links["open-too-long"].id, "settle-stale-prs");
+
+  // Two review requests that have waited three days add a card about items open now. It sorts ahead of the
+  // patterns in past work, though it is a note, and those keep the order above.
+  const asked = new Date(Date.parse(outcomeNow) - 3 * 864e5).toISOString();
+  const requests = { items: [21, 22].map((number) => ({ repo: "o/lib", number, title: "Ask", author: "mira", draft: false, at: asked, hours: 72, direct: true })) };
+  const waiting = insights.summarizeWaiting({ requests, conversations: { items: [] }, prInfo, login: "me", now: outcomeNow });
+  const now = insights.deriveSuggestions({ login: "me", now: outcomeNow, prPatterns: prs, review, prInfo, outcomes: o, observations, waiting });
+  assert.deepEqual(now.items.map((i) => [i.now, i.tone, i.confirmed, i.id]), [
+    [true, "warn", true, "settle-stale-prs"], [true, "info", false, "unstick-open-prs"],
+    [false, "warn", true, "trace-follow-up-fixes"], [false, "warn", false, "review-before-merge"], [false, "info", true, "smaller-prs"],
+  ]);
 });
 
 test("suggests a limit on open work only when it tracks time to merge beyond chance", () => {
@@ -980,6 +991,122 @@ test("stale pull request finding, suggestion, and metric count only pull request
   const card = suggestions.items.find((c) => c.id === "settle-stale-prs");
   assert.equal(card.metric.value, 2);
   assert.match(card.seen, /^2 pull requests you opened have been open more than two weeks\. Oldest: org\/lib #1/);
+});
+
+// Open pull requests you opened in me/app, each in a different state, and a review request to you elsewhere.
+function openWork(extra = {}) {
+  const now = "2026-12-01T12:00:00Z";
+  const at = (days) => new Date(Date.parse(now) - days * 864e5).toISOString();
+  const pr = (number, fields) => ({ repo: "me/app", number, title: `Change ${number}`, author: "me", state: "OPEN", merged: false, isDraft: false,
+    headRef: `feature-${number}`, createdAt: at(30 - number), reviews: 0, reviewList: [], lastCommitAt: at(29 - number), checks: "pending", ...fields });
+  const asked = { login: "alice", at: at(15), state: "changes_requested", bot: false };
+  const info = Object.fromEntries([
+    pr(1, { reviews: 1, reviewList: [asked], ...extra.changed }),
+    pr(2, { isDraft: true, lastCommitAt: at(25) }),
+    pr(3, { headRef: "claude/fix", checks: "failed", lastCommitAt: at(5) }),
+    pr(4, { headRef: "codex/feature", checks: "passed", lastCommitAt: at(4), aiThreads: { open: 2, n: 2 } }),
+    pr(5, { checks: null }),
+  ].map((p) => [insights.prKey(p.repo, p.number), p]));
+  const requests = { items: [{ repo: "o/lib", number: 9, title: "Ask", author: "mira", draft: false, at: at(3), hours: 72, direct: true }] };
+  const waiting = insights.summarizeWaiting({ requests, conversations: { items: [] }, prInfo: info, login: "me", now });
+  return { now, at, info, waiting };
+}
+
+test("open pull request states say what each one waits on, and keep what was not read unknown", () => {
+  const { now, info, waiting } = openWork();
+  const states = insights.openPrStates({ prInfo: info, waiting, login: "me", now });
+  assert.deepEqual(states.map((s) => [s.number, s.own, s.checks, s.stuck && s.stuck.kind]), [
+    [1, true, "pending", "changes-requested"], [2, true, "pending", "draft-idle"], [3, true, "failed", "checks-failed"],
+    [4, true, "passed", "passed-waiting"], [5, true, null, null], [9, false, null, "review-requested-of-you"],
+  ]);
+  assert.deepEqual(states[0].stuck, { kind: "changes-requested", by: "alice", since: "2026-11-16T12:00:00.000Z" });
+  assert.equal(states[2].stuck.check, null, "a failing check's name is not read");
+  assert.equal(states[3].stuck.reason, "open-ai-threads", "the agent queue's own reason");
+  assert.ok(states.every((s) => s.guard === null), "no repository setup was read");
+  const setup = { rows: [{ repo: "me/app", read: true, requiredCheck: "none", autoMerge: null }, { repo: "o/lib", read: false, requiredCheck: null, autoMerge: null }] };
+  const guarded = insights.openPrStates({ prInfo: info, waiting, agents: { setup }, login: "me", now });
+  assert.deepEqual([guarded[0].guard, guarded.at(-1).guard], [{ repo: "me/app", requiredCheck: "none", autoMergeAllowed: null }, null]);
+  assert.deepEqual(insights.openPrStates({ prInfo: info, waiting, login: "me", now, scope: "o/lib" }).map((s) => s.number), [9]);
+  assert.equal(insights.openPrStates({ login: "me", now }), null, "nothing loaded is unknown, not an empty list");
+});
+
+test("the card for what waits on you names each pull request's next step", () => {
+  const { now, at, info, waiting } = openWork();
+  const card = insights.deriveSuggestions({ login: "me", now, prInfo: info, waiting }).items.find((c) => c.id === "unstick-open-prs");
+  assert.deepEqual([card.now, card.tone, card.accountWide], [true, "info", false]);
+  assert.deepEqual(card.targets.map((t) => t.text), [
+    "me/app #1: alice requested changes 15 days ago, no commit since: push the fix or reply",
+    "o/lib #9: opened by mira, waiting 3 days for your review: review it, or reply with when you will",
+    "me/app #3 (Claude): a check failed on the last commit, made 5 days ago: send it back to the agent or close it",
+  ]);
+  assert.match(card.seen, /^5 open pull requests have waited on you for 2 days or more: 1 with changes requested, 1 asking for your review, 1 with a failing check, 1 waiting to merge after passing checks, 1 idle as a draft for two weeks or more\./);
+  assert.match(card.seen, /Check results could not be read on 1 other open pull request of yours\./);
+  assert.deepEqual(card.metric, { label: "Open pull requests waiting on you for 2 days or more", value: 5, unit: "count" });
+  // A commit after the request turns the step to the reviewer.
+  const pushed = openWork({ changed: { lastCommitAt: at(10) } });
+  assert.equal(insights.deriveSuggestions({ login: "me", now, prInfo: pushed.info, waiting: pushed.waiting }).items.find((c) => c.id === "unstick-open-prs").targets[0].text,
+    "me/app #1: alice requested changes 15 days ago, with a commit since: ask alice to review again");
+});
+
+test("without a token, or with a source missing, the card for what waits on you never reads as nothing waiting", () => {
+  const { now, info, waiting } = openWork();
+  // Public search records carry no reviews, and review requests and conversations are never public.
+  const bare = Object.fromEntries(Object.entries(info).map(([k, pr]) => [k, { ...pr, reviews: null, reviewList: null, checks: null, lastCommitAt: null }]));
+  const pub = insights.deriveSuggestions({ publicView: true, login: "me", now, prInfo: bare,
+    waiting: insights.summarizeWaiting({ requests: null, conversations: null, prInfo: bare, login: "me", now }) });
+  const locked = pub.checked.find((c) => c.id === "unstick-open-prs");
+  assert.deepEqual([locked.status, locked.metric], ["unavailable", null]);
+  assert.match(locked.detail, /^Needs a token\. Review verdicts, review requests, conversations and check results are not public/);
+  assert.equal(pub.items.some((c) => c.id === "unstick-open-prs"), false);
+  // Signed in with conversations missing: fewer than two waits found is not "nothing found".
+  const one = { ...waiting, reviews: [], replies: null };
+  const few = insights.deriveSuggestions({ login: "me", now, prInfo: {}, waiting: one }).checked.find((c) => c.id === "unstick-open-prs");
+  assert.deepEqual([few.status, few.detail, few.metric], ["unavailable", "What waits on you is not fully known: conversations did not load.", null]);
+  assert.equal(insights.deriveSuggestions({ login: "me", now, prInfo: {}, waiting: { ...one, replies: [] } }).checked.find((c) => c.id === "unstick-open-prs").status, "clear");
+});
+
+test("stale pull request advice never asks a draft to become a draft, and names requested changes", () => {
+  const { now, info, waiting } = openWork();
+  const run = (prInfo, w = waiting) => insights.deriveSuggestions({ login: "me", now, prInfo, waiting: w,
+    prPatterns: insights.summarizePrPatterns(prInfo, now, "me") }).items.find((c) => c.id === "settle-stale-prs");
+  const act = (card) => card.act.map((a) => a[0]);
+  const mixed = run(info);
+  assert.deepEqual(act(mixed).slice(0, 3), [
+    "One of these has changes requested as the latest review: push the fix or answer the reviewer before deciding it.",
+    "Decide each ready one: merge it, close it with a one-line reason, or convert it to a draft so it stops reading as ready.",
+    "Decide each draft: mark it ready for review once it is, or close it with a one-line reason.",
+  ]);
+  assert.equal(mixed.targets[0].text, "me/app #1: open 29 days, changes requested by alice 15 days ago");
+  assert.equal(mixed.targets[1].text, "me/app #2 (draft): open 28 days");
+  assert.deepEqual(mixed.reading, ["gh-draft", "actions-stale"]);
+  // Only drafts: none is told to convert to a draft.
+  const drafts = Object.fromEntries(Object.entries(info).map(([k, pr]) => [k, { ...pr, isDraft: true, reviews: 0, reviewList: [] }]));
+  const onlyDrafts = run(drafts, insights.summarizeWaiting({ prInfo: drafts, login: "me", now }));
+  assert.doesNotMatch(act(onlyDrafts).join(" "), /convert it to a draft|changes requested/);
+  assert.match(act(onlyDrafts)[0], /^Decide each draft: mark it ready for review/);
+  // Only ready ones, nothing requested: the advice is the one it always gave.
+  const ready = Object.fromEntries(Object.entries(info).map(([k, pr]) => [k, { ...pr, isDraft: false, reviews: 0, reviewList: [] }]));
+  assert.equal(act(run(ready, insights.summarizeWaiting({ prInfo: ready, login: "me", now })))[0],
+    "Decide each one: merge it, close it with a one-line reason, or convert it to a draft so it stops reading as ready.");
+});
+
+test("a stale pull request card dismissed before draft-aware advice stays dismissed, in the account and in a repository", () => {
+  const { now, info, waiting } = openWork();
+  const prPatterns = insights.summarizePrPatterns(info, now, "me");
+  const s = insights.deriveSuggestions({ login: "me", now, prInfo: info, waiting, prPatterns });
+  const metric = s.items.find((c) => c.id === "settle-stale-prs").metric;
+  assert.deepEqual(metric, { label: "Open pull requests you opened, older than two weeks", value: 5, unit: "count" });
+  const saved = { state: "dismissed", at: "2026-11-20T00:00:00Z", metric: { label: "Open pull requests you opened, older than two weeks", value: 5, unit: "count" } };
+  assert.deepEqual(insights.applyCardStates(s, { "settle-stale-prs": saved }, now).dismissed.map((c) => c.key), ["settle-stale-prs"]);
+  const scoped = insights.deriveSuggestions({ login: "me", now, prInfo: info, waiting, prPatterns, scope: "me/app" });
+  assert.deepEqual(insights.applyCardStates(scoped, { "settle-stale-prs@me/app": saved }, now, "me/app").dismissed.map((c) => c.key), ["settle-stale-prs@me/app"]);
+  assert.equal(insights.ACCOUNT_RULES.has("unstick-open-prs"), false, "the card for what waits on you follows the repository");
+  // With your own merge baseline, the label the card has always used for it.
+  const merged = Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8].map((n) => outcomeRow(n, n * 10, 5, 20)).concat([outcomeRow(9, 100, null, 20)]));
+  const outcomes = insights.summarizeOutcomes(merged, "me", outcomeNow);
+  assert.ok(outcomes.baseline);
+  assert.equal(insights.deriveSuggestions({ login: "me", now: outcomeNow, prInfo: merged, outcomes }).checked.find((c) => c.id === "settle-stale-prs").metric.label,
+    "Open pull requests past your usual merge time");
 });
 
 test("chance wording says under 1% for every result below 1%, in findings and on the page alike", () => {
