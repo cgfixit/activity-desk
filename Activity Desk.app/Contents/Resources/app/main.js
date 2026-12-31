@@ -1307,7 +1307,7 @@ const REQUESTED_QUERY = `query ($q: String!) {
   }
 }`;
 const CURSOR = /^[A-Za-z0-9+/=_:-]{1,256}$/;
-const LOGIN = /^[A-Za-z0-9_-]{1,39}$/;
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|[-_](?=[A-Za-z0-9])){0,38}$/;
 
 // Calendar years of contributions, batched into one GraphQL request with an alias per year.
 // GitHub limits a contributionsCollection range to one year, so each alias covers one calendar year.
