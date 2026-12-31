@@ -4101,6 +4101,8 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
       card: eventsCard(),
     };
   };
+  globalThis.DESK_TEST.tokenHtml = () => tokenCard();
+  globalThis.DESK_TEST.footprintHtml = () => footprintInsights(computed().footprint);
 }
 
 boot().catch((error) => signinMessage(error.message, true));
