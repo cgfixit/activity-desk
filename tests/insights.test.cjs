@@ -1396,6 +1396,26 @@ test("a contribution calendar that ends a day before or after the local date kee
   }
 });
 
+test("duration labels round before they choose a unit", () => {
+  assert.equal(insights.durationLabel(0.5), "30 min");
+  assert.equal(insights.durationLabel(0.993), "1.0 h", "just under an hour must not print 60 min");
+  assert.equal(insights.durationLabel(9), "9.0 h");
+  assert.equal(insights.durationLabel(9.96), "10 h", "just under 10 hours must not print 10.0 h");
+  assert.equal(insights.durationLabel(47.4), "47 h");
+  assert.equal(insights.durationLabel(47.5), "2 days", "just under 48 hours must not print 48 h");
+  assert.equal(insights.durationLabel(48), "2 days");
+});
+
+test("a squash-merge revert title links to the pull request named in its (#n) suffix", () => {
+  const earlier = outcomeRow(45, 0, 2, 10, { fields: { title: "Add thing" } });
+  const revert = outcomeRow(46, 5, 1, 5, { fields: { title: 'Revert "Add thing (#45)"' } });
+  const followed = insights.summarizeOutcomes(Object.fromEntries([earlier, revert]), "me", outcomeNow).rework;
+  assert.equal(followed.followed, 1);
+  assert.deepEqual(followed.examples.map((x) => [x.number, x.by]), [[45, 46]]);
+  const quoted = outcomeRow(46, 5, 1, 5, { fields: { title: 'Revert "Add thing"' } });
+  assert.equal(insights.summarizeOutcomes(Object.fromEntries([earlier, quoted]), "me", outcomeNow).rework.followed, 1);
+});
+
 test("GraphQL account type decides bot status before the login heuristic", () => {
   const pull = (login, type) => insights.normalizePullRequest({
     title: "T", state: "OPEN", merged: false, createdAt: "2026-10-01T00:00:00Z", mergedAt: null, closedAt: null,

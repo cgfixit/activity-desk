@@ -870,6 +870,93 @@ test("a repository search during a refresh says why nothing happened", async () 
   assert.match(desk.element("repository-status").textContent, /Wait for the refresh/);
 });
 
+test("a token that expires in one day says day, not days", async () => {
+  const desk = loadRenderer();
+  await settle();
+  const soon = new Date(Date.now() + 20 * 36e5).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  desk.setState({
+    public: false,
+    tokens: { classic: "classic" },
+    user: { id: 1, login: "me" },
+    tokenMeta: { classic: { expires: soon } },
+    errors: {},
+  });
+  const html = desk.tokenHtml();
+  assert.match(html, /\(in 1 day\)/);
+  assert.doesNotMatch(html, /\(in 1 days\)/);
+});
+
+test("the footprint note counts read days instead of days since the first save", async () => {
+  const desk = loadRenderer();
+  await settle();
+  const now = "2026-11-26T12:00:00Z";
+  const day = (o) => new Date(Date.parse(now) - o * 864e5).toISOString().slice(0, 10);
+  const today = [];
+  for (let o = 13; o >= 0; o -= 1) today.push({ timestamp: `${day(o)}T00:00:00Z`, count: 20, uniques: 5 });
+  const live = (views) => ({ views: { count: 280, uniques: 70, views }, clones: {}, referrers: [] });
+  const footprint = { repos: [{ full_name: "me/a", stargazers_count: 0 }], stars: { "me/a": [] }, traffic: { "me/a": live(today) }, listed: 1 };
+  const views = {};
+  for (let o = 69; o >= 14; o -= 1) views[day(o)] = [10, 5];
+  for (let o = 41; o >= 35; o -= 1) delete views[day(o)];
+  desk.setState({
+    public: false,
+    user: { id: 1, login: "me" },
+    refreshedAt: new Date(now),
+    footprint,
+    savedHistory: { enabled: true, repos: { "me/a": { views } } },
+    errors: {},
+  });
+  const longGap = desk.footprintHtml();
+  assert.doesNotMatch(longGap, /70 days are covered so far/);
+  assert.match(longGap, /7 were not/);
+
+  const short = {};
+  for (let o = 39; o >= 14; o -= 1) short[day(o)] = [10, 5];
+  delete short[day(20)];
+  desk.setState({ savedHistory: { enabled: true, repos: { "me/a": { views: short } } } });
+  const shortGap = desk.footprintHtml();
+  assert.doesNotMatch(shortGap, /40 days are covered so far/);
+  assert.doesNotMatch(shortGap, /1 day was not read/);
+  assert.match(shortGap, /39 days are covered so far/);
+
+  const solid = {};
+  for (let o = 39; o >= 14; o -= 1) solid[day(o)] = [10, 5];
+  desk.setState({ savedHistory: { enabled: true, repos: { "me/a": { views: solid } } } });
+  assert.match(desk.footprintHtml(), /40 days are covered so far/);
+});
+
+test("a failed saved-events level change keeps the previous archive card and shows the error", async () => {
+  const archive = {
+    ok: true,
+    level: "standard",
+    count: 2,
+    current: null,
+    earlier: [],
+    limits: { events: 3000, days: 180, bytes: 4e6 },
+    levels: { extended: { events: 15000, days: 1095, bytes: 20e6 } },
+    bytes: 1200,
+  };
+  const desk = loadRenderer({
+    setEventArchive: async () => ({ ok: false, error: "The saved events setting could not be changed." }),
+  });
+  await settle();
+  desk.setState({ public: false, user: { id: 1, login: "me" }, eventArchive: archive, busy: false, errors: {} });
+  const button = {
+    disabled: false,
+    dataset: { eventsLevel: "extended" },
+    getAttribute: (name) => (name === "aria-pressed" ? "false" : null),
+    closest: (sel) => (sel === "[data-events-level]" ? button : null),
+  };
+  desk.element("meta").dispatchEvent({ type: "click", target: button });
+  await settle();
+  const state = desk.getState().eventArchive;
+  assert.equal(state.ok, true);
+  assert.equal(state.level, "standard");
+  const card = desk.narrowedView().card;
+  assert.match(card, /data-events-level="extended"/);
+  assert.match(card, /could not be changed/);
+});
+
 test("a head repository the token cannot see does not make the search partial", async () => {
   const desk = loadRenderer({
     github: async () => ({ ok: true, body: JSON.stringify({

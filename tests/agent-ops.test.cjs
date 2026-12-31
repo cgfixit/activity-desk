@@ -52,6 +52,11 @@ test("agent prefixes the user adds are parsed strictly and read as agent work", 
   assert.equal(insights.setAgentPrefixes(null), "");
   assert.equal(insights.agentOfPull({ headRef: "cx/fix-login" }), "");
   assert.equal(insights.parseAgentPrefixes(rows(14, (i) => `p${i}/ = A${i}`).join(",")).list.length, 12);
+  const builtIn = insights.parseAgentPrefixes("claude/ = MyBot, cx/ = Codex");
+  assert.deepEqual(builtIn.list, [["cx/", "Codex"]]);
+  assert.equal(builtIn.errors.length, 1);
+  assert.match(builtIn.errors[0], /claude\//);
+  assert.match(builtIn.errors[0], /built[- ]in/i);
 });
 
 test("a commit an agent authored marks the pull request when the branch name does not", () => {

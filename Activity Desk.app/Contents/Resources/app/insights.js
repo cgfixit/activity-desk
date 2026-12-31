@@ -105,6 +105,7 @@ function parseAgentPrefixes(text) {
     const name = rest.join("=").trim();
     if (!PREFIX_SHAPE.test(prefix)) errors.push(`"${entry.slice(0, 40)}": a prefix is letters, digits, dots, dashes, or underscores and ends in / or -.`);
     else if (!AGENT_NAME_SHAPE.test(name)) errors.push(`"${entry.slice(0, 40)}": write it as prefix = Name, with a name of up to 24 letters, digits, or spaces.`);
+    else if (AGENT_PREFIXES.some(([builtIn]) => builtIn === prefix)) errors.push(`"${prefix}" is already a built-in prefix.`);
     else if (list.some(([p]) => p === prefix)) errors.push(`"${prefix}" is listed twice.`);
     else if (list.length >= CUSTOM_PREFIX_MAX) errors.push(`Only the first ${CUSTOM_PREFIX_MAX} prefixes are kept.`);
     else list.push([prefix, name]);
@@ -713,8 +714,12 @@ const lowerFirst = (text) => (/^[A-Z]{2}/.test(text) ? text : `${text.charAt(0).
 
 function durationLabel(hours) {
   if (hours == null || !Number.isFinite(hours)) return "—";
-  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min`;
-  if (hours < 48) return `${hours < 10 ? hours.toFixed(1) : Math.round(hours)} h`;
+  const minutes = Math.round(hours * 60);
+  if (minutes < 60) return `${Math.max(1, minutes)} min`;
+  const tenths = Math.round(hours * 10) / 10;
+  if (tenths < 10) return `${tenths.toFixed(1)} h`;
+  const whole = Math.round(hours);
+  if (whole < 48) return `${whole} h`;
   return `${Math.round(hours / 24)} days`;
 }
 
@@ -1230,8 +1235,10 @@ function namedMerge(fix, before) {
   const references = [...fix.title.matchAll(/#(\d+)|"([^"]+)"/g)];
   let target = null;
   for (const ref of references) {
-    const [, number, title] = ref;
-    if (number) {
+    let [, number, title] = ref;
+    const squash = !number && title ? / \(#(\d+)\)$/.exec(title) : null;
+    if (squash) number = squash[1];
+    if (number && !squash) {
       const prefix = fix.title.slice(0, ref.index).match(/[\w./#-]+$/)?.[0];
       if (/^[\p{L}\p{N}_#]/u.test(fix.title.slice(ref.index + ref[0].length))) return null;
       if (prefix && prefix.toLowerCase() !== fix.repo.toLowerCase()) return null;
@@ -4948,6 +4955,8 @@ function summarizeFootprint(fp, saved, now) {
   // The trend compares two full four-week windows, so every day in both must have been read.
   let gaps = 0;
   for (let d = 0; d < 56; d += 1) if (!read(dayKey(d))) gaps += 1;
+  let readDays = 0;
+  for (let d = 0; d < coveredDays; d += 1) if (read(dayKey(d))) readDays += 1;
   let trend = null;
   if (coveredDays >= 56 && !gaps) {
     const range = (from, to) => { let n = 0; for (let d = from; d < to; d += 1) n += daily.get(dayKey(d)) || 0; return n; };
@@ -5022,7 +5031,7 @@ function summarizeFootprint(fp, saved, now) {
       newReferrers.slice(0, 4).map((x) => `${x.referrer} → ${x.repo.split("/")[1]} (${x.first})`).join(", "));
   }
 
-  return { rows, totals, weeks, coveredDays, gaps, firstSaved, trend, referrers, newReferrers, historyStart, findings };
+  return { rows, totals, weeks, coveredDays, gaps, readDays, firstSaved, trend, referrers, newReferrers, historyStart, findings };
 }
 
 // ---------- Contribution history across calendar years ----------
