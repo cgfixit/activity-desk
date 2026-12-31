@@ -1,19 +1,16 @@
 // The browser stand-in for preload.js in the GitHub Pages build. It serves the public view only: reads
-// for one saved username, with no credential, limited to the same allowlist as publicRequest() in
-// main.js. Everything that needs a token, or saved data a username cannot prove the right to open,
-// answers the way the desktop app answers in its public view. tests/web.test.cjs keeps the two in step.
+// for one saved username, with no credential, limited to the allowlist in public-rules.js, which main.js
+// uses too. Everything that needs a token, or saved data a username cannot prove the right to open,
+// answers the way the desktop app answers in its public view.
 (() => {
 "use strict";
 
+const { AUTHORED_DAYS, PUBLIC_LIMIT, publicRequest, shapePublicSearch, shapeBody, githubPageUrl } = window.DeskPublicRules;
+
 const API = "https://api.github.com";
 const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
-const REPO_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
-const AUTHORED_DAYS = 90;
-const RATE_RESOURCES = ["core", "graphql"];
-const READING_HOSTS = new Set(["docs.github.com", "github.com", "google.github.io", "chaoss.community", "doi.org", "dora.dev", "code.claude.com"]);
 const LOGIN_KEY = "desk.web.publicLogin";
 const WEB_ONLY = "The web version shows public activity only. Use the Activity Desk app on a Mac to sign in with a token.";
-const PUBLIC_LIMIT = "GitHub's hourly limit for requests without a token was reached. Try again later, or sign in with a token.";
 const NEEDS_TOKEN = "This needs a token. A username alone does not show whose saved data to open.";
 
 let publicUser = null;
@@ -36,78 +33,6 @@ function resetSession() {
   session.abort();
   session = new AbortController();
   publicUser = null;
-}
-
-function validRepo(value) {
-  if (typeof value !== "string") return false;
-  const [owner, repo, extra] = value.split("/");
-  return extra === undefined && [owner, repo].every((part) => part && REPO_NAME.test(part) && !/^\.+$/.test(part));
-}
-
-// The reads the public view may make, each for the saved username only. Mirrors publicRequest() in main.js.
-function publicRequest(operation, args, login) {
-  const mine = (value) => typeof value === "string" && value.toLowerCase() === login.toLowerCase();
-  switch (operation) {
-    case "profile": return { route: `/users/${login}` };
-    case "events": {
-      const { login: asked, page } = args || {};
-      if (mine(asked) && Number.isInteger(page) && page >= 1 && page <= 3) return { route: `/users/${login}/events/public?per_page=100&page=${page}` };
-      break;
-    }
-    case "ownedRepos": return { route: `/users/${login}/repos?type=owner&sort=pushed&per_page=100` };
-    case "authoredPullRequests": {
-      const { login: asked, page, repo } = args || {};
-      if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3 || (repo !== undefined && !validRepo(repo))) break;
-      const since = new Date(Date.now() - AUTHORED_DAYS * 864e5).toISOString().slice(0, 10);
-      const q = encodeURIComponent(`author:${login} is:pr is:public created:>=${since}${repo ? ` repo:${repo}` : ""}`);
-      return { route: `/search/issues?q=${q}&sort=created&order=desc&per_page=100&page=${page}` };
-    }
-    case "rateLimit": return { route: "/rate_limit" };
-  }
-  return null;
-}
-
-// Mirrors shapePublicSearch() in main.js.
-function shapePublicSearch(body) {
-  const data = JSON.parse(body);
-  if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.total_count) || data.total_count < 0) {
-    throw new Error("Invalid public search response.");
-  }
-  const repoOf = (url) => {
-    const match = typeof url === "string" ? /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/.exec(url) : null;
-    return match && validRepo(match[1]) ? match[1] : null;
-  };
-  const items = data.items.filter((i) => i?.pull_request && Number.isSafeInteger(i.number) && i.number > 0 && repoOf(i.repository_url)
-    && typeof i.title === "string" && (i.state === "open" || (i.state === "closed" && (i.pull_request.merged_at === null
-      || Number.isFinite(Date.parse(i.pull_request.merged_at)))))).map((i) => ({
-    repo: repoOf(i.repository_url), number: i.number, title: i.title, state: i.state,
-    draft: Boolean(i.draft), createdAt: i.created_at, closedAt: i.closed_at || null, mergedAt: i.pull_request.merged_at || null,
-    author: typeof i.user?.login === "string" ? i.user.login : null, authorType: typeof i.user?.type === "string" ? i.user.type : null,
-  }));
-  return JSON.stringify({ total: data.total_count, incomplete: data.incomplete_results !== false, dropped: data.items.length - items.length, items });
-}
-
-// The public operations of shapeBody() in main.js, with the search limit kept.
-function shapeBody(operation, body) {
-  if (operation === "ownedRepos") {
-    const repos = JSON.parse(body);
-    return JSON.stringify((Array.isArray(repos) ? repos : []).filter((r) => validRepo(r?.full_name)).map((r) => ({
-      full_name: r.full_name, private: Boolean(r.private), fork: Boolean(r.fork), archived: Boolean(r.archived),
-      stargazers_count: r.stargazers_count, forks_count: r.forks_count, pushed_at: r.pushed_at,
-    })));
-  }
-  if (operation === "rateLimit") {
-    const resources = JSON.parse(body)?.resources || {};
-    const kept = {};
-    for (const name of [...RATE_RESOURCES, "search"]) {
-      const r = resources[name];
-      if (r && [r.limit, r.remaining, r.used, r.reset].every(Number.isFinite)) {
-        kept[name] = { limit: r.limit, remaining: r.remaining, used: r.used, reset: r.reset };
-      }
-    }
-    return JSON.stringify({ resources: kept });
-  }
-  return body;
 }
 
 // Only an Accept header goes with a read, so the browser sends a simple cross-origin request with no
@@ -139,7 +64,7 @@ async function publicRead(operation, args, login, signal) {
     } else if (operation === "authoredPullRequests") {
       body = shapePublicSearch(body);
     } else {
-      body = shapeBody(operation, body);
+      body = shapeBody(operation, body, { search: true });
     }
     return { ok: true, status: response.status, body, link: response.headers.get("link"), remaining, via: "public" };
   } catch {
@@ -171,30 +96,7 @@ async function browse(login) {
   return { ok: true, id: found.id, login: found.login };
 }
 
-// Mirrors readingUrl() in main.js: catalogued ids on allowlisted HTTPS hosts only.
-function readingUrl(id) {
-  const reading = window.DeskInsights?.READING;
-  if (typeof id !== "string" || !reading || !Object.hasOwn(reading, id)) return null;
-  let url;
-  try {
-    url = new URL(reading[id].url);
-  } catch {
-    return null;
-  }
-  const plain = url.protocol === "https:" && !url.username && !url.password && !url.port;
-  return plain && READING_HOSTS.has(url.hostname) ? url.href : null;
-}
-
-// Mirrors githubPageUrl() in main.js: built here from a validated repository name and number.
-function githubPageUrl(repo, number) {
-  if (typeof repo !== "string") return null;
-  const [owner, name, extra] = repo.split("/");
-  if (extra !== undefined || !REPO_NAME.test(owner || "") || !REPO_NAME.test(name || "") ||
-      [owner, name].some((part) => part === "." || part === "..")) return null;
-  if (number !== null && number !== undefined && !(Number.isInteger(number) && number >= 1 && number <= 2147483647)) return null;
-  const url = new URL(`https://github.com/${owner}/${name}${number ? `/issues/${number}` : ""}`);
-  return url.hostname === "github.com" && url.protocol === "https:" ? url.href : null;
-}
+const readingUrl = (id) => window.DeskPublicRules.readingUrl(id, window.DeskInsights?.READING);
 
 // Opens before any await, so the click that asked still counts as the user's gesture.
 function openPage(url, error) {
@@ -234,6 +136,4 @@ const desk = {
 };
 
 Object.defineProperty(window, "desk", { value: Object.freeze(desk), writable: false, configurable: false });
-// The Node parity check reads the rules from here; the page itself never uses this.
-if (typeof module !== "undefined" && module.exports) module.exports = { publicRequest, shapePublicSearch, shapeBody, readingUrl, githubPageUrl, validRepo };
 })();

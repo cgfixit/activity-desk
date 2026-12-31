@@ -408,8 +408,8 @@ test("checks group gaps and size correlations against random regrouping", () => 
   const merged = (n, ref, hours, lines) => [`me/app#${n}`, { title: "t", repo: "me/app", number: n, merged: true, state: "MERGED", headRef: ref,
     reviews: ref.startsWith("claude/") ? 0 : 1, createdAt: at(0), mergedAt: at(hours), additions: lines, deletions: 0 }];
   const small = insights.summarizePrPatterns(Object.fromEntries([1, 2, 3].map((n) => merged(n, "claude/a", 1, 10)).concat([4, 5, 6].map((n) => merged(n, "fix/b", 10, 10)))));
-  assert.ok(small.agentGapP > 0.05 && small.agentGapP < 0.2, `3 v 3 separates in 2 of 20 splits, got ${small.agentGapP}`);
-  assert.match(insights.deriveObservations({ prs: small }).find((o) => o.title.startsWith("Agent PRs merged")).detail, /may be chance/);
+  assert.equal(small.agentGapP, null, "3 v 3 separates in 2 of 20 splits at best, so it can never pass");
+  assert.match(insights.deriveObservations({ prs: small }).find((o) => o.title.startsWith("Agent PRs merged")).detail, /Too few merges to tell this from chance/);
   const wide = insights.summarizePrPatterns(Object.fromEntries(Array.from({ length: 16 }, (_, i) => merged(i + 1, i < 8 ? "codex/a" : "fix/b", i < 8 ? 1 + i / 10 : 20 + i, 10))));
   assert.ok(wide.agentGapP < 0.01);
 
@@ -750,30 +750,38 @@ test("star dates need to cover every current star before suggesting a README che
   assert.deepEqual(read([old, recent]), [1, 1, "clear"]);
 });
 
-test("traffic days no refresh read stay unknown and hold back the four-week trend", () => {
+test("traffic days no read covered stay unknown and hold back the four-week trend", () => {
   const now = "2026-11-26T12:00:00Z";
   const day = (o) => new Date(Date.parse(now) - o * 864e5).toISOString().slice(0, 10);
   const today = [];
   for (let o = 13; o >= 0; o -= 1) today.push({ timestamp: `${day(o)}T00:00:00Z`, count: 20, uniques: 5 });
-  const fp = { repos: [{ full_name: "me/a", stargazers_count: 0 }], stars: { "me/a": [] },
-    traffic: { "me/a": { views: { count: 280, uniques: 70, views: today }, clones: {}, referrers: [] } } };
-  // Weekly refreshes, each saving the day's star count. Day 40 had no views.
+  const live = (views) => ({ views: { count: 280, uniques: 70, views }, clones: {}, referrers: [] });
+  const fp = { repos: [{ full_name: "me/a", stargazers_count: 0 }], stars: { "me/a": [] }, traffic: { "me/a": live(today) } };
+  // Each read saved its 14 days, with zero for a day GitHub left out. Day 40 had no views.
   const views = {};
-  const counts = {};
-  for (let o = 63; o >= 14; o -= 1) if (o !== 40) views[day(o)] = [o >= 28 ? 10 : 20, 5];
-  for (let o = 63; o >= 7; o -= 7) counts[day(o)] = [0, 0];
-  const read = insights.summarizeFootprint(fp, { repos: { "me/a": { views, counts } } }, now);
+  for (let o = 63; o >= 14; o -= 1) views[day(o)] = o === 40 ? [0, 0] : [o >= 28 ? 10 : 20, 5];
+  const read = insights.summarizeFootprint(fp, { repos: { "me/a": { views } } }, now);
   assert.deepEqual(read.trend, { last: 560, prev: 270, change: 29 / 27 }, "a read day without views counts as zero");
-  // No refresh on days 35 and 28: days 35 to 41 were never read, so day 40 is unknown, not zero.
-  const missed = { ...counts };
-  delete missed[day(35)];
-  delete missed[day(28)];
-  const gap = insights.summarizeFootprint(fp, { repos: { "me/a": { views, counts: missed } } }, now);
+  assert.equal(read.gaps, 0);
+  // No read covered days 35 to 41, so they are unknown, not zero, whatever else was saved on them.
+  const missed = { ...views };
+  for (let o = 41; o >= 35; o -= 1) delete missed[day(o)];
+  const counts = Object.fromEntries(Object.keys(views).map((d) => [d, [0, 0]]));
+  const gap = insights.summarizeFootprint(fp, { repos: { "me/a": { views: missed, counts } } }, now);
   assert.equal(gap.trend, null);
+  assert.equal(gap.gaps, 7);
   assert.equal(gap.findings.some((f) => /over four weeks/.test(f.title)), false);
-  const week = gap.weeks.find((w) => w.start === day(34));
-  assert.equal(week.known, true, "the week ending day 34 has saved days");
-  assert.equal(gap.weeks.some((w) => w.known && w.count === 0), false);
+  assert.equal(gap.weeks.find((w) => w.start === day(34)).known, true, "the week ending day 28 has read days");
+  assert.equal(gap.weeks.find((w) => w.start === day(41)).known, false, "no day of the week ending day 35 was read");
+  // A second repository read only today says nothing about its earlier days, and it was not tracked
+  // then, so it does not hold the first one back. One with a hole in its own saved days does.
+  const two = { repos: [...fp.repos, { full_name: "me/b", stargazers_count: 0 }], stars: { "me/a": [], "me/b": [] },
+    traffic: { "me/a": live(today), "me/b": live([]) } };
+  assert.equal(insights.summarizeFootprint(two, { repos: { "me/a": { views } } }, now).trend.prev, 270);
+  const holed = { [day(60)]: [100, 9], [day(20)]: [100, 9] };
+  const held = insights.summarizeFootprint(two, { repos: { "me/a": { views }, "me/b": { views: holed, counts } } }, now);
+  assert.equal(held.trend, null, "me/b was not read between its saved days");
+  assert.equal(held.findings.some((f) => /over four weeks/.test(f.title)), false);
 });
 
 test("scopes suggestions to one repository and keys card states per view", () => {
@@ -1252,7 +1260,7 @@ test("agent work: share, per-agent outcomes, AI review, operator wait, fan-out, 
 test("working alone, review findings and cards point at AI review and checks, not at a colleague", () => {
   const { observations, suggestions, chance } = agentAccount();
   assert.ok(chance.entries.some((e) => e.key === "agent-trend") && chance.entries.some((e) => e.key === "agent-versus"));
-  assert.ok(chance.entries.some((e) => e.key === "rework:ai-review"), "the AI review comparison joins the page's chance budget");
+  assert.equal(chance.entries.some((e) => e.key === "rework:ai-review"), false, "4 follow-ups in 14 and 14 can never pass, so it takes no share of the bar");
   const solo = observations.find((o) => o.title === "You are the only person reviewing your merges");
   assert.match(solo.detail, /14 of 28 merges had an AI review before merging \(Copilot 8, Codex 6\)/);
   assert.match(solo.detail, /\(no AI review before merging\) against .* \(AI-reviewed before merging\)/, "acronyms keep their case mid-sentence");
@@ -1360,4 +1368,41 @@ test("solo wording names the one other reviewer instead of saying nobody reviews
   assert.ok(insights.deriveObservations({ agents }).some((o) => o.title === "Almost no one else reviews your merges"));
   const s = insights.deriveSuggestions({ login: "me", agents, review: insights.summarizeReviewFlow(info, "me") });
   assert.match(s.checked.find((c) => c.id === "faster-first-review").detail, /Another person reviewed only 1 of your 10 merges/);
+});
+
+test("token headers: expiry, write scopes, and accepted permissions", () => {
+  assert.equal(insights.parseTokenExpiry("2026-12-01 00:00:00 UTC").toISOString(), "2026-12-01T00:00:00.000Z");
+  assert.equal(insights.parseTokenExpiry("2026-12-01 00:00:00 -0500").toISOString(), "2026-12-01T05:00:00.000Z");
+  assert.equal(insights.parseTokenExpiry(""), null);
+  assert.deepEqual(insights.classicScopes("notifications, read:org, read:ssh_signing_key, read:network_configurations, user:email").write, []);
+  for (const scope of ["repo", "repo:status", "repo_deployment", "write:repo_hook", "delete:packages", "security_events", "a:new_scope"]) {
+    assert.deepEqual(insights.classicScopes(scope).write, [scope], scope);
+  }
+  assert.equal(insights.parseAcceptedPermissions("contents=read; issues=read, pull_requests=read").length, 2);
+});
+
+test("chance checks stop at the first one that fails the shared bar", () => {
+  // Bars for three checks: 0.0167, 0.025, 0.05. The second fails, so the third does not pass at 0.045.
+  const budget = insights.chanceBudget({ prs: { agentGapP: 0.001, agentReviewP: 0.04, sizeVsTime: { p: 0.045 } } });
+  assert.deepEqual(budget.entries.map((e) => e.clear), [true, false, false]);
+});
+
+test("a contribution calendar that ends a day before or after the local date keeps all 30 days and the streak", () => {
+  const days = Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10), contributionCount: 1 }));
+  const calendar = { contributionCalendar: { weeks: [{ contributionDays: days }] } };
+  for (const today of ["2026-02-28", "2026-03-01", "2026-03-02"]) {
+    const year = insights.summarizeContributions(calendar, today);
+    assert.deepEqual([year.last30, year.currentStreak], [30, 60], today);
+  }
+});
+
+test("a fork branch is matched to the pull request it opened upstream", () => {
+  const events = [
+    { id: "1", type: "CreateEvent", created_at: "2026-03-01T00:00:00Z", repo: { name: "me/proj" }, payload: { ref_type: "branch", ref: "fix/a" } },
+    { id: "2", type: "PullRequestEvent", created_at: "2026-03-02T00:00:00Z", repo: { name: "up/proj" },
+      payload: { action: "opened", number: 7, pull_request: { head: { ref: "fix/a", repo: { name: "proj", url: "https://api.github.com/repos/me/proj" } } } } },
+  ];
+  const now = "2026-03-10T00:00:00Z";
+  assert.deepEqual(insights.summarizeFollowThrough(events, {}, now).withoutPr, []);
+  assert.deepEqual(insights.summarizeFollowThrough([events[0]], { x: { title: "t", repo: "up/proj", headRepo: "me/proj", headRef: "fix/a" } }, now).withoutPr, []);
 });

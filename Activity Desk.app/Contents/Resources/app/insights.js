@@ -295,6 +295,7 @@ function chanceNote(p, lead, thing, clear = p != null && p < CHANCE_P) {
     : ` ${lead} match ${thing} ${often} of the time, so it may be chance.`;
 }
 const GROUP_CHANCE = ["Random regroupings of the same merges", "a gap this large"];
+const groupNote = (p, clear) => (p == null ? " Too few merges to tell this from chance." : chanceNote(p, ...GROUP_CHANCE, clear));
 
 // ---------- Ranges and unfinished work ----------
 // A share or a median from a few dozen pull requests is an estimate. These give the range the sample
@@ -616,7 +617,9 @@ function summarizeContributions(collection, today) {
     for (const day of week.contributionDays || []) days.push(day);
   }
   days.sort((a, b) => String(a.date).localeCompare(String(b.date)));
-  const todayKey = today || (days.length ? days[days.length - 1].date : "");
+  // GitHub's calendar can end a day before or after the date on this Mac. Its last day is then today.
+  const last = days.length ? days[days.length - 1].date : "";
+  const todayKey = today && !(Math.abs(Date.parse(today) - Date.parse(last)) <= 864e5) ? today : last;
   const upToToday = days.filter((d) => d.date <= todayKey);
 
   const todayTime = Date.parse(todayKey);
@@ -911,15 +914,17 @@ function summarizePrPatterns(prInfo, now, login) {
     // Whether agent merges rank faster or slower than the rest beyond random regrouping: a
     // Mann-Whitney comparison by permutation. Medians are a poor statistic here, since with three tied
     // values per group almost every regrouping moves them as far as the real one.
-    agentGapP: agentHours.length >= 3 && otherHours.length >= 3 ? (() => {
+    agentGapP: agentHours.length >= 4 && otherHours.length >= 4 ? (() => {
       const r = ranks([...agentHours, ...otherHours]);
       const mean = (x) => sum(x) / x.length;
       return permutationP(r.slice(0, agentHours.length), r.slice(agentHours.length), (x, y) => mean(x) - mean(y));
     })() : null,
     // The same check for the share of merges with zero recorded reviews.
-    agentReviewP: agentMerged.filter(reviewsKnown).length >= 3 && otherMerged.filter(reviewsKnown).length >= 3 ? permutationP(
-      agentMerged.filter(reviewsKnown).map((pr) => (pr.reviews ? 0 : 1)), otherMerged.filter(reviewsKnown).map((pr) => (pr.reviews ? 0 : 1)),
-      (x, y) => sum(x) / x.length - sum(y) / y.length) : null,
+    agentReviewP: (() => {
+      const [a, b] = [agentMerged, otherMerged].map((list) => list.filter(reviewsKnown).map((pr) => (pr.reviews ? 0 : 1)));
+      return a.length >= 3 && b.length >= 3 && testable(a.length, b.length, sum(a) + sum(b))
+        ? permutationP(a, b, (x, y) => sum(x) / x.length - sum(y) / y.length) : null;
+    })(),
     // Size against time to merge across every timed merge, by rank.
     sizeVsTime: timed.filter(sized).length >= CORRELATION_MIN_MERGES ? rankCorrelation(timed.filter(sized).map(size), timed.filter(sized).map(toMerge)) : null,
     largest: bySizeDesc(mergedSized).slice(0, 3).map(ref),
@@ -1005,9 +1010,8 @@ function summarizeTrajectory(year) {
       // How often a shuffled year splits at least as cleanly, counted like the other chance checks.
       p: (TRAJECTORY_SHUFFLES - beaten + 1) / (TRAJECTORY_SHUFFLES + 1),
       big: diff !== 0 && Math.abs(diff) / Math.max(best.before, best.after) >= TRAJECTORY_MIN_CHANGE,
-      clear: diff !== 0 && beaten / TRAJECTORY_SHUFFLES >= 0.95 &&
-        Math.abs(diff) / Math.max(best.before, best.after) >= TRAJECTORY_MIN_CHANGE,
     };
+    shift.clear = shift.big && shift.p < CHANCE_P;
   }
 
   // Today can still be empty, so it is never counted as the day after.
@@ -1022,11 +1026,18 @@ function summarizeTrajectory(year) {
   return { weeks: n, series: weeks, shift, afterActive: odds(after.active), afterIdle: odds(after.idle) };
 }
 
+// The repository a pull request's branch lives in, which for a fork is not the one the pull request is in.
+// Events name it by API URL; saved events keep the name archive.js took from that URL.
+function headRepoOf(event) {
+  const repo = event?.payload?.pull_request?.head?.repo;
+  return repo?.full_name || /\/repos\/([^/]+\/[^/]+)$/.exec(repo?.url || "")?.[1] || "";
+}
+
 // Whether work that starts in the Events feed reaches a pull request and a merge.
 function summarizeFollowThrough(events, prInfo, now) {
   const nowTime = now == null ? Date.now() : new Date(now).getTime();
   const prs = Object.values(prInfo || {}).filter((pr) => pr?.title);
-  const headRefs = new Set(prs.map((pr) => `${pr.repo} ${pr.headRef}`));
+  const headRefs = new Set(prs.map((pr) => `${pr.headRepo || pr.repo} ${pr.headRef}`));
   const prBranches = new Set();
   const opened = new Map();
   const branches = new Map();
@@ -1035,7 +1046,7 @@ function summarizeFollowThrough(events, prInfo, now) {
     const p = e.payload || {};
     if (e.type === "PullRequestEvent") {
       const ref = branchOf(e);
-      if (ref) prBranches.add(`${repo} ${ref}`);
+      if (ref) prBranches.add(`${headRepoOf(e) || repo} ${ref}`);
       const number = p.number || p.pull_request?.number;
       if (p.action === "opened" && Number.isInteger(number)) opened.set(prKey(repo, number), { repo, number });
     }
@@ -1282,12 +1293,15 @@ function summarizeOutcomes(prInfo, login, now) {
   const compare = (key, aLabel, bLabel, inA, known = () => true) => {
     const a = settled.filter((pr) => known(pr) && inA(pr));
     const b = settled.filter((pr) => known(pr) && !inA(pr));
+    const enough = a.length >= REWORK_MIN_GROUP && b.length >= REWORK_MIN_GROUP && followed.length >= 2;
+    const can = enough && testable(a.length, b.length, a.filter(isFollowed).length + b.filter(isFollowed).length);
     return {
       key,
       a: { label: aLabel, n: a.length, followed: a.filter(isFollowed).length },
       b: { label: bLabel, n: b.length, followed: b.filter(isFollowed).length },
-      p: a.length >= REWORK_MIN_GROUP && b.length >= REWORK_MIN_GROUP && followed.length >= 2
-        ? permutationP(a.map(flag), b.map(flag), rateGap) : null,
+      p: can ? permutationP(a.map(flag), b.map(flag), rateGap) : null,
+      // Big enough to report, but no split of these counts could pass a chance check.
+      untestable: enough && !can,
     };
   };
   const midSize = median(settled.filter(sized).map(size));
@@ -1374,7 +1388,7 @@ function summarizeOutcomes(prInfo, login, now) {
       afterHours: baseline.p75Hours,
       slow: { n: slow.length, merged: sum(won(slow)) },
       quick: { n: quick.length, merged: sum(won(quick)) },
-      p: slow.length >= REWORK_MIN_GROUP && quick.length >= REWORK_MIN_GROUP ? permutationP(won(slow), won(quick), rateGap) : null,
+      p: slow.length >= REWORK_MIN_GROUP && quick.length >= REWORK_MIN_GROUP && testable(slow.length, quick.length, sum(won(slow)) + sum(won(quick))) ? permutationP(won(slow), won(quick), rateGap) : null,
     };
   }
 
@@ -2051,13 +2065,13 @@ function deriveObservations({ rhythm, sessions, prs, trajectory, follow, review,
         const times = (x) => `${x >= 10 ? Math.round(x) : x.toFixed(1)}×`;
         if (ratio >= 2 || ratio <= 0.5) {
           add("info", PRS, `Agent PRs merged ${ratio >= 2 ? `${times(ratio)} faster` : `${times(1 / ratio)} slower`} than other PRs`,
-            `Median ${durationLabel(agent.medianHours)} across ${agent.count} agent merges, ${durationLabel(other.medianHours)} across ${other.count} others.${chanceNote(prs.agentGapP, ...GROUP_CHANCE, passes(chance, "agent-gap", prs.agentGapP))}`,
+            `Median ${durationLabel(agent.medianHours)} across ${agent.count} agent merges, ${durationLabel(other.medianHours)} across ${other.count} others.${groupNote(prs.agentGapP, passes(chance, "agent-gap", prs.agentGapP))}`,
             "", passes(chance, "agent-gap", prs.agentGapP));
         }
       }
       if (agent.unreviewed / agent.count - other.unreviewed / other.count >= 0.3 - RATIO_EPSILON) {
         add(backedByOutcomes(outcomes, "agent") ? "warn" : "info", PRS, "Agent merges skip review more often",
-          `${agent.unreviewed} of ${agent.count} had zero recorded reviews, against ${other.unreviewed} of ${other.count} other merges.${chanceNote(prs.agentReviewP, ...GROUP_CHANCE, passes(chance, "agent-review", prs.agentReviewP))}`,
+          `${agent.unreviewed} of ${agent.count} had zero recorded reviews, against ${other.unreviewed} of ${other.count} other merges.${groupNote(prs.agentReviewP, passes(chance, "agent-review", prs.agentReviewP))}`,
           "agent-skip-review", passes(chance, "agent-review", prs.agentReviewP));
       }
     }
@@ -2411,10 +2425,10 @@ function reworkStandout(rework) {
 const reworkGroup = (outcomes, key) => outcomes?.rework.groups.find((x) => x.key === key && x.p != null) || null;
 // One follow-up comparison as a sentence, for a suggestion whose advice it tests. Empty when untested.
 function reworkNote(outcomes, key) {
-  const g = reworkGroup(outcomes, key);
+  const g = reworkGroup(outcomes, key) || outcomes?.rework.groups.find((x) => x.key === key && x.untestable);
   if (!g) return "";
   const gap = Math.abs(g.a.followed / g.a.n - g.b.followed / g.b.n);
-  const verdict = g.clear ? "a gap beyond chance" : gap < 0.05 || g.p >= 0.5 ? "about the same rate once chance is allowed for" : `a gap random regrouping matches ${oftenText(g.p)} of the time`;
+  const verdict = g.p == null ? "too few to tell from chance" : g.clear ? "a gap beyond chance" : gap < 0.05 || g.p >= 0.5 ? "about the same rate once chance is allowed for" : `a gap random regrouping matches ${oftenText(g.p)} of the time`;
   return ` In your own merges, fix titles named ${g.a.followed} of ${g.a.n} (${lowerFirst(g.a.label)}) against ${g.b.followed} of ${g.b.n} (${lowerFirst(g.b.label)}), ${verdict}.`;
 }
 // Advice about process (get a review, read the diff) is a warning only when the user's own merges back
@@ -3495,7 +3509,7 @@ const SUGGESTION_RULES = [
     check: ({ token }) => {
       if (!token || !token.kind) return { unavailable: "GitHub has not reported the token type." };
       if (token.kind === "none") return { unavailable: "No token is saved." };
-      if (token.kind !== "classic") return null;
+      if (token.kind !== "classic" && token.kind !== "OAuth") return null;
       if (!token.write) return { unavailable: "GitHub has not reported this token's scopes." };
       if (!token.write.length) return null;
       const scopes = `${token.write.length === 1 ? "a scope that allows" : "scopes that allow"} writes: ${token.write.join(", ")}`;
@@ -4480,7 +4494,7 @@ function normalizePullRequest(pr, repo, number, source) {
   const { timelineItems, ...rest } = pr;
   return {
     ...rest, repo, number, source, ...timelineOf(timelineItems),
-    headRef: pr.headRefName, author: pr.author?.login, mergedBy: pr.mergedBy?.login,
+    headRef: pr.headRefName, headRepo: pr.headRepository?.nameWithOwner, author: pr.author?.login, mergedBy: pr.mergedBy?.login,
     authorBot: pr.author?.__typename === "Bot" || isBotLogin(pr.author?.login),
     reviews: pr.reviews.totalCount,
     reviewList: (Array.isArray(pr.reviews.nodes) ? pr.reviews.nodes : []).map((r) => ({
@@ -4709,12 +4723,13 @@ function tokenExpiryStatus(expires, now) {
   return { at: expires, days, expired: days <= 0, soon: days > 0 && days <= TOKEN_EXPIRY_WARN_DAYS };
 }
 
-// Classic scopes that allow writes. Activity Desk only reads, so these grant more than it uses.
-const WRITE_SCOPES = new Set(["repo", "public_repo", "write:org", "admin:org", "workflow", "delete_repo", "write:packages", "admin:repo_hook", "admin:public_key", "admin:gpg_key", "gist", "user", "write:discussion", "project", "codespace"]);
+// Classic scopes that only read are the "read:" ones and these, with notifications because Activity Desk
+// needs it. Any other scope, one GitHub adds later included, counts as allowing writes.
+const READ_SCOPES = new Set(["notifications", "offline_access", "user:email"]);
 function classicScopes(header) {
   if (header == null) return null;
   const scopes = String(header).split(",").map((s) => s.trim()).filter(Boolean);
-  return { scopes, write: scopes.filter((s) => WRITE_SCOPES.has(s)) };
+  return { scopes, write: scopes.filter((s) => !s.startsWith("read:") && !READ_SCOPES.has(s)) };
 }
 
 // ---------- Two tokens, one account ----------
@@ -4893,44 +4908,45 @@ function summarizeFootprint(fp, saved, now) {
   };
 
   // Daily views across repositories: saved days first, then today's 14-day response on top.
-  // GitHub omits days with no views, so a missing day reads as zero, but only inside a window some
-  // read covered. Each refresh with saved history on stores that day's star count for every owned
-  // repository, so those days mark when traffic was read. A read covers its day and the 13 before.
+  // GitHub omits days with no views, so a read saves its day and the 13 before, with zero for the days
+  // GitHub left out. A day is known only when every repository that had been read by then has an entry
+  // for it: a repository whose traffic was not read that day could have had any number of views.
   const daily = new Map();
-  const covered = new Set();
-  const cover = (day) => {
-    const end = Date.parse(`${day}T00:00:00Z`);
-    for (let d = 0; d < TRAFFIC_WINDOW_DAYS && Number.isFinite(end); d += 1) covered.add(new Date(end - d * DAY_MS).toISOString().slice(0, 10));
-  };
+  const perRepo = [];
   let firstSaved = null;
   for (const r of rows) {
-    for (const day of Object.keys(savedRepos[r.repo]?.counts || {})) cover(day);
-    if (Array.isArray(traffic[r.repo]?.views?.views)) cover(dayKey(0));
     const merged = { ...(savedRepos[r.repo]?.views || {}) };
-    for (const d of traffic[r.repo]?.views?.views || []) {
+    const live = traffic[r.repo]?.views?.views;
+    if (Array.isArray(live)) for (let d = 0; d < TRAFFIC_WINDOW_DAYS; d += 1) merged[dayKey(d)] = [0, 0];
+    for (const d of Array.isArray(live) ? live : []) {
       const day = String(d?.timestamp || "").slice(0, 10);
       if (day && Number.isFinite(d.count)) merged[day] = [d.count, d.uniques];
     }
+    let first = null;
     for (const [day, [n]] of Object.entries(merged)) {
       daily.set(day, (daily.get(day) || 0) + n);
-      if (!firstSaved || day < firstSaved) firstSaved = day;
+      if (!first || day < first) first = day;
     }
+    if (first) perRepo.push({ days: merged, first });
+    if (first && (!firstSaved || first < firstSaved)) firstSaved = first;
   }
+  const read = (day) => perRepo.some((m) => Object.hasOwn(m.days, day)) &&
+    perRepo.every((m) => m.first > day || Object.hasOwn(m.days, day));
   const weeks = [];
   for (let w = FOOTPRINT_WEEKS - 1; w >= 0; w -= 1) {
     let n = 0;
     let known = false;
     for (let d = 0; d < 7; d += 1) {
       const day = dayKey(w * 7 + d);
-      if (daily.has(day)) { n += daily.get(day); known = true; }
-      else if (firstSaved && day >= firstSaved && covered.has(day)) known = true;
+      n += daily.get(day) || 0;
+      if (read(day)) known = true;
     }
     weeks.push({ start: dayKey(w * 7 + 6), count: n, known });
   }
   const coveredDays = firstSaved ? Math.floor((nowTime - Date.parse(`${firstSaved}T00:00:00Z`)) / DAY_MS) + 1 : 0;
   // The trend compares two full four-week windows, so every day in both must have been read.
   let gaps = 0;
-  for (let d = 0; d < 56; d += 1) if (!daily.has(dayKey(d)) && !covered.has(dayKey(d))) gaps += 1;
+  for (let d = 0; d < 56; d += 1) if (!read(dayKey(d))) gaps += 1;
   let trend = null;
   if (coveredDays >= 56 && !gaps) {
     const range = (from, to) => { let n = 0; for (let d = from; d < to; d += 1) n += daily.get(dayKey(d)) || 0; return n; };
@@ -5005,7 +5021,7 @@ function summarizeFootprint(fp, saved, now) {
       newReferrers.slice(0, 4).map((x) => `${x.referrer} → ${x.repo.split("/")[1]} (${x.first})`).join(", "));
   }
 
-  return { rows, totals, weeks, coveredDays, firstSaved, trend, referrers, newReferrers, historyStart, findings };
+  return { rows, totals, weeks, coveredDays, gaps, firstSaved, trend, referrers, newReferrers, historyStart, findings };
 }
 
 // ---------- Contribution history across calendar years ----------

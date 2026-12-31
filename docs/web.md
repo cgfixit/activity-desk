@@ -10,9 +10,9 @@ The web version accepts no token. Signing in, notes, saved history, saved events
 
 ## How it is built
 
-`scripts/build-web.mjs` copies the app's `insights.js`, `notes.js`, `renderer.js`, and `styles.css` unchanged. It writes an `index.html` that loads `web/desk-web.js` in place of the preload bridge, adds `web/web.css` to hide the token controls, and opens the Content Security Policy to `api.github.com` alone. If the app's HTML changes so that an edit no longer applies exactly once, the build fails.
+`scripts/build-web.mjs` copies the app's `insights.js`, `notes.js`, `public-rules.js`, `renderer.js`, and `styles.css` unchanged. It writes an `index.html` that loads `web/desk-web.js` in place of the preload bridge, adds `web/web.css` to hide the token controls, and opens the Content Security Policy to `api.github.com` alone. If the app's HTML changes so that an edit no longer applies exactly once, the build fails.
 
-`web/desk-web.js` implements `window.desk` in the browser. Its reads follow the same allowlist as `publicRequest()` in `main.js`, for the saved username only. They are sent with no credential and only an `Accept` header, so the browser makes simple cross-origin requests without a preflight. GitHub and reading links open in a new tab, built from the same rules as `githubPageUrl()` and `readingUrl()`. `tests/web.test.cjs` compares the two implementations on the same inputs and fails when they differ.
+`web/desk-web.js` implements `window.desk` in the browser. Its reads follow the allowlist in `public-rules.js`, which `main.js` uses too, for the saved username only. They are sent with no credential and only an `Accept` header, so the browser makes simple cross-origin requests without a preflight. GitHub and reading links open in a new tab, built from the same rules as `githubPageUrl()` and `readingUrl()`. `tests/web.test.cjs` compares the two implementations on the same inputs and fails when they differ.
 
 To try it locally:
 

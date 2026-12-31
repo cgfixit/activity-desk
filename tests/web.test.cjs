@@ -21,72 +21,46 @@ function loadMain() {
   return context;
 }
 
-function loadWeb() {
-  const window = { DeskInsights: { READING }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} } };
-  const context = { window, module: { exports: {} }, URL, AbortController, AbortSignal };
-  vm.runInNewContext(fs.readFileSync(path.join(root, "web/desk-web.js"), "utf8"), context);
-  return { rules: context.module.exports, desk: window.desk };
+const rules = require(path.join(payload, "public-rules.js"));
+
+// The page loads the shared rules and then the bridge, as build-web.mjs orders them.
+function loadWeb(fetch, saved = null) {
+  const window = { DeskInsights: { READING }, localStorage: { getItem: () => saved, setItem() {}, removeItem() {} }, open: () => ({}) };
+  const context = { window, fetch, URL, AbortController, AbortSignal };
+  for (const file of [path.join(payload, "public-rules.js"), path.join(root, "web/desk-web.js")]) vm.runInNewContext(fs.readFileSync(file, "utf8"), context);
+  return window.desk;
 }
 
 const main = loadMain();
-const { rules: web, desk } = loadWeb();
+const desk = loadWeb();
 const plain = (value) => JSON.parse(JSON.stringify(value ?? null));
 
-test("the web build allows exactly the public reads main.js allows", () => {
+test("the public rules allow only the saved username's public reads, links and response fields", async () => {
   const login = "Fixture";
-  assert.equal(web.publicRequest("stargazers", { repo: "Fixture/app" }, login), null);
-  const cases = [
-    ["profile"], ["ownedRepos"], ["rateLimit"],
-    ["events", { login: "fixture", page: 1 }], ["events", { login: "fixture", page: 3 }], ["events", { login: "fixture", page: 4 }],
-    ["events", { login: "other", page: 1 }], ["events", { login: "fixture", page: "1" }],
-    ["stargazers", { repo: "Fixture/app" }], ["stargazers", { repo: "other/app" }], ["stargazers", { repo: "fixture/.." }],
-    ["stargazers", { repo: "fixture/app/x" }],
-    ["authoredPullRequests", { login: "FIXTURE", page: 2 }], ["authoredPullRequests", { login: "other", page: 1 }],
-    ["authoredPullRequests", { login: "fixture", page: 0 }],
-    ["authoredPullRequests", { login: "fixture", page: 3, repo: "org/tool" }],
-    ["authoredPullRequests", { login: "other", page: 1, repo: "org/tool" }],
-    ["authoredPullRequests", { login: "fixture", page: 1, repo: "org/tool is:private" }],
-    ["notifications"], ["conversations", { login: "fixture" }], ["year"], ["traffic", { repo: "fixture/app" }], ["unsupported"],
-  ];
-  for (const [operation, args] of cases) {
-    assert.deepEqual(plain(web.publicRequest(operation, args, login)), plain(main.publicRequest(operation, args, login)), `${operation} ${JSON.stringify(args)}`);
+  assert.deepEqual(rules.publicRequest("events", { login: "fixture", page: 3 }, login), { route: "/users/Fixture/events/public?per_page=100&page=3" });
+  for (const [operation, args] of [["stargazers", { repo: "Fixture/app" }], ["events", { login: "other", page: 1 }], ["events", { login: "fixture", page: 4 }],
+    ["events", { login: "fixture", page: "1" }], ["authoredPullRequests", { login: "other", page: 1 }]]) {
+    assert.equal(rules.publicRequest(operation, args, login), null, `${operation} ${JSON.stringify(args)}`);
   }
+  assert.equal(rules.readingUrl("__proto__", READING), null);
+  assert.equal(rules.githubPageUrl("fixture/app", 7), "https://github.com/fixture/app/issues/7");
+  for (const repo of ["fixture/..", "a/b/c", "javascript:x/y", 1]) assert.equal(rules.githubPageUrl(repo, 1), null, String(repo));
+  const empty = (flag) => JSON.parse(rules.shapePublicSearch(JSON.stringify({ items: [], total_count: 0, incomplete_results: flag })));
+  assert.deepEqual([empty(undefined).incomplete, empty(false).incomplete], [true, false]);
+  assert.throws(() => rules.shapePublicSearch("{}"));
+  // The web view keeps the search limit, which its pull request search spends.
+  const bucket = { limit: 10, remaining: 9, used: 1, reset: 1 };
+  const web = loadWeb(async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ resources: { search: bucket } }) }), "Fixture");
+  assert.deepEqual(JSON.parse((await web.github("rateLimit")).body), { resources: { search: bucket } });
+  assert.equal((await web.openGitHub("fixture/app", 7)).ok, true);
+  assert.equal((await web.openReading(Object.keys(READING)[0])).ok, true);
 });
 
-test("signed-in star dates omit user details and preserve missing dates", () => {
-  const stars = JSON.stringify([{ starred_at: "2026-01-01T00:00:00Z", user: { login: "x" } }, {}, null]);
+test("main.js keeps the private shaping beside the shared rules", () => {
+  const stars = JSON.stringify([{ starred_at: "2026-01-01T00:00:00Z", user: { login: "someone" } }, { user: {} }, null]);
   assert.deepEqual(JSON.parse(main.shapeBody("stargazers", stars)), ["2026-01-01T00:00:00Z", null, null]);
-});
-
-test("the web build shapes public responses as main.js does", () => {
-  const repos = JSON.stringify([
-    { full_name: "fixture/app", private: false, fork: true, archived: false, stargazers_count: 3, forks_count: 1, pushed_at: "2026-01-01T00:00:00Z", owner: { login: "fixture" } },
-    { full_name: "bad/../name" }, null,
-  ]);
-  const rate = JSON.stringify({ resources: { core: { limit: 60, remaining: 1, used: 59, reset: 9 }, search: { limit: 10, remaining: 9, used: 1, reset: 9 }, graphql: { limit: "x" } } });
-  for (const [operation, body] of [["ownedRepos", repos], ["rateLimit", rate], ["events", "[1]"]]) {
-    assert.equal(web.shapeBody(operation, body), main.shapeBody(operation, body, { search: true }), operation);
-  }
-  const search = JSON.stringify({ total_count: 3, incomplete_results: true, items: [
-    { number: 1, title: "t", state: "open", repository_url: "https://api.github.com/repos/fixture/app", created_at: "c", pull_request: { merged_at: null }, user: { login: "fixture", type: "User" } },
-    { number: 2, repository_url: "https://api.github.com/repos/fixture/app", pull_request: {} },
-    { number: 3, repository_url: "https://evil.example/repos/fixture/app", pull_request: {} },
-    { number: 4, repository_url: "https://api.github.com/repos/fixture/app" },
-  ] });
-  assert.equal(web.shapePublicSearch(search), main.shapePublicSearch(search));
-  assert.throws(() => web.shapePublicSearch("{}"));
-  const empty = (flag) => JSON.parse(web.shapePublicSearch(JSON.stringify({ items: [], total_count: 0, incomplete_results: flag })));
-  assert.equal(empty(undefined).incomplete, true);
-  assert.equal(empty(false).incomplete, false);
-});
-
-test("the web build opens the same links main.js opens", () => {
-  for (const id of [...Object.keys(READING), "unknown", "__proto__", 1]) {
-    assert.equal(web.readingUrl(id), main.readingUrl(id), String(id));
-  }
-  for (const [repo, number] of [["fixture/app", null], ["fixture/app", 7], ["fixture/app", 0], ["fixture/..", null], ["a/b/c", 1], ["javascript:x/y", null], [1, null], ["fixture/app", 2 ** 31]]) {
-    assert.equal(web.githubPageUrl(repo, number), main.githubPageUrl(repo, number), `${repo} ${number}`);
-  }
+  const repos = JSON.stringify([{ full_name: "fixture/app", secret: 1 }, { full_name: "fixture/.." }]);
+  assert.deepEqual(JSON.parse(main.shapeBody("ownedRepos", repos)).map((r) => [r.full_name, r.secret]), [["fixture/app", undefined]]);
 });
 
 test("the web bridge has the preload bridge's methods and refuses token work", async () => {
@@ -104,7 +78,7 @@ test("the web bridge has the preload bridge's methods and refuses token work", a
 
 test("only a literal repository can narrow authored searches in public and signed-in views", () => {
   const args = { login: "fixture", page: 1, repo: "org/tool" };
-  const publicSearch = (repo) => web.publicRequest("authoredPullRequests", { ...args, repo }, "fixture");
+  const publicSearch = (repo) => rules.publicRequest("authoredPullRequests", { ...args, repo }, "fixture");
   const signedSearch = (repo) => main.githubRequest("authoredPullRequests", { ...args, repo });
   const query = new URL(publicSearch(args.repo).route, "https://api.github.com").searchParams.get("q");
   assert.match(query, /^author:fixture is:pr is:public created:>=\d{4}-\d{2}-\d{2} repo:org\/tool$/);

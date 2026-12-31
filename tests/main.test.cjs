@@ -262,6 +262,28 @@ test("quit waits for a pending suggestion state write", async (t) => {
   assert.equal(await quit.promise, true);
 });
 
+test("a traffic read saves zero for the days GitHub left out, and a refused read saves no day", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const day = (back) => new Date(Date.now() - back * 864e5).toISOString().slice(0, 10);
+  const { invoke } = await start(t, profile, (url) => {
+    if (isUser(url)) return Response.json({ id: 1, login: "fixture" });
+    if (url.includes("/fixture/read/traffic/views")) return Response.json({ count: 7, uniques: 2, views: [{ timestamp: `${day(3)}T00:00:00Z`, count: 7, uniques: 2 }] });
+    if (url.includes("/traffic/")) return new Response("", { status: 502 });
+    return Response.json([{ full_name: "fixture/read", stargazers_count: 1, forks_count: 0 }, { full_name: "fixture/refused", stargazers_count: 1, forks_count: 0 }]);
+  });
+  await invoke("sign-in", token);
+  await invoke("github", "profile");
+  assert.equal((await invoke("history-setting", true)).ok, true);
+  await invoke("github", "ownedRepos");
+  assert.equal((await invoke("github", "traffic", { repo: "fixture/read", kind: "views" })).ok, true);
+  assert.equal((await invoke("github", "traffic", { repo: "fixture/refused", kind: "views" })).ok, false);
+  const { repos } = await invoke("history");
+  const saved = repos["fixture/read"].views;
+  assert.deepEqual([Object.keys(saved).length, saved[day(3)], saved[day(0)], saved[day(13)], saved[day(14)]], [14, [7, 2], [0, 0], [0, 0], undefined]);
+  assert.deepEqual([repos["fixture/refused"].views, Object.keys(repos["fixture/refused"].counts)], [{}, [day(0)]], "a star count alone marks no traffic day as read");
+});
+
 test("saved history retries a failed write with the pending snapshot", async (t) => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
   t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
