@@ -13,14 +13,14 @@ const web = path.join(root, "web");
 const out = path.resolve(process.argv[2] || path.join(root, "_site"));
 
 const COPY = [
-  [app, ["insights.js", "notes.js", "renderer.js", "styles.css"]],
+  [app, ["insights.js", "notes.js", "public-rules.js", "renderer.js", "styles.css"]],
   [web, ["desk-web.js", "web.css"]],
 ];
 
 const EDITS = [
   ["connect-src 'none'", "connect-src https://api.github.com"],
   ['<link rel="stylesheet" href="styles.css">', '<link rel="stylesheet" href="styles.css">\n  <link rel="stylesheet" href="web.css">'],
-  ['<script src="renderer.js"></script>', '<script src="desk-web.js"></script>\n  <script src="renderer.js"></script>'],
+  ['<script src="renderer.js"></script>', '<script src="public-rules.js"></script>\n  <script src="desk-web.js"></script>\n  <script src="renderer.js"></script>'],
   ['<p class="msg" id="signin-error" role="alert"></p>',
     '<p class="small muted web-note">This web version shows public activity only and keeps no token. The Activity Desk app for macOS adds the token views.</p>\n      <p class="msg" id="signin-error" role="alert"></p>'],
 ];

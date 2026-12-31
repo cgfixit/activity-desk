@@ -268,4 +268,15 @@ test("only a span connected to this refresh supplies current events", () => {
   assert.notDeepEqual(selections(stale), expected);
 });
 
+test("a page with an event that cannot be saved proves no span, and a head repository survives saving", () => {
+  const A = load();
+  const account = A.emptyAccount("me");
+  const event = (id, login, payload = {}) => ({ id, type: "PushEvent", created_at: `2026-03-01T00:00:0${id}Z`, repo: { name: "me/a" }, actor: { login }, payload });
+  const head = { ref: "x", repo: { name: "proj", url: "https://api.github.com/repos/me/proj" } };
+  const runs = {};
+  A.recordPage(account, runs, "any", { page: 1, events: [event("3", "me", { pull_request: { head } }), event("2", "bad_login"), event("1", "me")], more: false, readAt: Date.parse("2026-03-02T00:00:00Z"), via: "any" });
+  assert.deepEqual([account.spans.length, Object.keys(account.events).length, Object.keys(runs).length], [0, 2, 0]);
+  assert.equal(account.events["3"].payload.pull_request.head.repo.full_name, "me/proj");
+});
+
 module.exports = { check, load, run, STEPS, apply, makeWorld, feedAt };

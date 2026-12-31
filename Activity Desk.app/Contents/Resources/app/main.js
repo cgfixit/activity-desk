@@ -15,7 +15,9 @@ const API = "https://api.github.com";
 const { READING, REVIEW_EXPERIMENTS, REVIEW_RATINGS, REVIEW_LIMIT, weekOf, reviewKey, hasResponse, updateFeedback } =
   require(path.join(__dirname, "insights.js"));
 const archive = require(path.join(__dirname, "archive.js"));
-const READING_HOSTS = new Set(["docs.github.com", "github.com", "google.github.io", "chaoss.community", "doi.org", "dora.dev", "code.claude.com"]);
+// The public read and link rules, shared with the GitHub Pages build.
+const rules = require(path.join(__dirname, "public-rules.js"));
+const { REPO_NAME, AUTHORED_DAYS, RATE_RESOURCES, PUBLIC_LIMIT, validRepo, publicRequest, shapePublicSearch, githubPageUrl } = rules;
 
 const DOCUMENT = pathToFileURL(path.join(__dirname, "index.html")).href;
 const singleInstance = app.requestSingleInstanceLock();
@@ -1004,8 +1006,6 @@ function readPublicLogin() {
 }
 const forgetPublicLogin = () => fs.rmSync(path.join(app.getPath("userData"), PUBLIC_FILE), { force: true });
 
-const PUBLIC_LIMIT = "GitHub's hourly limit for requests without a token was reached. Try again later, or sign in with a token.";
-
 handle("browse", (login) => withCredentials(async () => {
   const value = typeof login === "string" ? login.trim().replace(/^@/, "") : "";
   if (!LOGIN.test(value)) return { ok: false, error: "That does not look like a GitHub username." };
@@ -1041,52 +1041,6 @@ handle("browse", (login) => withCredentials(async () => {
   publicUser = { id: found.id, login: found.login };
   return { ok: true, id: found.id, login: found.login };
 }));
-
-// The reads the public view may make, each for the saved username only.
-function publicRequest(operation, args, login) {
-  const mine = (value) => typeof value === "string" && value.toLowerCase() === login.toLowerCase();
-  switch (operation) {
-    case "profile": return { route: `/users/${login}` };
-    case "events": {
-      const { login: asked, page } = args || {};
-      if (mine(asked) && Number.isInteger(page) && page >= 1 && page <= 3) return { route: `/users/${login}/events/public?per_page=100&page=${page}` };
-      break;
-    }
-    case "ownedRepos": return { route: `/users/${login}/repos?type=owner&sort=pushed&per_page=100` };
-    // Public pull requests the username opened in the authored window, by GitHub's issue search. Search has
-    // its own limit without a token, 10 requests a minute, apart from the 60 an hour for other reads.
-    case "authoredPullRequests": {
-      const { login: asked, page, repo } = args || {};
-      if (!mine(asked) || !Number.isInteger(page) || page < 1 || page > 3 || (repo !== undefined && !validRepo(repo))) break;
-      const since = new Date(Date.now() - AUTHORED_DAYS * 864e5).toISOString().slice(0, 10);
-      const q = encodeURIComponent(`author:${login} is:pr is:public created:>=${since}${repo ? ` repo:${repo}` : ""}`);
-      return { route: `/search/issues?q=${q}&sort=created&order=desc&per_page=100&page=${page}` };
-    }
-    case "rateLimit": return { route: "/rate_limit" };
-  }
-  return null;
-}
-
-// A public search page reduced to what a pull request record needs. Search returns no reviews, sizes,
-// branches, or commits, so the window marks those unknown rather than zero.
-function shapePublicSearch(body) {
-  const data = JSON.parse(body);
-  if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.total_count) || data.total_count < 0) {
-    throw new Error("Invalid public search response.");
-  }
-  const repoOf = (url) => {
-    const match = typeof url === "string" ? /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/.exec(url) : null;
-    return match && validRepo(match[1]) ? match[1] : null;
-  };
-  const items = data.items.filter((i) => i?.pull_request && Number.isSafeInteger(i.number) && i.number > 0 && repoOf(i.repository_url)
-    && typeof i.title === "string" && (i.state === "open" || (i.state === "closed" && (i.pull_request.merged_at === null
-      || Number.isFinite(Date.parse(i.pull_request.merged_at)))))).map((i) => ({
-    repo: repoOf(i.repository_url), number: i.number, title: i.title, state: i.state,
-    draft: Boolean(i.draft), createdAt: i.created_at, closedAt: i.closed_at || null, mergedAt: i.pull_request.merged_at || null,
-    author: typeof i.user?.login === "string" ? i.user.login : null, authorType: typeof i.user?.type === "string" ? i.user.type : null,
-  }));
-  return JSON.stringify({ total: data.total_count, incomplete: data.incomplete_results !== false, dropped: data.items.length - items.length, items });
-}
 
 async function publicRead(operation, args, login, signal) {
   const request = publicRequest(operation, args, login);
@@ -1241,18 +1195,7 @@ handle("open-token-page", async (kind = "fine-grained") => {
   return { ok: true };
 });
 
-// Opens a further-reading link in the browser. Only catalogued ids on allowlisted HTTPS hosts open.
-function readingUrl(id) {
-  if (typeof id !== "string" || !Object.hasOwn(READING, id)) return null;
-  let url;
-  try {
-    url = new NodeURL(READING[id].url);
-  } catch {
-    return null;
-  }
-  const plain = url.protocol === "https:" && !url.username && !url.password && !url.port;
-  return plain && READING_HOSTS.has(url.hostname) ? url.href : null;
-}
+const readingUrl = (id) => rules.readingUrl(id, READING);
 
 handle("open-reading", async (id) => {
   const url = readingUrl(id);
@@ -1260,19 +1203,6 @@ handle("open-reading", async (id) => {
   await shell.openExternal(url);
   return { ok: true };
 });
-
-// A repository, or an issue or pull request in it, on github.com. The window sends only a repository
-// name and an optional number; the URL is built here, on github.com only, and nothing else is accepted.
-// /issues/<n> also reaches a pull request: GitHub redirects it.
-function githubPageUrl(repo, number) {
-  if (typeof repo !== "string") return null;
-  const [owner, name, extra] = repo.split("/");
-  if (extra !== undefined || !REPO_NAME.test(owner || "") || !REPO_NAME.test(name || "") ||
-      [owner, name].some((part) => part === "." || part === "..")) return null;
-  if (number !== null && number !== undefined && !(Number.isInteger(number) && number >= 1 && number <= 2147483647)) return null;
-  const url = new URL(`https://github.com/${owner}/${name}${number ? `/issues/${number}` : ""}`);
-  return url.hostname === "github.com" && url.protocol === "https:" ? url.href : null;
-}
 
 handle("open-github", async (repo, number) => {
   const url = githubPageUrl(repo, number);
@@ -1296,12 +1226,11 @@ const YEAR_QUERY = `query {
   }
 }`;
 
-const REPO_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 // When each review clock starts: a draft marked ready for review, and who was asked to review and when.
 // Only a requested user's login is read. A team request is known by its type alone, since team details
 // can need organization access the token may not have.
 const REQUEST_FIELDS = "createdAt requestedReviewer { __typename ... on User { login } }";
-const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additions deletions headRefName
+const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additions deletions headRefName headRepository { nameWithOwner }
   author { __typename login } mergedBy { login }
   reviews(first: 10) { totalCount nodes { submittedAt state author { __typename login } } }
   timelineItems(first: 10, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT]) { nodes {
@@ -1346,8 +1275,6 @@ const CONVERSATIONS_QUERY = `query ($issues: String!, $pullRequests: String!) {
 }`;
 const CONVERSATION_DAYS = 30;
 
-// Pull requests the user authored in a recent window, found by search instead of the Events feed.
-const AUTHORED_DAYS = 90;
 const AUTHORED_QUERY = `query ($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 100, after: $after) {
     issueCount
@@ -1381,7 +1308,6 @@ const REQUESTED_QUERY = `query ($q: String!) {
 }`;
 const CURSOR = /^[A-Za-z0-9+/=_:-]{1,256}$/;
 const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
-const RATE_RESOURCES = ["core", "graphql"];
 
 // Calendar years of contributions, batched into one GraphQL request with an alias per year.
 // GitHub limits a contributionsCollection range to one year, so each alias covers one calendar year.
@@ -1390,13 +1316,6 @@ const HISTORY_FIELDS = `totalCommitContributions totalIssueContributions totalPu
   totalPullRequestReviewContributions restrictedContributionsCount
   contributionCalendar { totalContributions weeks { contributionDays { date contributionCount } } }`;
 const TRAFFIC_ROUTES = { views: "views?per=day", clones: "clones?per=day", referrers: "popular/referrers" };
-
-function validRepo(value) {
-  if (typeof value !== "string") return false;
-  const [owner, repo, extra] = value.split("/");
-  // Names made only of dots would turn into path segments that leave /repos/{owner}/{repo}.
-  return extra === undefined && [owner, repo].every((part) => part && REPO_NAME.test(part) && !/^\.+$/.test(part));
-}
 
 function githubRequest(operation, args) {
   switch (operation) {
@@ -1563,13 +1482,6 @@ const SEVERITIES = ["critical", "high", "medium", "low"];
 // Reduces a response to the fields the renderer uses, the same way with or without a token.
 // `search` keeps the search limit too, which only the public view spends.
 function shapeBody(operation, body, { search = false } = {}) {
-  if (operation === "ownedRepos") {
-    const repos = JSON.parse(body);
-    return JSON.stringify((Array.isArray(repos) ? repos : []).filter((r) => validRepo(r?.full_name)).map((r) => ({
-      full_name: r.full_name, private: Boolean(r.private), fork: Boolean(r.fork), archived: Boolean(r.archived),
-      stargazers_count: r.stargazers_count, forks_count: r.forks_count, pushed_at: r.pushed_at,
-    })));
-  }
   if (operation === "dependabotAlerts") {
     const alerts = JSON.parse(body);
     return JSON.stringify((Array.isArray(alerts) ? alerts : []).filter((a) => a?.state === "open").map((a) => {
@@ -1588,18 +1500,7 @@ function shapeBody(operation, body, { search = false } = {}) {
     const stars = JSON.parse(body);
     return JSON.stringify(Array.isArray(stars) ? stars.map((s) => typeof s?.starred_at === "string" ? s.starred_at : null) : null);
   }
-  if (operation === "rateLimit") {
-    const resources = JSON.parse(body)?.resources || {};
-    const kept = {};
-    for (const name of search ? [...RATE_RESOURCES, "search"] : RATE_RESOURCES) {
-      const r = resources[name];
-      if (r && [r.limit, r.remaining, r.used, r.reset].every(Number.isFinite)) {
-        kept[name] = { limit: r.limit, remaining: r.remaining, used: r.used, reset: r.reset };
-      }
-    }
-    return JSON.stringify({ resources: kept });
-  }
-  return body;
+  return rules.shapeBody(operation, body, { search });
 }
 
 handle("github", async (operation, args, slot) => {

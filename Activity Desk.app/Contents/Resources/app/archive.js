@@ -52,11 +52,12 @@ function cleanEvent(e) {
       typeof e.created_at !== "string" || !ISO_TIME.test(e.created_at) || !Number.isFinite(timeOf(e)) ||
       typeof e.repo?.name !== "string" || !REPO.test(e.repo.name) ||
       typeof e.actor?.login !== "string" || !LOGIN.test(e.actor.login)) return null;
-  return {
-    id: e.id, type: e.type, created_at: e.created_at, public: e.public !== false,
-    repo: { name: e.repo.name }, actor: { login: e.actor.login },
-    payload: e.payload && typeof e.payload === "object" ? bounded(e.payload, 1) : {},
-  };
+  const payload = e.payload && typeof e.payload === "object" ? bounded(e.payload, 1) : {};
+  // bounded() drops API links, and a link is all an event says about a pull request's head repository.
+  const head = payload.pull_request?.head?.repo;
+  const name = /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/.exec(e.payload?.pull_request?.head?.repo?.url)?.[1];
+  if (head && name && REPO.test(name)) head.full_name = name;
+  return { id: e.id, type: e.type, created_at: e.created_at, public: e.public !== false, repo: { name: e.repo.name }, actor: { login: e.actor.login }, payload };
 }
 
 const emptyAccount = (login) => ({ login, events: {}, spans: [] });
@@ -110,10 +111,13 @@ function pageCoverage(runs, key, { page, events, more, readAt, via }, feed = FEE
 
 // Saves one page's events and the span it proves. Returns true when anything changed.
 function recordPage(account, runs, key, page, feed = FEED) {
-  const cover = pageCoverage(runs, key, page, feed);
+  const cleaned = page.events.map(cleanEvent);
+  // A page with an event that cannot be saved proves no span, and the run it belongs to ends there.
+  const whole = !cleaned.includes(null);
+  if (!whole) delete runs[key];
+  const cover = whole ? pageCoverage(runs, key, page, feed) : null;
   let changed = false;
-  for (const raw of page.events) {
-    const e = cleanEvent(raw);
+  for (const e of cleaned) {
     if (!e) continue;
     const before = account.events[e.id];
     if (!before || JSON.stringify(before) !== JSON.stringify(e)) { account.events[e.id] = e; changed = true; }

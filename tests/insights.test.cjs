@@ -408,8 +408,8 @@ test("checks group gaps and size correlations against random regrouping", () => 
   const merged = (n, ref, hours, lines) => [`me/app#${n}`, { title: "t", repo: "me/app", number: n, merged: true, state: "MERGED", headRef: ref,
     reviews: ref.startsWith("claude/") ? 0 : 1, createdAt: at(0), mergedAt: at(hours), additions: lines, deletions: 0 }];
   const small = insights.summarizePrPatterns(Object.fromEntries([1, 2, 3].map((n) => merged(n, "claude/a", 1, 10)).concat([4, 5, 6].map((n) => merged(n, "fix/b", 10, 10)))));
-  assert.ok(small.agentGapP > 0.05 && small.agentGapP < 0.2, `3 v 3 separates in 2 of 20 splits, got ${small.agentGapP}`);
-  assert.match(insights.deriveObservations({ prs: small }).find((o) => o.title.startsWith("Agent PRs merged")).detail, /may be chance/);
+  assert.equal(small.agentGapP, null, "3 v 3 separates in 2 of 20 splits at best, so it can never pass");
+  assert.match(insights.deriveObservations({ prs: small }).find((o) => o.title.startsWith("Agent PRs merged")).detail, /Too few merges to tell this from chance/);
   const wide = insights.summarizePrPatterns(Object.fromEntries(Array.from({ length: 16 }, (_, i) => merged(i + 1, i < 8 ? "codex/a" : "fix/b", i < 8 ? 1 + i / 10 : 20 + i, 10))));
   assert.ok(wide.agentGapP < 0.01);
 
@@ -1260,7 +1260,7 @@ test("agent work: share, per-agent outcomes, AI review, operator wait, fan-out, 
 test("working alone, review findings and cards point at AI review and checks, not at a colleague", () => {
   const { observations, suggestions, chance } = agentAccount();
   assert.ok(chance.entries.some((e) => e.key === "agent-trend") && chance.entries.some((e) => e.key === "agent-versus"));
-  assert.ok(chance.entries.some((e) => e.key === "rework:ai-review"), "the AI review comparison joins the page's chance budget");
+  assert.equal(chance.entries.some((e) => e.key === "rework:ai-review"), false, "4 follow-ups in 14 and 14 can never pass, so it takes no share of the bar");
   const solo = observations.find((o) => o.title === "You are the only person reviewing your merges");
   assert.match(solo.detail, /14 of 28 merges had an AI review before merging \(Copilot 8, Codex 6\)/);
   assert.match(solo.detail, /\(no AI review before merging\) against .* \(AI-reviewed before merging\)/, "acronyms keep their case mid-sentence");
@@ -1368,4 +1368,41 @@ test("solo wording names the one other reviewer instead of saying nobody reviews
   assert.ok(insights.deriveObservations({ agents }).some((o) => o.title === "Almost no one else reviews your merges"));
   const s = insights.deriveSuggestions({ login: "me", agents, review: insights.summarizeReviewFlow(info, "me") });
   assert.match(s.checked.find((c) => c.id === "faster-first-review").detail, /Another person reviewed only 1 of your 10 merges/);
+});
+
+test("token headers: expiry, write scopes, and accepted permissions", () => {
+  assert.equal(insights.parseTokenExpiry("2026-12-01 00:00:00 UTC").toISOString(), "2026-12-01T00:00:00.000Z");
+  assert.equal(insights.parseTokenExpiry("2026-12-01 00:00:00 -0500").toISOString(), "2026-12-01T05:00:00.000Z");
+  assert.equal(insights.parseTokenExpiry(""), null);
+  assert.deepEqual(insights.classicScopes("notifications, read:org, read:ssh_signing_key, read:network_configurations, user:email").write, []);
+  for (const scope of ["repo", "repo:status", "repo_deployment", "write:repo_hook", "delete:packages", "security_events", "a:new_scope"]) {
+    assert.deepEqual(insights.classicScopes(scope).write, [scope], scope);
+  }
+  assert.equal(insights.parseAcceptedPermissions("contents=read; issues=read, pull_requests=read").length, 2);
+});
+
+test("chance checks stop at the first one that fails the shared bar", () => {
+  // Bars for three checks: 0.0167, 0.025, 0.05. The second fails, so the third does not pass at 0.045.
+  const budget = insights.chanceBudget({ prs: { agentGapP: 0.001, agentReviewP: 0.04, sizeVsTime: { p: 0.045 } } });
+  assert.deepEqual(budget.entries.map((e) => e.clear), [true, false, false]);
+});
+
+test("a contribution calendar that ends a day before or after the local date keeps all 30 days and the streak", () => {
+  const days = Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10), contributionCount: 1 }));
+  const calendar = { contributionCalendar: { weeks: [{ contributionDays: days }] } };
+  for (const today of ["2026-02-28", "2026-03-01", "2026-03-02"]) {
+    const year = insights.summarizeContributions(calendar, today);
+    assert.deepEqual([year.last30, year.currentStreak], [30, 60], today);
+  }
+});
+
+test("a fork branch is matched to the pull request it opened upstream", () => {
+  const events = [
+    { id: "1", type: "CreateEvent", created_at: "2026-03-01T00:00:00Z", repo: { name: "me/proj" }, payload: { ref_type: "branch", ref: "fix/a" } },
+    { id: "2", type: "PullRequestEvent", created_at: "2026-03-02T00:00:00Z", repo: { name: "up/proj" },
+      payload: { action: "opened", number: 7, pull_request: { head: { ref: "fix/a", repo: { name: "proj", url: "https://api.github.com/repos/me/proj" } } } } },
+  ];
+  const now = "2026-03-10T00:00:00Z";
+  assert.deepEqual(insights.summarizeFollowThrough(events, {}, now).withoutPr, []);
+  assert.deepEqual(insights.summarizeFollowThrough([events[0]], { x: { title: "t", repo: "up/proj", headRepo: "me/proj", headRef: "fix/a" } }, now).withoutPr, []);
 });
