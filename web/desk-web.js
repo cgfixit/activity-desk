@@ -8,7 +8,7 @@
 const { AUTHORED_DAYS, PUBLIC_LIMIT, publicRequest, shapePublicSearch, shapeBody, githubPageUrl } = window.DeskPublicRules;
 
 const API = "https://api.github.com";
-const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|[-_](?=[A-Za-z0-9])){0,38}$/;
 const LOGIN_KEY = "desk.web.publicLogin";
 const WEB_ONLY = "The web version shows public activity only. Use the Activity Desk app on a Mac to sign in with a token.";
 const NEEDS_TOKEN = "This needs a token. A username alone does not show whose saved data to open.";

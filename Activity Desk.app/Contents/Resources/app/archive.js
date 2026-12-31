@@ -23,7 +23,7 @@ const ITEMS = 100;
 const EVENT_ID = /^\d{1,20}$/;
 const EVENT_TYPE = /^[A-Za-z]{1,40}$/;
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
-const LOGIN = /^[A-Za-z0-9-]{1,39}(\[bot\])?$/;
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|[-_](?=[A-Za-z0-9])){0,38}(\[bot\])?$/;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 const timeOf = (event) => Date.parse(event.created_at);
