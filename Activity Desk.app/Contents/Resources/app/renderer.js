@@ -2234,9 +2234,7 @@ function footprintInsights(f) {
     ? `Last 28 days: <strong>${fmt(f.trend.last)}</strong> views, against ${fmt(f.trend.prev)} in the 28 before.`
     : f.coveredDays >= 56
       ? `A four-week comparison needs every one of the last 56 days read for each repository; ${fmt(f.gaps)} ${f.gaps === 1 ? "was" : "were"} not.`
-      : f.savedGaps
-        ? `A four-week comparison needs 56 days of saved history; ${fmt(f.savedGaps)} ${f.savedGaps === 1 ? "day was" : "days were"} not read.`
-        : `A four-week comparison needs 56 days of saved history; ${fmt(f.coveredDays)} ${f.coveredDays === 1 ? "day is" : "days are"} covered so far.`;
+      : `A four-week comparison needs 56 days of saved history; ${fmt(f.readDays)} ${f.readDays === 1 ? "day is" : "days are"} covered so far.`;
 
   const refs = f.referrers.slice(0, 6).map((r) => [r.referrer, r.count]);
   const newRefs = f.newReferrers.slice(0, 5).map((r) => `<li><strong>${esc(r.referrer)}</strong> · ${esc(shortRepo(r.repo))} · first seen ${esc(r.first)}</li>`).join("");

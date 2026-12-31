@@ -886,7 +886,7 @@ test("a token that expires in one day says day, not days", async () => {
   assert.doesNotMatch(html, /\(in 1 days\)/);
 });
 
-test("the footprint note reports unread days instead of days since the first save", async () => {
+test("the footprint note counts read days instead of days since the first save", async () => {
   const desk = loadRenderer();
   await settle();
   const now = "2026-11-26T12:00:00Z";
@@ -916,7 +916,13 @@ test("the footprint note reports unread days instead of days since the first sav
   desk.setState({ savedHistory: { enabled: true, repos: { "me/a": { views: short } } } });
   const shortGap = desk.footprintHtml();
   assert.doesNotMatch(shortGap, /40 days are covered so far/);
-  assert.match(shortGap, /1 day was not read/);
+  assert.doesNotMatch(shortGap, /1 day was not read/);
+  assert.match(shortGap, /39 days are covered so far/);
+
+  const solid = {};
+  for (let o = 39; o >= 14; o -= 1) solid[day(o)] = [10, 5];
+  desk.setState({ savedHistory: { enabled: true, repos: { "me/a": { views: solid } } } });
+  assert.match(desk.footprintHtml(), /40 days are covered so far/);
 });
 
 test("a failed saved-events level change keeps the previous archive card and shows the error", async () => {

@@ -4954,8 +4954,8 @@ function summarizeFootprint(fp, saved, now) {
   // The trend compares two full four-week windows, so every day in both must have been read.
   let gaps = 0;
   for (let d = 0; d < 56; d += 1) if (!read(dayKey(d))) gaps += 1;
-  let savedGaps = 0;
-  for (let d = 0; d < coveredDays; d += 1) if (!read(dayKey(d))) savedGaps += 1;
+  let readDays = 0;
+  for (let d = 0; d < coveredDays; d += 1) if (read(dayKey(d))) readDays += 1;
   let trend = null;
   if (coveredDays >= 56 && !gaps) {
     const range = (from, to) => { let n = 0; for (let d = from; d < to; d += 1) n += daily.get(dayKey(d)) || 0; return n; };
@@ -5030,7 +5030,7 @@ function summarizeFootprint(fp, saved, now) {
       newReferrers.slice(0, 4).map((x) => `${x.referrer} → ${x.repo.split("/")[1]} (${x.first})`).join(", "));
   }
 
-  return { rows, totals, weeks, coveredDays, gaps, savedGaps, firstSaved, trend, referrers, newReferrers, historyStart, findings };
+  return { rows, totals, weeks, coveredDays, gaps, readDays, firstSaved, trend, referrers, newReferrers, historyStart, findings };
 }
 
 // ---------- Contribution history across calendar years ----------
