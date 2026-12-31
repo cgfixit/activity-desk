@@ -1000,6 +1000,30 @@ test("weekly feedback survives a restart separately from card actions, other acc
   assert.equal((await back.invoke("cards")).cards.one.state, "trying");
 });
 
+test("managed-enterprise logins with an underscore can sign in and browse, and invalid names stay rejected", async (t) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  const { invoke, calls } = await start(t, profile, (url) => {
+    if (isUser(url)) return Response.json({ id: 9, login: "mona_acme" });
+    if (url.endsWith("/users/mona_acme")) {
+      return Response.json({ id: 9, login: "mona_acme", name: "Mona", type: "User", created_at: "2020-01-01T00:00:00Z", followers: 1, public_repos: 0 });
+    }
+    return new Response("[]");
+  });
+  assert.equal((await invoke("sign-in", token)).ok, true);
+  assert.equal((await invoke("github", "profile")).ok, true);
+  assert.equal((await invoke("github", "events", { login: "mona_acme", page: 1 })).ok, true);
+  assert.equal((await invoke("github", "conversations", { login: "mona_acme" })).ok, true);
+  assert.equal((await invoke("github", "events", { login: "../foo", page: 1 })).status, 400);
+  assert.equal((await invoke("github", "conversations", { login: "bad space" })).status, 400);
+  assert.equal((await invoke("sign-out")).ok, true);
+  assert.deepEqual(await invoke("browse", "mona_acme"), { ok: true, id: 9, login: "mona_acme" });
+  for (const name of ["../foo", "bad space", "", "foo/bar"]) {
+    assert.match((await invoke("browse", name)).error, /does not look like/, name);
+  }
+  assert.equal(calls.some((c) => String(c.url).includes("/users/../")), false);
+});
+
 test("recovered weekly feedback cannot replace a newer answer or restore one that was cleared", async (t) => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "activity-desk-"));
   t.after(() => fs.rmSync(profile, { recursive: true, force: true }));

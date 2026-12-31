@@ -76,6 +76,19 @@ test("the web bridge has the preload bridge's methods and refuses token work", a
   assert.equal((await desk.github("profile")).status, 401);
 });
 
+test("the web public view accepts a managed-enterprise username and still rejects invalid names", async () => {
+  const web = loadWeb(async (url) => {
+    if (String(url).endsWith("/users/mona_acme")) {
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id: 9, login: "mona_acme", type: "User" }) };
+    }
+    return { ok: false, status: 404, headers: { get: () => null }, body: { cancel: async () => {} } };
+  });
+  assert.deepEqual(plain(await web.browse("mona_acme")), { ok: true, id: 9, login: "mona_acme" });
+  for (const name of ["../foo", "bad space", "", "foo/bar"]) {
+    assert.match((await web.browse(name)).error, /does not look like/, name);
+  }
+});
+
 test("only a literal repository can narrow authored searches in public and signed-in views", () => {
   const args = { login: "fixture", page: 1, repo: "org/tool" };
   const publicSearch = (repo) => rules.publicRequest("authoredPullRequests", { ...args, repo }, "fixture");

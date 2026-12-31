@@ -274,9 +274,17 @@ test("a page with an event that cannot be saved proves no span, and a head repos
   const event = (id, login, payload = {}) => ({ id, type: "PushEvent", created_at: `2026-03-01T00:00:0${id}Z`, repo: { name: "me/a" }, actor: { login }, payload });
   const head = { ref: "x", repo: { name: "proj", url: "https://api.github.com/repos/me/proj" } };
   const runs = {};
-  A.recordPage(account, runs, "any", { page: 1, events: [event("3", "me", { pull_request: { head } }), event("2", "bad_login"), event("1", "me")], more: false, readAt: Date.parse("2026-03-02T00:00:00Z"), via: "any" });
+  A.recordPage(account, runs, "any", { page: 1, events: [event("3", "me", { pull_request: { head } }), event("2", "bad login"), event("1", "me")], more: false, readAt: Date.parse("2026-03-02T00:00:00Z"), via: "any" });
   assert.deepEqual([account.spans.length, Object.keys(account.events).length, Object.keys(runs).length], [0, 2, 0]);
   assert.equal(account.events["3"].payload.pull_request.head.repo.full_name, "me/proj");
+});
+
+test("saved events keep a managed-enterprise login and still drop names that are not GitHub logins", () => {
+  const A = load();
+  const event = (login) => ({ id: "1", type: "PushEvent", created_at: "2026-03-01T00:00:00Z", repo: { name: "me/a" }, actor: { login }, payload: {} });
+  assert.equal(A.cleanEvent(event("mona_acme")).actor.login, "mona_acme");
+  assert.equal(A.cleanEvent(event("dependabot[bot]")).actor.login, "dependabot[bot]");
+  for (const login of ["../foo", "bad login", "", "foo/bar"]) assert.equal(A.cleanEvent(event(login)), null, login);
 });
 
 module.exports = { check, load, run, STEPS, apply, makeWorld, feedAt };
