@@ -465,7 +465,8 @@ async function loadFootprint(account) {
       await read(repos[0]);
     } catch (error) {
       if (error.message === "Session changed.") throw error;
-      fp.denied = error.message;
+      if ([401, 403, 404].includes(error.status)) fp.denied = error.message;
+      else fp.issues.push(`${repos[0].full_name}: ${error.message}`);
     }
     if (!fp.denied) {
       await mapLimit(repos.slice(1), TRAFFIC_CONCURRENCY, (r) => read(r).catch((error) => {
@@ -844,7 +845,7 @@ async function refresh() {
     const notesTask = account.notes?.userId === user.id && !account.notes.failed ? null : window.desk.notes();
     const footprintTask = loadFootprint(account);
     const healthTask = footprintTask.then(({ fp }) => loadRepoHealth(account, fp.repos));
-    const [notes, year, prs, talk, authored, footprint, yearsResult, reviewedResult, notebook, cardStates, asks, health] = await Promise.allSettled([
+    const [notes, year, prs, talk, authored, footprint, yearsResult, reviewedResult, notebook, asks, health] = await Promise.allSettled([
       classic ? api(account, "notifications") : null,
       yearTask,
       lookupTask,
@@ -854,14 +855,15 @@ async function refresh() {
       historyTask,
       reviewedTask,
       notesTask,
-      window.desk.cards(),
       loadReviewRequests(account, user.login),
       healthTask,
     ]);
     if (account !== state) return;
     if (notesTask) account.notes = notesFrom(notebook.value, user.id);
-    // Suggestion card states belong to the signed-in account; a failed read shows every card.
-    const cardRead = cardStates.value;
+    // Suggestion card states belong to the signed-in account; a failed read shows every card. They are
+    // read after everything else, so a card set aside during this refresh stays set aside.
+    const cardRead = await window.desk.cards().catch(() => undefined);
+    if (account !== state) return;
     account.cards = cardRead?.ok ? cardRead.cards : {};
     account.feedback = cardRead?.ok ? cardRead.feedback : null;
     account.feedbackError = null;
@@ -1261,7 +1263,7 @@ function renderOverview(c) {
   const kpis = [
     ["Contribution year", year ? fmt(year.total) : "—", year ? `${fmt(year.activeDays)} active days of ${fmt(year.dayCount)} · streak ${fmt(year.currentStreak)} d` : esc(state.errors.year || "")],
     ["Waiting on you", waitingParts.length ? fmt(w.count) : "—", waitingParts.length ? esc(waitingParts.join(" · ")) : esc(state.public ? "Needs a token." : "Sources did not load.")],
-    ["Time to merge", base ? esc(I.durationLabel(base.medianHours)) : "—", base ? `Median of ${fmt(base.n)} ${state.public ? "public " : ""}merges in ${AUTHORED_DAYS} days · slowest quarter past ${esc(I.durationLabel(base.p75Hours))}` : "Needs six merges of yours."],
+    ["Time to merge", base ? esc(I.durationLabel(base.medianHours)) : "—", base ? `Median of ${fmt(base.n)} ${state.public ? "public " : ""}merges in ${AUTHORED_DAYS} days · slowest quarter past ${esc(I.durationLabel(base.p75Hours))}` : esc((!outcomes && state.errors.authored) || "Needs six merges of yours.")],
     ["Agent signals", ev.total ? pct(ev.agentShare) : "—", ev.agents.length ? ev.agents.slice(0, 3).map(([n, k]) => `${esc(n)} ${k}`).join(" · ") : "No matches in loaded events"],
   ];
   $("kpis").innerHTML = kpis.map(([label, value, sub]) =>
@@ -1775,7 +1777,7 @@ function patternInsights({ ev, pr, rhythm, sessions, prPatterns, trajectory, fol
       <article class="card"><h4>Work mix</h4>${sourceTag("Recent events")}${mixCard}</article>
       <article class="card insight-wide"><h4>Agent work</h4>${sourceTag("Pull requests you opened")}${agentCard(agents, chance)}</article>
       <article class="card"><h4>Merge patterns</h4>${sourceTag("Pull requests")}${prCard}</article>
-      <article class="card"><h4>Trajectory</h4>${sourceTag("Contribution year")}${trajectoryCard(trajectory)}</article>
+      <article class="card"><h4>Trajectory</h4>${sourceTag("Contribution year")}${trajectoryCard(trajectory, chance)}</article>
       <article class="card"><h4>Follow-through</h4>${sourceTag("Recent events")}${followCard(follow)}</article>
       <article class="card"><h4>After the merge</h4>${sourceTag("Pull requests you opened")}${reworkCard(outcomes, chance)}</article>
       <article class="card"><h4>Open work</h4>${sourceTag("Pull requests you opened")}${openWorkCard(outcomes, chance)}</article>
@@ -1990,7 +1992,7 @@ function reworkCard(o, budget) {
     ${r.unassigned.length ? `<p class="note">Check the diffs for ${r.unassigned.slice(0, 3).map((f) => `${openLink(f.repo, f.number)} (${fmt(f.candidates)} earlier ${f.candidates === 1 ? "merge" : "merges"})`).join(", ")}. These titles have no single matching reference and do not count against any merge.</p>` : ""}
     ${table}
     <p class="note">Settled merges are at least ${I.REWORK_HOURS / 24} days old. A fix or revert title must identify one earlier merge by number or exact quoted title in the same repository within ${I.REWORK_HOURS} hours. Timing alone never assigns a fix. Missing pull requests and unmentioned fixes can change the count. A title cannot prove a regression.
-      ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges and two merges were named."}</p>`;
+      ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges, two merges were named, and the split could pass a chance check."}</p>`;
 }
 
 // How much the user keeps open at once, and how open pull requests compare with their own merges.
@@ -2047,20 +2049,21 @@ function lifetimeCard(o) {
     <p class="note">An age is listed only while at least ${fmt(I.LIFETIME_MIN_WATCHED)} pull requests were watched past it. The last two share columns take the pull requests still open at that age and say how many had merged, and how many were still open, by ${esc(reach)}: the last age at which one finished while ${fmt(I.LIFETIME_MIN_WATCHED)} were still being watched. The rest had closed unmerged. One still open then may yet merge, so the merged share is what had happened by then, not what ever will. Both are given only where ${fmt(I.LIFETIME_MIN_WATCHED)} finished in between, and show — otherwise: a pull request that is still open says only that it lasted this long. The shares are estimates with no range attached. Draft time counts as open time. Pull requests known only from the Events feed are left out, since they were found by recent activity. The shares assume the pull requests you opened early and late in the window behave alike; a change in how you work partway through blurs them.</p>`;
 }
 
-function trajectoryCard(t) {
+function trajectoryCard(t, chance) {
   if (!t) return `<p class="note">${esc(state.errors.year || "The contribution calendar did not load.")}</p>`;
   if (!t.series.length) return '<p class="note">No full weeks in the returned calendar.</p>';
   const s = t.shift;
+  const clear = Boolean(s) && (chance ? s.big && I.passes(chance, "shift") : s.clear);
   const max = Math.max(1, ...t.series.map((w) => w.count));
   const cols = t.series.map((w, i) => {
-    const later = s && s.clear && i >= s.weeksBefore;
+    const later = clear && i >= s.weeksBefore;
     return `<span class="${later ? "after" : ""}" style="height:${Math.max(2, Math.round((w.count / max) * 100))}%" title="${esc(`Week of ${w.start}: ${fmt(w.count)}`)}"></span>`;
   }).join("");
   const perWeek = (x) => (x >= 10 ? fmt(Math.round(x)) : x.toFixed(1));
   const odds = (o) => (o ? pct(o.rate) : "—");
   const shiftText = !s ? `A level-shift check needs at least 12 full weeks; ${fmt(t.weeks)} are available.`
-    : s.clear ? `The clearest shift came in the week of <strong>${esc(s.at)}</strong>: ${perWeek(s.before)} a week before, <strong>${perWeek(s.after)}</strong> a week since.`
-    : `No clear shift. The best split, in the week of ${esc(s.at)}, moves from ${perWeek(s.before)} to ${perWeek(s.after)} a week, which random reorderings of the same weeks match or exceed ${pct(1 - s.beaten)} of the time.`;
+    : clear ? `The clearest shift came in the week of <strong>${esc(s.at)}</strong>: ${perWeek(s.before)} a week before, <strong>${perWeek(s.after)}</strong> a week since.`
+    : `No clear shift. The best split, in the week of ${esc(s.at)}, moves from ${perWeek(s.before)} to ${perWeek(s.after)} a week, which random reorderings of the same weeks match or exceed ${pct(1 - s.beaten)} of the time.${s.clear ? " That does not clear the bar shared by every chance check on this page." : ""}`;
   return `
     ${stats([["Active the day after an active day", odds(t.afterActive)], ["Active the day after an idle day", odds(t.afterIdle)], ["Full weeks", fmt(t.weeks)]])}
     <div class="weekly" role="img" aria-label="Weekly contribution totals, oldest first">${cols}</div>
@@ -2250,7 +2253,7 @@ function footprintInsights(f) {
         <p class="note">${trendText} GitHub keeps 14 days of traffic. Older weeks come from history saved on this Mac, and grey weeks have no data.</p>
       </article>
       <article class="card"><h4>Where visitors come from</h4>${sourceTag("Traffic, last 14 days")}
-        ${refs.length ? bars(refs) : '<p class="note">No referrers reported.</p>'}
+        ${refs.length ? bars(refs) : `<p class="note">${f.totals.withTraffic ? "No referrers reported." : "Referrers unavailable: traffic was not read."}</p>`}
         ${newRefs ? `<p class="note">First seen in the last 30 days:</p><ul class="plain">${newRefs}</ul>` : ""}
         <p class="note">Views from each referring site, summed across repositories. GitHub lists up to 10 per repository.</p>
       </article>
@@ -2441,7 +2444,11 @@ async function setCardState(key, next, days) {
 
 async function searchRepository(repo) {
   const account = state;
-  if (account.busy || !account.user) return;
+  if (!account.user) return;
+  if (account.busy) {
+    $("repository-status").textContent = "Wait for the refresh to finish, then search.";
+    return;
+  }
   const { user, suggestScope, refreshedAt } = account;
   const current = () => account === state && user === state.user && suggestScope === state.suggestScope && refreshedAt === state.refreshedAt;
   if (!/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repo) || repo.split("/").some((part) => /^\.+$/.test(part))) {
@@ -2681,8 +2688,13 @@ function feedbackPanel(sample, r) {
 
 async function saveResponse(item, focus) {
   const account = state;
-  if (account.feedbackPending || !account.feedback || account.busy) return;
+  if (account.feedbackPending || !account.feedback) return;
   const key = I.reviewKey(item);
+  if (account.busy) {
+    account.feedbackError = { key, message: "Wait for the refresh to finish, then choose again." };
+    renderSuggestions(computed());
+    return;
+  }
   const user = account.user.id;
   account.feedbackPending = key;
   account.feedbackError = null;
@@ -3123,7 +3135,7 @@ function tokenWarnings() {
     }
   }
   const scopes = I.classicScopes(state.tokenMeta?.classic?.scopes);
-  if (state.tokens.classic === "classic" && scopes?.write.length) {
+  if (state.tokens.classic && scopes?.write.length) {
     out.push({ title: "This classic token can make changes", detail: `Its ${scopes.write.join(", ")} ${scopes.write.length === 1 ? "scope allows" : "scopes allow"} writes. Activity Desk only reads, so ${dual(state) ? "a classic token with only the notifications scope" : "a read-only fine-grained token"} limits what a leaked copy could do.` });
   }
   for (const r of state.rateLimit?.resources || []) {
@@ -3674,6 +3686,8 @@ $("add-token-form").addEventListener("submit", async (event) => {
   const token = $("add-token").value;
   $("add-token").value = "";
   tokenMessage("Checking token with GitHub…", false);
+  // A refresh started now would race the one this save starts.
+  setBusy("Checking token with GitHub…");
   try {
     const result = await window.desk.signIn(token);
     if (account !== state) return;
@@ -3687,6 +3701,7 @@ $("add-token-form").addEventListener("submit", async (event) => {
     tokenMessage(`${result.replaced ? "Replaced" : "Saved"} the ${result.tokens[result.slot]} token for @${result.login}.${result.dropped ? ` GitHub rejected the saved ${result.dropped} token, so it was removed.` : ""}`, false);
     await refresh();
   } catch (error) {
+    if (account === state) setBusy("");
     if (account.public && state !== account && !state.user) {
       // The token was saved but its account did not load, so the sign-in screen takes over.
       showApp(false);

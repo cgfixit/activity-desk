@@ -1301,7 +1301,7 @@ const REPO_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 // Only a requested user's login is read. A team request is known by its type alone, since team details
 // can need organization access the token may not have.
 const REQUEST_FIELDS = "createdAt requestedReviewer { __typename ... on User { login } }";
-const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additions deletions headRefName
+const PR_FIELDS = `title state merged isDraft createdAt mergedAt closedAt additions deletions headRefName headRepository { nameWithOwner }
   author { __typename login } mergedBy { login }
   reviews(first: 10) { totalCount nodes { submittedAt state author { __typename login } } }
   timelineItems(first: 10, itemTypes: [READY_FOR_REVIEW_EVENT, REVIEW_REQUESTED_EVENT]) { nodes {

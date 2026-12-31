@@ -811,3 +811,61 @@ test("the weekly panel draws a routine range from a complete search and says why
   assert.match(capped, /No routine range for pull requests merged: needs a complete search/);
   assert.doesNotMatch(capped, /class="weekly routine"|routine-reading|a routine week runs from/);
 });
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+test("the window stays busy while a second token is checked", async () => {
+  let answer;
+  const desk = loadRenderer({ signIn: () => new Promise((resolve) => { answer = resolve; }) });
+  await settle();
+  desk.setState({ public: false, tokens: { classic: "classic" }, user: { id: 1, login: "me" } });
+  desk.element("add-token-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.equal(desk.getState().busy, true);
+  answer({ ok: false, error: "Rejected." });
+  await settle();
+  assert.equal(desk.getState().busy, false);
+});
+
+test("a card set aside during a refresh stays set aside", async () => {
+  let stored = {};
+  const desk = loadRenderer({
+    github: async (op) => {
+      if (op === "profile") return { ok: true, body: JSON.stringify({ login: "me", id: 1 }) };
+      if (op === "authoredPullRequests") { await settle(); stored = { "a-card": { state: "dismissed" } }; }
+      return { ok: false, error: "Unavailable.", status: 500 };
+    },
+    cards: async () => ({ ok: true, cards: stored, feedback: null }),
+    history: async () => ({ ok: true }),
+    notes: async () => ({ ok: false, error: "No notes." }),
+    eventArchive: async () => ({ ok: false }),
+  });
+  await settle();
+  desk.setState({ public: false, tokens: { classic: "classic" } });
+  desk.element("refresh").dispatchEvent({ type: "click" });
+  await settle(); await settle(); await settle();
+  assert.deepEqual(Object.keys(desk.getState().cards), ["a-card"]);
+});
+
+test("only a refusal marks repository traffic as unreadable", async () => {
+  for (const [status, denied] of [[502, false], [403, true]]) {
+    const desk = loadRenderer({
+      github: async (op) => op === "ownedRepos"
+        ? { ok: true, body: JSON.stringify([{ full_name: "me/a", stargazers_count: 0 }, { full_name: "me/b", stargazers_count: 0 }]) }
+        : { ok: false, error: "No.", status },
+      history: async () => ({ ok: true }),
+    });
+    await settle();
+    desk.setState({ public: false });
+    const { fp } = await desk.footprint();
+    assert.equal(Boolean(fp.denied), denied, `HTTP ${status}`);
+    assert.equal(fp.issues.length, denied ? 0 : 2, `HTTP ${status}`);
+  }
+});
+
+test("a repository search during a refresh says why nothing happened", async () => {
+  const desk = loadRenderer();
+  await settle();
+  desk.setState({ busy: true, user: { id: 1, login: "me" } });
+  await desk.searchRepository("me/app");
+  assert.match(desk.element("repository-status").textContent, /Wait for the refresh/);
+});
