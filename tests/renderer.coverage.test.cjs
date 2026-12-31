@@ -908,7 +908,7 @@ test("the footprint note reports unread days instead of days since the first sav
   });
   const longGap = desk.footprintHtml();
   assert.doesNotMatch(longGap, /70 days are covered so far/);
-  assert.match(longGap, /7(?: days)? were not|7 unread|7 days were not read/);
+  assert.match(longGap, /7 were not/);
 
   const short = {};
   for (let o = 39; o >= 14; o -= 1) short[day(o)] = [10, 5];
@@ -916,7 +916,7 @@ test("the footprint note reports unread days instead of days since the first sav
   desk.setState({ savedHistory: { enabled: true, repos: { "me/a": { views: short } } } });
   const shortGap = desk.footprintHtml();
   assert.doesNotMatch(shortGap, /40 days are covered so far/);
-  assert.match(shortGap, /1 day(?: was)? not read|1 unread|39 days/);
+  assert.match(shortGap, /1 day was not read/);
 });
 
 test("a failed saved-events level change keeps the previous archive card and shows the error", async () => {

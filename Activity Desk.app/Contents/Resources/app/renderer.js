@@ -2234,7 +2234,9 @@ function footprintInsights(f) {
     ? `Last 28 days: <strong>${fmt(f.trend.last)}</strong> views, against ${fmt(f.trend.prev)} in the 28 before.`
     : f.coveredDays >= 56
       ? `A four-week comparison needs every one of the last 56 days read for each repository; ${fmt(f.gaps)} ${f.gaps === 1 ? "was" : "were"} not.`
-      : `A four-week comparison needs 56 days of saved history; ${fmt(f.coveredDays)} ${f.coveredDays === 1 ? "day is" : "days are"} covered so far.`;
+      : f.savedGaps
+        ? `A four-week comparison needs 56 days of saved history; ${fmt(f.savedGaps)} ${f.savedGaps === 1 ? "day was" : "days were"} not read.`
+        : `A four-week comparison needs 56 days of saved history; ${fmt(f.coveredDays)} ${f.coveredDays === 1 ? "day is" : "days are"} covered so far.`;
 
   const refs = f.referrers.slice(0, 6).map((r) => [r.referrer, r.count]);
   const newRefs = f.newReferrers.slice(0, 5).map((r) => `<li><strong>${esc(r.referrer)}</strong> · ${esc(shortRepo(r.repo))} · first seen ${esc(r.first)}</li>`).join("");
@@ -3159,13 +3161,14 @@ function tokenSlot(slot) {
   if (!kind) return `<section class="token-slot"><h4>${SLOT_TITLES[slot]} <span class="tag">Not saved</span></h4><p class="note">${SLOT_MISSING[slot]}</p></section>`;
   const meta = state.tokenMeta?.[slot] || {};
   const expiry = tokenExpiry(slot);
+  const expiryDays = expiry ? Math.max(1, Math.ceil(expiry.days)) : 0;
   const scopes = I.classicScopes(meta.scopes);
   const denied = Object.entries(meta.denied || {});
   const answered = Object.keys(OPERATION_LABELS).filter((op) => state.answered[op]?.has(slot)).map((op) => OPERATION_LABELS[op]);
   const rows = [
     ["Type", esc(kind)],
     ["Expires", expiry
-      ? `${esc(expiry.at.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))}${expiry.expired ? " (expired)" : ` (in ${fmt(Math.max(1, Math.ceil(expiry.days)))} days)`}`
+      ? `${esc(expiry.at.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }))}${expiry.expired ? " (expired)" : ` (in ${fmt(expiryDays)} ${expiryDays === 1 ? "day" : "days"})`}`
       : "Not reported by GitHub"],
   ];
   if (slot === "classic") rows.push(["Scopes", scopes?.scopes.length ? esc(scopes.scopes.join(", ")) : "None reported"]);
@@ -3534,7 +3537,7 @@ function eventsCard() {
       ${(a.earlier || []).map((e) => `<dt>Before a gap</dt><dd>${esc(dateRange(e.from, e.to))}, ${fmt(e.count)} events, left out of summaries</dd>`).join("")}
       <dt>File size, every account</dt><dd>${a.bytes ? sizeText(a.bytes) : "None"}</dd>
     </dl>`;
-  return `${head}${a.note ? `<div class="callout">${esc(a.note)}</div>` : ""}${body}
+  return `${head}${a.error ? `<div class="callout">${esc(a.error)}</div>` : ""}${a.note ? `<div class="callout">${esc(a.note)}</div>` : ""}${body}
     <p class="note">GitHub's feed stops at 300 events or 30 days. Each refresh saves what it read, encrypted with the same Keychain-backed key as the token, so Stream and Insights can reach further back. When a limit is reached, the oldest events are deleted first. A refresh that finds the feed no longer overlaps what was saved, for example after weeks away, starts a new stretch; the older one is kept but left out of summaries, since what happened in between is unknown. A recorded feed window is the stretch of reads that reached this refresh: the events the reading token returned. Events outside that visibility, including after a permission change, are unknown. Extended keeps ${esc(limit(a.levels.extended))}. Off deletes saved events for every account on this Mac.</p>
     <div class="actions" role="group" aria-label="Saved events level">${buttons}</div></article>`;
 }
@@ -3830,7 +3833,10 @@ $("meta").addEventListener("click", async (event) => {
   const result = await window.desk.setEventArchive(level).catch((error) => ({ ok: false, error: error.message }));
   if (account !== state) return;
   if (!result.ok) {
-    state.eventArchive = { ok: false, level, error: result.error };
+    const previous = state.eventArchive;
+    state.eventArchive = previous?.ok
+      ? { ...previous, error: result.error }
+      : { ok: false, level, error: result.error };
     renderAll();
     return;
   }
