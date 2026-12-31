@@ -4893,44 +4893,45 @@ function summarizeFootprint(fp, saved, now) {
   };
 
   // Daily views across repositories: saved days first, then today's 14-day response on top.
-  // GitHub omits days with no views, so a missing day reads as zero, but only inside a window some
-  // read covered. Each refresh with saved history on stores that day's star count for every owned
-  // repository, so those days mark when traffic was read. A read covers its day and the 13 before.
+  // GitHub omits days with no views, so a read saves its day and the 13 before, with zero for the days
+  // GitHub left out. A day is known only when every repository that had been read by then has an entry
+  // for it: a repository whose traffic was not read that day could have had any number of views.
   const daily = new Map();
-  const covered = new Set();
-  const cover = (day) => {
-    const end = Date.parse(`${day}T00:00:00Z`);
-    for (let d = 0; d < TRAFFIC_WINDOW_DAYS && Number.isFinite(end); d += 1) covered.add(new Date(end - d * DAY_MS).toISOString().slice(0, 10));
-  };
+  const perRepo = [];
   let firstSaved = null;
   for (const r of rows) {
-    for (const day of Object.keys(savedRepos[r.repo]?.counts || {})) cover(day);
-    if (Array.isArray(traffic[r.repo]?.views?.views)) cover(dayKey(0));
     const merged = { ...(savedRepos[r.repo]?.views || {}) };
-    for (const d of traffic[r.repo]?.views?.views || []) {
+    const live = traffic[r.repo]?.views?.views;
+    if (Array.isArray(live)) for (let d = 0; d < TRAFFIC_WINDOW_DAYS; d += 1) merged[dayKey(d)] = [0, 0];
+    for (const d of Array.isArray(live) ? live : []) {
       const day = String(d?.timestamp || "").slice(0, 10);
       if (day && Number.isFinite(d.count)) merged[day] = [d.count, d.uniques];
     }
+    let first = null;
     for (const [day, [n]] of Object.entries(merged)) {
       daily.set(day, (daily.get(day) || 0) + n);
-      if (!firstSaved || day < firstSaved) firstSaved = day;
+      if (!first || day < first) first = day;
     }
+    if (first) perRepo.push({ days: merged, first });
+    if (first && (!firstSaved || first < firstSaved)) firstSaved = first;
   }
+  const read = (day) => perRepo.some((m) => Object.hasOwn(m.days, day)) &&
+    perRepo.every((m) => m.first > day || Object.hasOwn(m.days, day));
   const weeks = [];
   for (let w = FOOTPRINT_WEEKS - 1; w >= 0; w -= 1) {
     let n = 0;
     let known = false;
     for (let d = 0; d < 7; d += 1) {
       const day = dayKey(w * 7 + d);
-      if (daily.has(day)) { n += daily.get(day); known = true; }
-      else if (firstSaved && day >= firstSaved && covered.has(day)) known = true;
+      n += daily.get(day) || 0;
+      if (read(day)) known = true;
     }
     weeks.push({ start: dayKey(w * 7 + 6), count: n, known });
   }
   const coveredDays = firstSaved ? Math.floor((nowTime - Date.parse(`${firstSaved}T00:00:00Z`)) / DAY_MS) + 1 : 0;
   // The trend compares two full four-week windows, so every day in both must have been read.
   let gaps = 0;
-  for (let d = 0; d < 56; d += 1) if (!daily.has(dayKey(d)) && !covered.has(dayKey(d))) gaps += 1;
+  for (let d = 0; d < 56; d += 1) if (!read(dayKey(d))) gaps += 1;
   let trend = null;
   if (coveredDays >= 56 && !gaps) {
     const range = (from, to) => { let n = 0; for (let d = from; d < to; d += 1) n += daily.get(dayKey(d)) || 0; return n; };
@@ -5005,7 +5006,7 @@ function summarizeFootprint(fp, saved, now) {
       newReferrers.slice(0, 4).map((x) => `${x.referrer} → ${x.repo.split("/")[1]} (${x.first})`).join(", "));
   }
 
-  return { rows, totals, weeks, coveredDays, firstSaved, trend, referrers, newReferrers, historyStart, findings };
+  return { rows, totals, weeks, coveredDays, gaps, firstSaved, trend, referrers, newReferrers, historyStart, findings };
 }
 
 // ---------- Contribution history across calendar years ----------
