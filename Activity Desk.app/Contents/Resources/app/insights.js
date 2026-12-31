@@ -1086,6 +1086,7 @@ function summarizeFollowThrough(events, prInfo, now) {
 }
 
 const isBotLogin = (login) => /\[bot\]$|-bot$|^copilot/i.test(String(login || ""));
+const isBotAccount = (type, login) => (type ? type === "Bot" : isBotLogin(login));
 
 // Review turnaround in the loaded pull requests, after CHAOSS "time to first response":
 // the first review by a human who is not the author, measured from when the pull request was created.
@@ -4119,7 +4120,7 @@ function summarizeReviewRequests(search, login, now) {
     const at = pick ? pick.createdAt : n.createdAt;
     items.push({
       repo, number: n.number, title: String(n.title || ""), author: n.author?.login || "ghost",
-      authorBot: n.author?.__typename === "Bot" || isBotLogin(n.author?.login), draft: Boolean(n.isDraft),
+      authorBot: isBotAccount(n.author?.__typename, n.author?.login), draft: Boolean(n.isDraft),
       lines: (Number(n.additions) || 0) + (Number(n.deletions) || 0), direct, at, since: pick ? (direct ? "request" : "team-estimate") : "opened",
       hours: Math.max(0, (nowTime - Date.parse(at)) / 36e5),
     });
@@ -4317,7 +4318,7 @@ function flattenConversations(data, login) {
   let limitedPulls = limitedSearch(data?.pullRequests);
   const person = (author) => {
     const name = author?.login || "ghost";
-    return { author: name, bot: author?.__typename === "Bot" || isBotLogin(name), mine: name.toLowerCase() === me };
+    return { author: name, bot: isBotAccount(author?.__typename, name), mine: name.toLowerCase() === me };
   };
   for (const n of nodes) {
     const isPr = n.__typename === "PullRequest";
@@ -4495,12 +4496,12 @@ function normalizePullRequest(pr, repo, number, source) {
   return {
     ...rest, repo, number, source, ...timelineOf(timelineItems),
     headRef: pr.headRefName, headRepo: pr.headRepository?.nameWithOwner, author: pr.author?.login, mergedBy: pr.mergedBy?.login,
-    authorBot: pr.author?.__typename === "Bot" || isBotLogin(pr.author?.login),
+    authorBot: isBotAccount(pr.author?.__typename, pr.author?.login),
     reviews: pr.reviews.totalCount,
     reviewList: (Array.isArray(pr.reviews.nodes) ? pr.reviews.nodes : []).map((r) => ({
       login: r?.author?.login || "", at: r?.submittedAt,
       state: typeof r?.state === "string" ? r.state.toLowerCase() : null,
-      bot: r?.author?.__typename === "Bot" || isBotLogin(r?.author?.login),
+      bot: isBotAccount(r?.author?.__typename, r?.author?.login),
     })),
   };
 }
@@ -4514,7 +4515,7 @@ function normalizeSearchPullRequest(item) {
     repo: item.repo, number: item.number, source: "public-search", title: item.title,
     state: item.state === "open" ? "OPEN" : merged ? "MERGED" : "CLOSED", merged, isDraft: Boolean(item.draft),
     createdAt: item.createdAt, mergedAt: merged ? item.mergedAt : null, closedAt: validTime(item.closedAt) ? item.closedAt : null,
-    author: item.author, authorBot: item.authorType === "Bot" || isBotLogin(item.author), mergedBy: null,
+    author: item.author, authorBot: isBotAccount(item.authorType, item.author), mergedBy: null,
     additions: null, deletions: null, headRef: null, reviews: null, reviewList: null, readyAt: null, requests: null,
   };
 }

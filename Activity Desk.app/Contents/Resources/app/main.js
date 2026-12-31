@@ -1307,7 +1307,7 @@ const REQUESTED_QUERY = `query ($q: String!) {
   }
 }`;
 const CURSOR = /^[A-Za-z0-9+/=_:-]{1,256}$/;
-const LOGIN = /^[A-Za-z0-9-]{1,39}$/;
+const LOGIN = /^[A-Za-z0-9_-]{1,39}$/;
 
 // Calendar years of contributions, batched into one GraphQL request with an alias per year.
 // GitHub limits a contributionsCollection range to one year, so each alias covers one calendar year.
@@ -1321,7 +1321,7 @@ function githubRequest(operation, args) {
   switch (operation) {
     case "conversations": {
       const login = args?.login;
-      if (typeof login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(login)) break;
+      if (typeof login !== "string" || !LOGIN.test(login)) break;
       const since = new Date(Date.now() - CONVERSATION_DAYS * 864e5).toISOString().slice(0, 10);
       const q = (type) => `involves:${login} ${type} updated:>=${since} sort:updated-desc`;
       return { route: "/graphql", body: { query: CONVERSATIONS_QUERY, variables: { issues: q("is:issue"), pullRequests: q("is:pr") } } };
@@ -1388,7 +1388,7 @@ function githubRequest(operation, args) {
     case "year": return { route: "/graphql", body: { query: YEAR_QUERY } };
     case "events": {
       const { login, page } = args || {};
-      if (typeof login === "string" && /^[A-Za-z0-9-]{1,39}$/.test(login) &&
+      if (typeof login === "string" && LOGIN.test(login) &&
           Number.isInteger(page) && page >= 1 && page <= 3) {
         return { route: `/users/${login}/events?per_page=100&page=${page}` };
       }
