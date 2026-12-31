@@ -1396,6 +1396,54 @@ test("a contribution calendar that ends a day before or after the local date kee
   }
 });
 
+test("GraphQL account type decides bot status before the login heuristic", () => {
+  const pull = (login, type) => insights.normalizePullRequest({
+    title: "T", state: "OPEN", merged: false, createdAt: "2026-10-01T00:00:00Z", mergedAt: null, closedAt: null,
+    additions: 1, deletions: 1, headRefName: "x",
+    author: type ? { __typename: type, login } : { login },
+    mergedBy: { login: "me" },
+    reviews: { totalCount: 1, nodes: [{ submittedAt: "2026-10-01T01:00:00Z", state: "APPROVED",
+      author: type ? { __typename: type, login } : { login } }] },
+  }, "o/r", 1, "search");
+  for (const login of ["copilotkid", "anna-bot"]) {
+    assert.equal(pull(login, "User").authorBot, false, `${login} User author`);
+    assert.equal(pull(login, "User").reviewList[0].bot, false, `${login} User review`);
+    assert.equal(pull(login, "Bot").authorBot, true, `${login} Bot author`);
+    assert.equal(pull(login, "Bot").reviewList[0].bot, true, `${login} Bot review`);
+    assert.equal(pull(login, null).authorBot, true, `${login} missing type falls back`);
+    assert.equal(pull(login, null).reviewList[0].bot, true, `${login} missing type review falls back`);
+  }
+  const conv = insights.flattenConversations({ issues: { issueCount: 2, nodes: [
+    { __typename: "Issue", number: 1, title: "A", issueState: "OPEN", repository: { nameWithOwner: "me/app" },
+      comments: { totalCount: 1, nodes: [{ author: { __typename: "User", login: "copilotkid" }, createdAt: "2026-03-01T00:00:00Z", bodyText: "hi" }] } },
+    { __typename: "Issue", number: 2, title: "B", issueState: "OPEN", repository: { nameWithOwner: "me/app" },
+      comments: { totalCount: 1, nodes: [{ author: { __typename: "Bot", login: "anna-bot" }, createdAt: "2026-03-01T00:00:00Z", bodyText: "ci" }] } },
+  ] } }, "me");
+  assert.deepEqual(conv.items.map((c) => [c.author, c.bot]), [["copilotkid", false], ["anna-bot", true]]);
+  const asked = insights.summarizeReviewRequests({ issueCount: 1, nodes: [{
+    __typename: "PullRequest", number: 3, title: "Ask", isDraft: false, createdAt: "2026-10-01T00:00:00Z",
+    additions: 1, deletions: 0, repository: { nameWithOwner: "me/app" },
+    author: { __typename: "User", login: "copilotkid" },
+    reviewRequests: { nodes: [] }, timelineItems: { nodes: [] },
+  }] }, "me", Date.parse("2026-10-02T00:00:00Z"));
+  assert.equal(asked.items[0].authorBot, false);
+  assert.equal(insights.normalizeSearchPullRequest({
+    repo: "me/app", number: 4, title: "Public", createdAt: "2026-10-01T00:00:00Z",
+    author: "copilotkid", authorType: "User",
+  }).authorBot, false);
+  assert.equal(insights.normalizeSearchPullRequest({
+    repo: "me/app", number: 5, title: "Public", createdAt: "2026-10-01T00:00:00Z",
+    author: "copilotkid",
+  }).authorBot, true);
+  assert.equal(pull("helper", "Bot").authorBot, true, "REST/GraphQL Bot type wins over a human-looking login");
+  assert.equal(insights.normalizeSearchPullRequest({
+    repo: "me/app", number: 6, title: "Public", createdAt: "2026-10-01T00:00:00Z",
+    author: "helper", authorType: "Bot",
+  }).authorBot, true);
+  assert.equal(pull("mona_acme", "EnterpriseUserAccount").authorBot, false);
+  assert.equal(pull("mona_acme", "Mannequin").authorBot, false);
+});
+
 test("a fork branch is matched to the pull request it opened upstream", () => {
   const events = [
     { id: "1", type: "CreateEvent", created_at: "2026-03-01T00:00:00Z", repo: { name: "me/proj" }, payload: { ref_type: "branch", ref: "fix/a" } },
