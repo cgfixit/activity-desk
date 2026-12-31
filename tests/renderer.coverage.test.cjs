@@ -869,3 +869,15 @@ test("a repository search during a refresh says why nothing happened", async () 
   await desk.searchRepository("me/app");
   assert.match(desk.element("repository-status").textContent, /Wait for the refresh/);
 });
+
+test("a head repository the token cannot see does not make the search partial", async () => {
+  const desk = loadRenderer({
+    github: async () => ({ ok: true, body: JSON.stringify({
+      data: { search: { issueCount: 0, nodes: [], pageInfo: { hasNextPage: false } } },
+      errors: [{ type: "FORBIDDEN", path: ["search", "nodes", 0, "headRepository"] }],
+    }) }),
+  });
+  await settle();
+  desk.setState({ public: false, user: { id: 1, login: "me" } });
+  assert.equal((await desk.search()).partial, false);
+});

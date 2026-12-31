@@ -4723,13 +4723,13 @@ function tokenExpiryStatus(expires, now) {
   return { at: expires, days, expired: days <= 0, soon: days > 0 && days <= TOKEN_EXPIRY_WARN_DAYS };
 }
 
-// Classic scopes that only read, plus notifications, which Activity Desk needs. Any other scope, one
-// GitHub adds later included, counts as allowing writes.
-const READ_SCOPES = new Set(["notifications", "offline_access", "read:audit_log", "read:discussion", "read:enterprise", "read:gpg_key", "read:org", "read:packages", "read:project", "read:public_key", "read:repo_hook", "read:user", "user:email"]);
+// Classic scopes that only read are the "read:" ones and these, with notifications because Activity Desk
+// needs it. Any other scope, one GitHub adds later included, counts as allowing writes.
+const READ_SCOPES = new Set(["notifications", "offline_access", "user:email"]);
 function classicScopes(header) {
   if (header == null) return null;
   const scopes = String(header).split(",").map((s) => s.trim()).filter(Boolean);
-  return { scopes, write: scopes.filter((s) => !READ_SCOPES.has(s)) };
+  return { scopes, write: scopes.filter((s) => !s.startsWith("read:") && !READ_SCOPES.has(s)) };
 }
 
 // ---------- Two tokens, one account ----------

@@ -52,7 +52,8 @@ test("the public rules allow only the saved username's public reads, links and r
   const bucket = { limit: 10, remaining: 9, used: 1, reset: 1 };
   const web = loadWeb(async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ resources: { search: bucket } }) }), "Fixture");
   assert.deepEqual(JSON.parse((await web.github("rateLimit")).body), { resources: { search: bucket } });
-  assert.deepEqual(plain((await web.openGitHub("fixture/app", 7)).ok), true);
+  assert.equal((await web.openGitHub("fixture/app", 7)).ok, true);
+  assert.equal((await web.openReading(Object.keys(READING)[0])).ok, true);
 });
 
 test("main.js keeps the private shaping beside the shared rules", () => {

@@ -96,7 +96,7 @@ async function browse(login) {
   return { ok: true, id: found.id, login: found.login };
 }
 
-const readingUrl = (id) => rules.readingUrl(id, window.DeskInsights?.READING);
+const readingUrl = (id) => window.DeskPublicRules.readingUrl(id, window.DeskInsights?.READING);
 
 // Opens before any await, so the click that asked still counts as the user's gesture.
 function openPage(url, error) {

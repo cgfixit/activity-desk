@@ -1374,7 +1374,7 @@ test("token headers: expiry, write scopes, and accepted permissions", () => {
   assert.equal(insights.parseTokenExpiry("2026-12-01 00:00:00 UTC").toISOString(), "2026-12-01T00:00:00.000Z");
   assert.equal(insights.parseTokenExpiry("2026-12-01 00:00:00 -0500").toISOString(), "2026-12-01T05:00:00.000Z");
   assert.equal(insights.parseTokenExpiry(""), null);
-  assert.deepEqual(insights.classicScopes("notifications, read:org, user:email").write, []);
+  assert.deepEqual(insights.classicScopes("notifications, read:org, read:ssh_signing_key, read:network_configurations, user:email").write, []);
   for (const scope of ["repo", "repo:status", "repo_deployment", "write:repo_hook", "delete:packages", "security_events", "a:new_scope"]) {
     assert.deepEqual(insights.classicScopes(scope).write, [scope], scope);
   }

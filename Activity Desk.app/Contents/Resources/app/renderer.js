@@ -217,7 +217,10 @@ async function api(account, operation, args, slot) {
     })[result.status] || `GitHub returned HTTP ${result.status}.`) + need;
     throw Object.assign(new Error(detail), { status: result.status, disabled: Boolean(result.disabled) });
   }
-  return { data: JSON.parse(result.body || "null"), more: /rel="next"/.test(result.link || ""), via: result.via, feedReadAt: result.feedReadAt };
+  const data = JSON.parse(result.body || "null");
+  // A fork the token cannot see is refused by name alone. The pull request itself was read, so it counts.
+  if (data?.errors) data.errors = data.errors.filter((e) => !e?.path?.includes("headRepository"));
+  return { data, more: /rel="next"/.test(result.link || ""), via: result.via, feedReadAt: result.feedReadAt };
 }
 
 // Token metadata from response headers, kept per saved token: expiry, classic scopes, the permissions
