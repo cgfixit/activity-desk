@@ -297,6 +297,7 @@ const HISTORY_VERSION = 1;
 const HISTORY_DAYS = 400;
 const HISTORY_REPOS = 50;
 const HISTORY_REFERRERS = 50;
+const TRAFFIC_DAYS = 14; // GitHub's traffic endpoints return the last 14 days
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const REPO_KEY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const REFERRER = /^[A-Za-z0-9.-]{1,100}$/;
@@ -458,9 +459,16 @@ function recordHistory(user, operation, args, data) {
         }
       } else {
         const series = entry[args.kind];
-        for (const d of Array.isArray(data?.[args.kind]) ? data[args.kind] : []) {
+        const days = Array.isArray(data?.[args.kind]) ? data[args.kind] : null;
+        for (const d of days || []) {
           const day = typeof d?.timestamp === "string" ? d.timestamp.slice(0, 10) : "";
           if (DAY.test(day) && count(d.count) && count(d.uniques)) series[day] = [d.count, d.uniques];
+        }
+        // GitHub leaves out days with nothing to report. A response covers its day and the 13 before, so
+        // those are saved as zero. A day with no entry is then a day no read covered for this repository.
+        for (let back = 0; days && back < TRAFFIC_DAYS; back += 1) {
+          const day = new Date(Date.now() - back * 864e5).toISOString().slice(0, 10);
+          if (!Object.hasOwn(series, day)) series[day] = [0, 0];
         }
       }
     }

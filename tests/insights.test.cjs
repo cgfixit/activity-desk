@@ -750,30 +750,38 @@ test("star dates need to cover every current star before suggesting a README che
   assert.deepEqual(read([old, recent]), [1, 1, "clear"]);
 });
 
-test("traffic days no refresh read stay unknown and hold back the four-week trend", () => {
+test("traffic days no read covered stay unknown and hold back the four-week trend", () => {
   const now = "2026-11-26T12:00:00Z";
   const day = (o) => new Date(Date.parse(now) - o * 864e5).toISOString().slice(0, 10);
   const today = [];
   for (let o = 13; o >= 0; o -= 1) today.push({ timestamp: `${day(o)}T00:00:00Z`, count: 20, uniques: 5 });
-  const fp = { repos: [{ full_name: "me/a", stargazers_count: 0 }], stars: { "me/a": [] },
-    traffic: { "me/a": { views: { count: 280, uniques: 70, views: today }, clones: {}, referrers: [] } } };
-  // Weekly refreshes, each saving the day's star count. Day 40 had no views.
+  const live = (views) => ({ views: { count: 280, uniques: 70, views }, clones: {}, referrers: [] });
+  const fp = { repos: [{ full_name: "me/a", stargazers_count: 0 }], stars: { "me/a": [] }, traffic: { "me/a": live(today) } };
+  // Each read saved its 14 days, with zero for a day GitHub left out. Day 40 had no views.
   const views = {};
-  const counts = {};
-  for (let o = 63; o >= 14; o -= 1) if (o !== 40) views[day(o)] = [o >= 28 ? 10 : 20, 5];
-  for (let o = 63; o >= 7; o -= 7) counts[day(o)] = [0, 0];
-  const read = insights.summarizeFootprint(fp, { repos: { "me/a": { views, counts } } }, now);
+  for (let o = 63; o >= 14; o -= 1) views[day(o)] = o === 40 ? [0, 0] : [o >= 28 ? 10 : 20, 5];
+  const read = insights.summarizeFootprint(fp, { repos: { "me/a": { views } } }, now);
   assert.deepEqual(read.trend, { last: 560, prev: 270, change: 29 / 27 }, "a read day without views counts as zero");
-  // No refresh on days 35 and 28: days 35 to 41 were never read, so day 40 is unknown, not zero.
-  const missed = { ...counts };
-  delete missed[day(35)];
-  delete missed[day(28)];
-  const gap = insights.summarizeFootprint(fp, { repos: { "me/a": { views, counts: missed } } }, now);
+  assert.equal(read.gaps, 0);
+  // No read covered days 35 to 41, so they are unknown, not zero, whatever else was saved on them.
+  const missed = { ...views };
+  for (let o = 41; o >= 35; o -= 1) delete missed[day(o)];
+  const counts = Object.fromEntries(Object.keys(views).map((d) => [d, [0, 0]]));
+  const gap = insights.summarizeFootprint(fp, { repos: { "me/a": { views: missed, counts } } }, now);
   assert.equal(gap.trend, null);
+  assert.equal(gap.gaps, 7);
   assert.equal(gap.findings.some((f) => /over four weeks/.test(f.title)), false);
-  const week = gap.weeks.find((w) => w.start === day(34));
-  assert.equal(week.known, true, "the week ending day 34 has saved days");
-  assert.equal(gap.weeks.some((w) => w.known && w.count === 0), false);
+  assert.equal(gap.weeks.find((w) => w.start === day(34)).known, true, "the week ending day 28 has read days");
+  assert.equal(gap.weeks.find((w) => w.start === day(41)).known, false, "no day of the week ending day 35 was read");
+  // A second repository read only today says nothing about its earlier days, and it was not tracked
+  // then, so it does not hold the first one back. One with a hole in its own saved days does.
+  const two = { repos: [...fp.repos, { full_name: "me/b", stargazers_count: 0 }], stars: { "me/a": [], "me/b": [] },
+    traffic: { "me/a": live(today), "me/b": live([]) } };
+  assert.equal(insights.summarizeFootprint(two, { repos: { "me/a": { views } } }, now).trend.prev, 270);
+  const holed = { [day(60)]: [100, 9], [day(20)]: [100, 9] };
+  const held = insights.summarizeFootprint(two, { repos: { "me/a": { views }, "me/b": { views: holed, counts } } }, now);
+  assert.equal(held.trend, null, "me/b was not read between its saved days");
+  assert.equal(held.findings.some((f) => /over four weeks/.test(f.title)), false);
 });
 
 test("scopes suggestions to one repository and keys card states per view", () => {

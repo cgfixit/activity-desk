@@ -2226,7 +2226,9 @@ function footprintInsights(f) {
   const cols = f.weeks.map((w) => `<span class="${w.known ? "after" : ""}" style="height:${w.known ? Math.max(2, Math.round(w.count / max * 100)) : 2}%" title="${esc(`Week of ${w.start}: ${w.known ? fmt(w.count) : "no data"}`)}"></span>`).join("");
   const trendText = f.trend
     ? `Last 28 days: <strong>${fmt(f.trend.last)}</strong> views, against ${fmt(f.trend.prev)} in the 28 before.`
-    : `A four-week comparison needs 56 days of saved history; ${fmt(f.coveredDays)} ${f.coveredDays === 1 ? "day is" : "days are"} covered so far.`;
+    : f.coveredDays >= 56
+      ? `A four-week comparison needs every one of the last 56 days read for each repository; ${fmt(f.gaps)} ${f.gaps === 1 ? "was" : "were"} not.`
+      : `A four-week comparison needs 56 days of saved history; ${fmt(f.coveredDays)} ${f.coveredDays === 1 ? "day is" : "days are"} covered so far.`;
 
   const refs = f.referrers.slice(0, 6).map((r) => [r.referrer, r.count]);
   const newRefs = f.newReferrers.slice(0, 5).map((r) => `<li><strong>${esc(r.referrer)}</strong> · ${esc(shortRepo(r.repo))} · first seen ${esc(r.first)}</li>`).join("");
@@ -3370,6 +3372,8 @@ async function saveNoteText(id) {
   noteInflight -= 1;
   if (state.notes !== notes) return;
   if (!result.ok) {
+    // The note stays pending, so leaving the editor, closing the window and signing out try it again.
+    if (!noteTimers.has(id)) noteTimers.set(id, undefined);
     noteStatus(`Not saved. ${result.error} Keep typing to try again.`, true);
     return;
   }
@@ -3599,7 +3603,8 @@ $("token-form").addEventListener("submit", async (event) => {
     // The main process saves the token only after GitHub confirms it.
     const result = await window.desk.signIn(token);
     if (!result.ok) throw new Error(result.error);
-    state.tokens = result.tokens;
+    // A token ends a public view, including one that failed to load at launch.
+    state = { ...initialState, tokens: result.tokens };
     await refresh();
     signinMessage("", false);
     $("forget-token").classList.add("hidden");
