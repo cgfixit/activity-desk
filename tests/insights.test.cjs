@@ -1435,6 +1435,13 @@ test("GraphQL account type decides bot status before the login heuristic", () =>
     repo: "me/app", number: 5, title: "Public", createdAt: "2026-10-01T00:00:00Z",
     author: "copilotkid",
   }).authorBot, true);
+  assert.equal(pull("helper", "Bot").authorBot, true, "REST/GraphQL Bot type wins over a human-looking login");
+  assert.equal(insights.normalizeSearchPullRequest({
+    repo: "me/app", number: 6, title: "Public", createdAt: "2026-10-01T00:00:00Z",
+    author: "helper", authorType: "Bot",
+  }).authorBot, true);
+  assert.equal(pull("mona_acme", "EnterpriseUserAccount").authorBot, false);
+  assert.equal(pull("mona_acme", "Mannequin").authorBot, false);
 });
 
 test("a fork branch is matched to the pull request it opened upstream", () => {

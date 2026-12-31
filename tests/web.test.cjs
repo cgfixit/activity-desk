@@ -78,13 +78,19 @@ test("the web bridge has the preload bridge's methods and refuses token work", a
 
 test("the web public view accepts a managed-enterprise username and still rejects invalid names", async () => {
   const web = loadWeb(async (url) => {
-    if (String(url).endsWith("/users/mona_acme")) {
-      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id: 9, login: "mona_acme", type: "User" }) };
+    const found = String(url).endsWith("/users/mona_acme") ? { id: 9, login: "mona_acme" }
+      : String(url).endsWith("/users/mona-cat_octo") ? { id: 10, login: "mona-cat_octo" }
+      : String(url).endsWith("/users/octo_admin") ? { id: 11, login: "octo_admin" }
+      : null;
+    if (found) {
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ...found, type: "User" }) };
     }
     return { ok: false, status: 404, headers: { get: () => null }, body: { cancel: async () => {} } };
   });
   assert.deepEqual(plain(await web.browse("mona_acme")), { ok: true, id: 9, login: "mona_acme" });
-  for (const name of ["../foo", "bad space", "", "foo/bar"]) {
+  assert.deepEqual(plain(await web.browse("mona-cat_octo")), { ok: true, id: 10, login: "mona-cat_octo" });
+  assert.deepEqual(plain(await web.browse("octo_admin")), { ok: true, id: 11, login: "octo_admin" });
+  for (const name of ["../foo", "bad space", "", "foo/bar", "-mona", "mona-", "_mona", "mona_"]) {
     assert.match((await web.browse(name)).error, /does not look like/, name);
   }
 });

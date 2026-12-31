@@ -1008,6 +1008,12 @@ test("managed-enterprise logins with an underscore can sign in and browse, and i
     if (url.endsWith("/users/mona_acme")) {
       return Response.json({ id: 9, login: "mona_acme", name: "Mona", type: "User", created_at: "2020-01-01T00:00:00Z", followers: 1, public_repos: 0 });
     }
+    if (url.endsWith("/users/mona-cat_octo")) {
+      return Response.json({ id: 10, login: "mona-cat_octo", name: "Mona", type: "User", created_at: "2020-01-01T00:00:00Z", followers: 1, public_repos: 0 });
+    }
+    if (url.endsWith("/users/octo_admin")) {
+      return Response.json({ id: 11, login: "octo_admin", name: "Octo", type: "User", created_at: "2020-01-01T00:00:00Z", followers: 1, public_repos: 0 });
+    }
     return new Response("[]");
   });
   assert.equal((await invoke("sign-in", token)).ok, true);
@@ -1018,7 +1024,9 @@ test("managed-enterprise logins with an underscore can sign in and browse, and i
   assert.equal((await invoke("github", "conversations", { login: "bad space" })).status, 400);
   assert.equal((await invoke("sign-out")).ok, true);
   assert.deepEqual(await invoke("browse", "mona_acme"), { ok: true, id: 9, login: "mona_acme" });
-  for (const name of ["../foo", "bad space", "", "foo/bar"]) {
+  assert.deepEqual(await invoke("browse", "mona-cat_octo"), { ok: true, id: 10, login: "mona-cat_octo" });
+  assert.deepEqual(await invoke("browse", "octo_admin"), { ok: true, id: 11, login: "octo_admin" });
+  for (const name of ["../foo", "bad space", "", "foo/bar", "-mona", "mona-", "_mona", "mona_", "x--y"]) {
     assert.match((await invoke("browse", name)).error, /does not look like/, name);
   }
   assert.equal(calls.some((c) => String(c.url).includes("/users/../")), false);

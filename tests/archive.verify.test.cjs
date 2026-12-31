@@ -283,8 +283,11 @@ test("saved events keep a managed-enterprise login and still drop names that are
   const A = load();
   const event = (login) => ({ id: "1", type: "PushEvent", created_at: "2026-03-01T00:00:00Z", repo: { name: "me/a" }, actor: { login }, payload: {} });
   assert.equal(A.cleanEvent(event("mona_acme")).actor.login, "mona_acme");
+  assert.equal(A.cleanEvent(event("mona-cat_octo")).actor.login, "mona-cat_octo");
   assert.equal(A.cleanEvent(event("dependabot[bot]")).actor.login, "dependabot[bot]");
-  for (const login of ["../foo", "bad login", "", "foo/bar"]) assert.equal(A.cleanEvent(event(login)), null, login);
+  for (const login of ["../foo", "bad login", "", "foo/bar", "-mona", "mona-", "_mona", "mona_"]) {
+    assert.equal(A.cleanEvent(event(login)), null, login);
+  }
 });
 
 module.exports = { check, load, run, STEPS, apply, makeWorld, feedAt };
