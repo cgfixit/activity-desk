@@ -127,6 +127,14 @@ test("only supported reads from the app frame reach the GitHub transport", async
   for (const args of [[], [{ repo: "fixture", number: 1 }], [{ repo: "fixture/example", number: 0 }], Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 }))]) {
     assert.equal((await invoke("github", "pullRequestBlockers", args)).status, 400, JSON.stringify(args).slice(0, 60));
   }
+  // Mentions of a merge: which pull request made each one and when it was opened, never what it says.
+  calls.length = 0;
+  assert.equal((await invoke("github", "pullRequestMentions", [{ repo: "fixture/example", number: 1 }])).ok, true);
+  const mentions = JSON.parse(calls[0].options.body);
+  assert.match(mentions.query, /timelineItems\(first: 50, itemTypes: \[CROSS_REFERENCED_EVENT\]\)/);
+  assert.match(mentions.query, /\.\.\. on PullRequest \{ number createdAt repository \{ nameWithOwner \} \}/);
+  assert.doesNotMatch(mentions.query, /\b(body|bodyText|title|author|login|path|message|email|mutation)\b/);
+  assert.equal((await invoke("github", "pullRequestMentions", Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 })))).status, 400);
   // The setup read asks each repository what its default branch requires, whether auto-merge can be
   // turned on, and whether agent instruction files exist, by type only, so no file content comes back.
   calls.length = 0;

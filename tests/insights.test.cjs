@@ -1474,3 +1474,50 @@ test("a fork branch is matched to the pull request it opened upstream", () => {
   assert.deepEqual(insights.summarizeFollowThrough(events, {}, now).withoutPr, []);
   assert.deepEqual(insights.summarizeFollowThrough([events[0]], { x: { title: "t", repo: "up/proj", headRepo: "me/proj", headRef: "fix/a" } }, now).withoutPr, []);
 });
+
+test("a later pull request that mentions a merge is a place to look and changes no rate", () => {
+  const now = "2026-12-20T00:00:00Z";
+  const day = (d, h = 0) => new Date(Date.parse("2026-12-01T00:00:00Z") + d * 864e5 + h * 36e5).toISOString();
+  const merge = (number, d, fields = {}) => ({ repo: "me/app", number, title: `Change ${number}`, author: "me", state: "MERGED", merged: true,
+    createdAt: day(d), mergedAt: day(d, 1), reviews: 0, reviewList: [], mentions: [], ...fields });
+  const by = (number, d, repo = "me/app") => ({ repo, number, at: day(d) });
+  const info = (mentions) => Object.fromEntries([
+    merge(1, 1, mentions && { mentions: [by(2, 2), by(50, 3), by(60, 2)] }), // the next step, one day later, before #50
+    merge(2, 2, mentions && { mentions: [by(3, 8), by(50, 3), by(9, 2.5, "me/other")] }), // too late, a roundup, another repository
+    merge(3, 3, mentions && { mentions: [by(50, 4), by(4, 2)] }), // #4 was opened before this merged
+    merge(4, 5, mentions && { mentions: [by(5, 6)] }),
+    merge(5, 6, { title: "[app] - Fix #4", ...(mentions ? {} : { mentions: undefined }) }),
+  ].map((pr) => [insights.prKey(pr.repo, pr.number), pr]));
+  const before = insights.summarizeOutcomes(info(false), "me", now);
+  const after = insights.summarizeOutcomes(info(true), "me", now);
+  assert.deepEqual(after.revisited, { read: 5, list: [{ repo: "me/app", number: 1, by: 2, hours: 23 }] });
+  // The house title style, a tag and a dash before the word, names its merge like any other fix title.
+  assert.deepEqual([after.rework.followed, after.rework.examples[0].by], [1, 5], "#4 is counted by its title, so it is not listed again");
+  assert.deepEqual(insights.snapshotOf(after), insights.snapshotOf(before));
+  assert.deepEqual(after.rework, before.rework);
+  const unread = insights.summarizeOutcomes({ a: merge(1, 1, { mentions: null }) }, "me", now);
+  assert.deepEqual(unread.revisited, { read: 0, list: [] });
+
+  const source = (fields) => ({ source: { __typename: "PullRequest", number: 7, createdAt: day(1), repository: { nameWithOwner: "me/app" }, ...fields } });
+  assert.deepEqual(insights.mentionFacts({ pullRequest: { timelineItems: { nodes: [source(), source({ __typename: "Issue" }), source({ repository: null }), null] } } }), [by(7, 1)]);
+  assert.equal(insights.mentionFacts(null), null);
+});
+
+test("a mentioned merge joins the follow-up card only once fix titles brought the card up", () => {
+  const now = "2026-12-20T00:00:00Z";
+  const at = (d) => new Date(Date.parse("2026-12-01T00:00:00Z") + d * 864e5).toISOString();
+  const pr = (number, d, title, mentions = []) => [`me/app#${number}`, { repo: "me/app", number, title, author: "me", state: "MERGED", merged: true,
+    createdAt: at(d), mergedAt: at(d + 0.1), reviews: 0, reviewList: [], mentions }];
+  const run = (rows) => {
+    const prInfo = Object.fromEntries(rows);
+    const outcomes = insights.summarizeOutcomes(prInfo, "me", now);
+    return insights.deriveSuggestions({ login: "me", now, prInfo, outcomes }).items.find((c) => c.id === "trace-follow-up-fixes");
+  };
+  const mention = [{ repo: "me/app", number: 6, at: at(4) }];
+  const plain = [pr(3, 3, "C", mention), pr(6, 4, "Keep unread data unread"), pr(7, 7, "G")];
+  assert.equal(run([pr(1, 1, "A"), pr(2, 2, "B"), ...plain]), undefined, "a mention alone is not a follow-up fix");
+  const card = run([pr(1, 1, "A"), pr(2, 2, "Fix #1"), ...plain, pr(8, 8, "Fix #7")]);
+  assert.match(card.targets.at(-1).text, /^me\/app #3: #6 mentions it, opened 22 h later$/);
+  assert.match(card.seen, /^Fix or revert titles named 2 of your 6 settled merges.*1 more merge was mentioned .* not counted here\.$/);
+  assert.equal(card.metric.value, 2 / 6);
+});

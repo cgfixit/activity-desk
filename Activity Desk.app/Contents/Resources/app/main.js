@@ -1268,6 +1268,11 @@ const blockerFields = (number) => `mergeable reviewDecision baseRefName files(fi
   baseRef { target { ... on Commit { statusCheckRollup { contexts(first: 100) { totalCount nodes { __typename
     ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }`;
 
+// The pull requests that mention a merged one, from the cross-references GitHub records. Only the number,
+// repository and opening time of each is read, never the text that holds the mention.
+const MENTION_FIELDS = `timelineItems(first: 50, itemTypes: [CROSS_REFERENCED_EVENT]) { nodes {
+    __typename ... on CrossReferencedEvent { source { __typename ... on PullRequest { number createdAt repository { nameWithOwner } } } } } }`;
+
 // Recent comments on issues and pull requests that involve the user, open or closed.
 // Search finds the threads; each thread's latest comments, reviews, and review comments are read live.
 // GitHub's issue search rejects a query without is:issue or is:pr, so issues and pull requests are
@@ -1421,10 +1426,11 @@ function githubRequest(operation, args) {
     }
     case "pullRequests":
     case "pullRequestCommits":
-    case "pullRequestBlockers": {
+    case "pullRequestBlockers":
+    case "pullRequestMentions": {
       if (!Array.isArray(args) || args.length === 0 || args.length > 40) break;
       // Commit times are their own request, so a token that cannot read commits loses only them.
-      const fieldsFor = { pullRequests: () => PR_FIELDS, pullRequestCommits: () => COMMIT_FIELDS, pullRequestBlockers: blockerFields }[operation];
+      const fieldsFor = { pullRequests: () => PR_FIELDS, pullRequestCommits: () => COMMIT_FIELDS, pullRequestBlockers: blockerFields, pullRequestMentions: () => MENTION_FIELDS }[operation];
       // A missing check result means "no checks" only where it could have been read, so the commit read
       // also asks whether the repository is private.
       const repoFields = operation === "pullRequestCommits" ? "isPrivate " : "";

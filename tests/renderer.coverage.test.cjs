@@ -572,6 +572,25 @@ test("what blocks an open pull request is asked again only where it was unread",
   assert.equal(info.c.blockers, undefined);
 });
 
+test("mentions are read for your newest merges, and the other token fills only what is missing", async () => {
+  const calls = [];
+  const desk = loadRenderer({ github: async (op, refs, slot) => {
+    calls.push([op, refs.length, refs[0].number, slot]);
+    const data = {};
+    refs.forEach(({ number }, i) => {
+      data["p" + i] = number === 50 && !slot ? null : { pullRequest: { timelineItems: { nodes: [{ source: { __typename: "PullRequest", number: 99, createdAt: "2026-06-02T12:00:00Z", repository: { nameWithOwner: "me/<b>" } } }] } } };
+    });
+    return { ok: true, via: slot || "fine-grained", body: JSON.stringify({ data }) };
+  } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ user: { login: "me" }, tokens: { "fine-grained": true, classic: true } });
+  const info = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [i, { repo: "me/app", number: i + 1, author: "me", merged: true, mergedAt: new Date(Date.parse("2026-05-01T00:00:00Z") + i * 36e5).toISOString() }]));
+  await desk.mentions(info);
+  assert.deepEqual(calls, [["pullRequestMentions", 40, 50, undefined], ["pullRequestMentions", 1, 50, "classic"]]);
+  assert.equal(info[49].mentions.length, 1);
+  assert.equal(info[9].mentions, undefined, "older merges stay unread");
+});
+
 test("weekly ratings skip experiments only in the matching view and never create an empty response", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));

@@ -432,6 +432,28 @@ async function lookupBlockers(account, info, login) {
   return out;
 }
 
+// Which later pull requests mention your newest merges. One request, so older merges are left unread.
+const MENTION_LIMIT = 40;
+async function lookupMentions(account, info, login) {
+  const me = String(login || "").toLowerCase();
+  const asked = Object.values(info).filter((pr) => pr.merged && String(pr.author || "").toLowerCase() === me)
+    .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt)).slice(0, MENTION_LIMIT);
+  const read = async (prs, slot) => {
+    const { data: result, via } = await api(account, "pullRequestMentions", prs.map((pr) => ({ repo: pr.repo, number: pr.number })), slot);
+    prs.forEach((pr, i) => { pr.mentions = I.mentionFacts(result?.data?.[`p${i}`]) ?? pr.mentions ?? null; });
+    return via;
+  };
+  if (!asked.length) return;
+  try {
+    const via = await read(asked);
+    const unread = asked.filter((pr) => !pr.mentions);
+    if (unread.length && dual(account) && via) await read(unread, SLOTS.find((slot) => slot !== via));
+  } catch (error) {
+    // Mentions only add places to look, and the page says how many merges were read.
+    if (error.message === "Session changed.") throw error;
+  }
+}
+
 // The setup of the repositories your agents merged into most: what the default branch requires, whether
 // auto-merge can be turned on, and which agent instruction files sit at the root. One GraphQL request for
 // up to ten repositories. A field GitHub refused stays null, and with two tokens only those repositories
@@ -958,6 +980,7 @@ async function refresh() {
     const prInfo = { ...lookup.info, ...(mine ? mine.info : {}) };
     const commitTimes = mine && !account.public ? await lookupCommitTimes(account, prInfo, user.login) : null;
     prLookup.commits = commitTimes;
+    if (mine && !account.public) await lookupMentions(account, prInfo, user.login);
     const blockers = mine && !account.public ? await lookupBlockers(account, prInfo, user.login) : null;
     if (blockers && blockers.found < blockers.total) {
       errors.blockers = `Merge conflicts and failing check names loaded for ${fmt(blockers.found)} of ${fmt(blockers.total)} open pull requests you opened${blockers.issue ? `. ${blockers.issue}` : "."}`;
@@ -2042,6 +2065,7 @@ function reworkCard(o, budget) {
   return `
     ${stats([["Named by a fix title", r.settled ? `${fmt(r.followed)} / ${fmt(r.settled)}` : "—"], ["Median until named", r.followed ? hoursLabel(r.medianHours) : "—"], ["Unassigned titles", fmt(r.unassigned.length)]])}
     ${r.unassigned.length ? `<p class="note">Check the diffs for ${r.unassigned.slice(0, 3).map((f) => `${openLink(f.repo, f.number)} (${fmt(f.candidates)} earlier ${f.candidates === 1 ? "merge" : "merges"})`).join(", ")}. These titles have no single matching reference and do not count against any merge.</p>` : ""}
+    ${revisitedNote(o.revisited)}
     ${table}
     <p class="note">Settled merges are at least ${I.REWORK_HOURS / 24} days old. A fix or revert title must identify one earlier merge by number or exact quoted title in the same repository within ${I.REWORK_HOURS} hours. Timing alone never assigns a fix. Missing pull requests and unmentioned fixes can change the count. A title cannot prove a regression.
       ${r.tested ? `Groups are compared once each side has four merges. ${fmt(r.tested)} ${r.tested === 1 ? "comparison ran" : "comparisons ran"} on the same merges${budget ? `, and each shares the page's bar with the other ${fmt(budget.tested - r.tested)} chance ${budget.tested - r.tested === 1 ? "check" : "checks"}` : `, so each must be matched by fewer than ${esc(String(Number((r.bar * 100).toFixed(2))))}% of random regroupings to count as beyond chance`}.` : "Groups are compared once each side has four merges, two merges were named, and the split could pass a chance check."}</p>`;
@@ -2523,7 +2547,10 @@ async function searchRepository(repo) {
     const name = Object.values(load.info)[0]?.repo || repo;
     if (account.public) I.applyEventBranches(load.info, account.events);
     const commits = account.public ? null : await lookupCommitTimes(account, load.info, user.login);
-    if (!account.public) await lookupBlockers(account, load.info, user.login);
+    if (!account.public) {
+      await lookupBlockers(account, load.info, user.login);
+      await lookupMentions(account, load.info, user.login);
+    }
     const setup = account.public ? null : await lookupRepoSetup(account, load.info, user.login);
     if (!current()) return;
     account.suggestScope = name;
@@ -2634,6 +2661,13 @@ function reviewFor(sample) {
   return review && { ...review, weeks, since };
 }
 
+// Later pull requests that mention a merge: places to look, counted in no number on the page.
+const mentionLinks = (list) => list.slice(0, 3).map((r) => `${openLink(r.repo, r.by)} mentions #${fmt(r.number)}`).join(", ");
+function revisitedNote(revisited) {
+  if (!revisited?.list.length) return "";
+  const n = revisited.list.length;
+  return `<p class="note">${fmt(n)} of your ${fmt(revisited.read)} newest merges with readable mentions ${n === 1 ? "was" : "were"} mentioned by a pull request opened within ${I.REWORK_HOURS} hours: ${mentionLinks(revisited.list)}. Compare the diffs: it can be a correction, the next step, or only a reference. These do not count against any merge.</p>`;
+}
 const reviewLinks = (items) => items.slice(0, 3).map((p) => openLink(p.repo, p.number)).join(" · ");
 
 const WORK_LABELS = { deps: "Dependencies", feature: "Features", fix: "Fixes", docs: "Documentation", ci: "CI", other: "Other" };
@@ -2667,6 +2701,7 @@ function reconsider(r) {
   const { reviews, context, unassigned } = r;
   if (reviews.newer.length) return `The last commit came after the last recorded review by another account in ${fmt(reviews.newer.length)} of ${fmt(reviews.timed)} merges with both times. Compare the diffs. A later review may have happened elsewhere. ${reviewLinks(reviews.newer)}`;
   if (unassigned.length) return `${fmt(unassigned.length)} of ${fmt(unassigned.length + r.named.length)} fix or revert titles within 72 hours of a merge lacked a unique match. Timing alone can connect unrelated changes. Check the original PR before assigning a cause. ${reviewLinks(unassigned)}`;
+  if (r.revisited.length) return `A later pull request mentioned ${fmt(r.revisited.length)} of this week's merges within ${I.REWORK_HOURS} hours. It can be a correction, the next step or only a reference, so compare the diffs. ${mentionLinks(r.revisited)}`;
   if (context.gaps.length >= 2) return `Over four weeks, ${fmt(context.gaps.length)} of ${fmt(context.merged)} merge titles suggest missing or incomplete data. These could be preventive changes. Check whether two diffs handle the same failure. ${reviewLinks(context.gaps)}`;
   if (!reviews.timed) return "No comparable review and commit times this week. Check the final diff on GitHub before drawing a conclusion.";
   return `On ${fmt(reviews.timed)} of ${fmt(r.merged)} merges, both times were available. None of those last commits was dated after the final review. Timestamps alone cannot show what was reviewed.`;
@@ -3110,7 +3145,7 @@ function coverageCard(c) {
 // Which limit each read draws on. GitHub does not count the rate-limit read itself.
 const OPERATION_BUCKETS = {
   profile: "core", events: "core", notifications: "core", ownedRepos: "core", traffic: "core", stargazers: "core", rateLimit: "free",
-  year: "graphql", contributionHistory: "graphql", pullRequests: "graphql", pullRequestCommits: "graphql", pullRequestBlockers: "graphql", repoSetup: "graphql", authoredPullRequests: "graphql",
+  year: "graphql", contributionHistory: "graphql", pullRequests: "graphql", pullRequestCommits: "graphql", pullRequestBlockers: "graphql", pullRequestMentions: "graphql", repoSetup: "graphql", authoredPullRequests: "graphql",
   reviewedPullRequests: "graphql", conversations: "graphql", reviewRequests: "graphql",
 };
 const bucketOf = (op) => (state.public && op === "authoredPullRequests" ? "search" : OPERATION_BUCKETS[op] || "core");
@@ -3143,7 +3178,7 @@ function ledgerSection() {
 
 const OPERATION_LABELS = {
   profile: "Profile", events: "Activity stream", notifications: "Notifications", year: "Contribution year",
-  pullRequests: "Pull request details", pullRequestCommits: "Last-commit times", pullRequestBlockers: "What blocks open pull requests", repoSetup: "Repository setup", authoredPullRequests: "Pull requests you opened", reviewedPullRequests: "Pull requests you reviewed",
+  pullRequests: "Pull request details", pullRequestCommits: "Last-commit times", pullRequestBlockers: "What blocks open pull requests", pullRequestMentions: "Mentions of your merges", repoSetup: "Repository setup", authoredPullRequests: "Pull requests you opened", reviewedPullRequests: "Pull requests you reviewed",
   conversations: "Conversations", reviewRequests: "Review requests", rateLimit: "Rate-limit budget", contributionHistory: "Contribution history",
   ownedRepos: "Repository list", traffic: "Repository traffic", stargazers: "Star dates",
   dependabotAlerts: "Dependabot alerts", communityProfile: "Community profiles",
@@ -4129,6 +4164,7 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
     footprint: () => loadFootprint(state),
     repoSetup: (info) => lookupRepoSetup(state, info, state.user.login),
     blockers: (info) => lookupBlockers(state, info, state.user.login),
+    mentions: (info) => lookupMentions(state, info, state.user.login),
     searchRepository,
     rateReview,
     responseList,

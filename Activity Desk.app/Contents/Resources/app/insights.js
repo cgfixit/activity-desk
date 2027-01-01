@@ -1221,7 +1221,7 @@ const LIFETIME_AGE_LABELS = { 1: "1 hour", 6: "6 hours", 24: "1 day", 72: "3 day
 const LIFETIME_UNLIKELY = 0.25;  // merged-later plus still-open shares at or below this count against a pull request open at that age
 const LIFETIME_GAP = 1.5;       // how far past your merges' median the all-pull-request median must be for a finding
 // A title that reads as a fix or a revert, allowing one leading [tag] and conventional "fix(scope):".
-const FIX_TITLE = /^\s*(?:\[[^\]]{1,40}\]\s*)?(?:fix(?:es|ed)?|hotfix|bugfix|revert(?:s|ed)?|roll\s?back)\b/i;
+const FIX_TITLE = /^\s*(?:\[[^\]]{1,40}\]\s*[-–—:]?\s*)?(?:fix(?:es|ed)?|hotfix|bugfix|revert(?:s|ed)?|roll\s?back)\b/i;
 // Whether an AI reviewer submitted a review before the merge. Known when one was found, or when every
 // review was read: past the first 10 an AI review could be unseen, so a long list without one is unknown.
 const aiReviewedBeforeMerge = (pr) => Array.isArray(pr.reviewList) &&
@@ -1272,6 +1272,27 @@ function followUpTitles(rows, merged, nowTime) {
     linked.push({ target, fix: f, hours: (opened - mergedAt(target)) / 36e5 });
   }
   return { linked, unassigned };
+}
+
+// Merges that a pull request opened within the follow-up window mentions, whatever its title says. A fix
+// does not always name the merge it corrects in its title, but a mention can also be a next step or a plain
+// reference, so this only says where to look and stays out of every rate. A pull request that mentions
+// three or more of these merges is a roundup and says nothing about one of them. Newest merge first.
+const ROUNDUP_MENTIONS = 3;
+function revisitedMerges(merged, nowTime) {
+  const read = merged.filter((pr) => Array.isArray(pr.mentions));
+  const links = read.flatMap((pr) => pr.mentions.filter((m) => m.repo === pr.repo && m.number !== pr.number)
+    .map((m) => ({ repo: pr.repo, number: pr.number, by: m.number, merged: Date.parse(pr.mergedAt), opened: Date.parse(m.at) })));
+  const mentioned = new Map();
+  for (const l of links) mentioned.set(prKey(l.repo, l.by), (mentioned.get(prKey(l.repo, l.by)) || 0) + 1);
+  const first = new Map();
+  for (const l of links) {
+    const hours = (l.opened - l.merged) / 36e5;
+    if (!(hours > 0 && hours <= REWORK_HOURS) || l.opened > nowTime || mentioned.get(prKey(l.repo, l.by)) >= ROUNDUP_MENTIONS) continue;
+    const key = prKey(l.repo, l.number);
+    if (!first.has(key) || hours < first.get(key).hours) first.set(key, { repo: l.repo, number: l.number, by: l.by, hours, merged: l.merged });
+  }
+  return { read: read.length, list: [...first.values()].sort((a, b) => b.merged - a.merged).map(({ merged: _, ...r }) => r) };
 }
 
 function summarizeOutcomes(prInfo, login, now) {
@@ -1466,7 +1487,11 @@ function summarizeOutcomes(prInfo, login, now) {
   } : null;
   const commits = { asked: merged.length, read: parts.length };
 
-  return { authored: mine.length, merged: merged.length, rework, flow, baseline, overdueAfterHours, overdue, late, lifetime, split, commits };
+  const revisited = revisitedMerges(merged, nowTime);
+  // A merge a fix title already named is counted above, not listed twice.
+  revisited.list = revisited.list.filter((r) => !hit.has(prKey(r.repo, r.number)));
+
+  return { authored: mine.length, merged: merged.length, rework, revisited, flow, baseline, overdueAfterHours, overdue, late, lifetime, split, commits };
 }
 
 // ---------- Weekly snapshots ----------
@@ -2864,12 +2889,14 @@ const SUGGESTION_RULES = [
       // Each line of advice is aimed at side a of its comparison, so it only fits when a is the higher side.
       const g = r.standouts.find((x) => x.a.followed / x.a.n > x.b.followed / x.b.n);
       const aimed = g ? [[START[g.key]]] : [];
+      const also = outcomes.revisited.list;
       return {
         tone: "warn", confirmed: r.standouts.length > 0, evidence: [r.followed, r.settled, REWORK_RATE],
         basis: `${plural(r.settled, "merged pull request")} you opened, each at least ${REWORK_HOURS / 24} days old`,
-        targets: r.examples.map((e) => ref(`${prLabel(e)}${e.lines != null || e.agent ? ` (${[e.lines != null ? `${lines(e.lines)} lines` : "", e.agent ? "agent" : ""].filter(Boolean).join(", ")})` : ""}: #${e.by} followed after ${durationLabel(e.hours)}`, e.repo, e.number)),
+        targets: r.examples.map((e) => ref(`${prLabel(e)}${e.lines != null || e.agent ? ` (${[e.lines != null ? `${lines(e.lines)} lines` : "", e.agent ? "agent" : ""].filter(Boolean).join(", ")})` : ""}: #${e.by} followed after ${durationLabel(e.hours)}`, e.repo, e.number))
+          .concat(also.map((e) => ref(`${prLabel(e)}: #${e.by} mentions it, opened ${durationLabel(e.hours)} later`, e.repo, e.by))),
         why: [["DORA measures the instability of software delivery partly by change fail rate: the share of deployments that need immediate intervention afterwards, likely a rollback or a hotfix.", "dora-metrics"]],
-        seen: `Fix or revert titles named ${r.followed} of your ${plural(r.settled, "settled merge")} within ${REWORK_HOURS / 24} days. ${reworkStandout(r)} A reference alone cannot establish the cause or whether anything was deployed.`,
+        seen: `Fix or revert titles named ${r.followed} of your ${plural(r.settled, "settled merge")} within ${REWORK_HOURS / 24} days. ${reworkStandout(r)} A reference alone cannot establish the cause or whether anything was deployed.${also.length ? ` ${plural(also.length, "more merge")} ${also.length === 1 ? "was" : "were"} mentioned by a pull request opened within ${REWORK_HOURS / 24} days, which can be a correction or only the next step; ${also.length === 1 ? "it is" : "they are"} not counted here.` : ""}`,
         act: [
           ["Compare the diffs for each pair. For confirmed mistakes, record what the first change missed. Add a regression check for the most common miss."],
           ...aimed,
@@ -3896,6 +3923,9 @@ function weeklyReview({ info, login, repo = "", week, at, source = repo ? "filte
   const batches = mergeBatches(context);
   const gaps = context.filter((p) => DATA_GAP.test(p.title)).map(reviewRef);
   const { unassigned, linked } = followUpTitles(opened, merges, end);
+  const named = new Set(linked.map(({ target }) => prKey(target.repo, target.number)));
+  const inWeek = new Set(merged.map((pr) => prKey(pr.repo, pr.number)));
+  const revisited = revisitedMerges(merges, end).list.filter((r) => inWeek.has(prKey(r.repo, r.number)) && !named.has(prKey(r.repo, r.number)));
   const reviews = { known: 0, reviewed: [], timed: 0, newer: [] };
   for (const pr of merged) {
     const merge = Date.parse(pr.mergedAt);
@@ -3915,7 +3945,7 @@ function weeklyReview({ info, login, repo = "", week, at, source = repo ? "filte
   ].filter(Boolean);
   return {
     week, end, opened: opened.length, merged: merged.length, example: (merged[0] || opened[0]) && reviewRef(merged[0] || opened[0]),
-    reviews, unassigned, named: linked.map(({ fix }) => reviewRef(fix)),
+    reviews, unassigned, revisited, named: linked.map(({ fix }) => reviewRef(fix)),
     context: { start: contextStart, merged: context.length, gaps, batches, grouped: sum(batches.map((b) => b.members.length)) },
     work: weeklyWork(opened, merged),
     ...pickExperiment(candidates, feedback, week, source, repo),
@@ -4744,6 +4774,13 @@ function checkContexts(rollup) {
     .filter((c) => typeof c.name === "string" && c.name);
   return { list, partial: list.length !== rollup.contexts.totalCount };
 }
+// The pull requests that mention one, from its own read. Null when it was not read.
+function mentionFacts(node) {
+  const nodes = node?.pullRequest?.timelineItems?.nodes;
+  if (!Array.isArray(nodes)) return null;
+  return nodes.map((n) => n?.source).filter((s) => s?.__typename === "PullRequest" && Number.isInteger(s.number) && validTime(s.createdAt) && typeof s.repository?.nameWithOwner === "string")
+    .map((s) => ({ repo: s.repository.nameWithOwner, number: s.number, at: s.createdAt }));
+}
 // The paths a pull request changes, held for this session only. `more` when it changes more than were read.
 function fileList(files) {
   if (!Array.isArray(files?.nodes)) return null;
@@ -5381,6 +5418,7 @@ const api = {
   parseAgentPrefixes,
   setAgentPrefixes,
   blockerFacts,
+  mentionFacts,
   commitFacts,
   threadFacts,
   setupFacts,
