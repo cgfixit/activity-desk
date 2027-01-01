@@ -470,3 +470,82 @@ test("public view: the instructions card needs a token", () => {
   const { checked } = read(account(rows(6, (i) => [`claude/t${i}`, "MERGED"])), { publicView: true });
   assert.equal(checked("write-agent-instructions").detail, "Needs a token. Repository setup is read with one.");
 });
+
+// One pull request's answer from the blockers read. A check is [name, result, isRequired].
+function blocked(mergeable, head, base = [], { total, decision = null } = {}) {
+  const rollup = (list) => list && { contexts: { totalCount: total ?? list.length, nodes: list.map(([name, conclusion, isRequired]) => ({ name, conclusion, isRequired })) } };
+  return { blockers: insights.blockerFacts({ pullRequest: { mergeable, reviewDecision: decision, baseRefName: "main",
+    commits: { nodes: [{ commit: { statusCheckRollup: rollup(head) } }] }, baseRef: { target: { statusCheckRollup: rollup(base) } } } }) };
+}
+
+test("blocker facts keep what GitHub did not answer unknown", () => {
+  assert.equal(insights.blockerFacts(null), null);
+  assert.equal(insights.blockerFacts({ pullRequest: null }), null);
+  const unread = blocked("UNKNOWN", null, null).blockers;
+  assert.deepEqual(unread, { conflict: null, decision: null, base: "main", failing: null, partial: null });
+  const facts = blocked("CONFLICTING", [["build", "FAILURE", true], ["build", "SUCCESS", true], ["lint", "TIMED_OUT", false], ["e2e", "CANCELLED", true], ["old", "FAILURE"]],
+    [["build", "FAILURE"], ["lint", "SUCCESS"], ["lint", "FAILURE"]]).blockers;
+  assert.equal(facts.conflict, true);
+  assert.deepEqual(facts.failing, [
+    { name: "build", required: true, onBase: "failed" },
+    { name: "lint", required: false, onBase: null }, // both results on the base branch settle nothing
+    { name: "old", required: null, onBase: null },
+  ]);
+  assert.equal(blocked("MERGEABLE", [["build", "FAILURE", true]], [], { total: 130 }).blockers.partial, true);
+  // A legacy commit status carries its name and result under other fields.
+  const status = { contexts: { totalCount: 1, nodes: [{ context: "ci/deploy", state: "ERROR", isRequired: true }] } };
+  assert.equal(insights.blockerFacts({ pullRequest: { baseRefName: "main", commits: { nodes: [{ commit: { statusCheckRollup: status } }] } } }).failing[0].name, "ci/deploy");
+});
+
+test("a failing check is traced to the base branch or sent back, and a conflict comes before a review", () => {
+  const open = (branch, n, extra) => [branch, "OPEN", { lastCommitAt: at(40 - n), ...extra }];
+  const broken = [["build", "FAILURE"], ["lint", "SUCCESS"]];
+  const info = account([
+    open("claude/conflict", 1, { checks: "passed", ...blocked("CONFLICTING", [["build", "SUCCESS", true]], broken) }),
+    open("claude/clean", 2, { checks: "passed", ...blocked("MERGEABLE", [["build", "SUCCESS", true]], broken, { decision: "REVIEW_REQUIRED" }) }),
+    open("codex/base", 3, { checks: "failed", ...blocked("MERGEABLE", [["build", "FAILURE", true]], broken) }),
+    open("codex/own", 4, { checks: "failed", ...blocked("MERGEABLE", [["lint", "FAILURE", false]], broken) }),
+    open("codex/draft", 5, { checks: "pending", isDraft: true, ...blocked("CONFLICTING", [], broken) }),
+  ]);
+  const waiting = insights.summarizeWaiting({ requests: { items: [] }, conversations: { items: [] }, prInfo: info, login: "me", now: NOW });
+  const { card, agents } = read(info, { waiting });
+  const states = insights.openPrStates({ prInfo: info, waiting, agents, login: "me", now: NOW });
+  assert.deepEqual(states.map((s) => s.stuck && s.stuck.kind), ["merge-conflict", "passed-waiting", "checks-failed", "checks-failed", "draft-idle"], "a conflict does not hurry a draft");
+  const waits = card("unstick-open-prs").targets.map((t) => t.text);
+  assert.match(waits[0], /#1 \(Claude\): conflicts with main, last commit \d+ days ago: have the agent update the branch from main and resolve it$/);
+  assert.match(waits[1], /#3 \(Codex\): "build" failed on the last commit, made \d+ days ago; it fails on main too, so look at main first$/);
+  assert.match(waits[2], /#4 \(Codex\): "lint" failed \(not required to merge\).*it passes on main: send it back to the agent or close it$/);
+  const queue = card("work-agent-queue");
+  assert.match(queue.act[0][0], /^Resolve the merge conflict on me\/app #1 first/);
+  assert.match(queue.targets[1].text, /checks passed, review required/);
+  assert.match(queue.act[1][0], /^Hold the 1 whose failing check also fails on the base branch/);
+  assert.doesNotMatch(queue.seen, /could not be read|not read/);
+  const shared = card("fix-shared-check");
+  assert.equal(shared.title, "Fix main before the pull requests that fail with it");
+  assert.deepEqual([shared.metric.value, shared.targets[0].text], [1, 'me/app #3: "build" fails, and on main too']);
+});
+
+test("one check failing on several pull requests is one thing to look at, and an unread name is not a clear result", () => {
+  const info = (extra) => account(rows(3, (i) => [`claude/r${i}`, "OPEN", { checks: "failed", ...extra(i) }]));
+  const same = read(info(() => blocked("MERGEABLE", [["build", "FAILURE", true]], [["build", "SUCCESS"]])));
+  const shared = same.card("fix-shared-check");
+  assert.equal(shared.title, "Look for one cause behind a check that keeps failing");
+  assert.match(shared.seen, /^"build" fails on 3 open pull requests of yours into main in me\/app, and passes on the latest commit of main\.$/);
+  assert.equal(read(info((i) => blocked("MERGEABLE", [[`job-${i}`, "FAILURE", true]]))).checked("fix-shared-check").status, "clear");
+  const unread = read(info(() => ({}))).checked("fix-shared-check");
+  assert.deepEqual([unread.status, unread.metric], ["unavailable", null]);
+  assert.match(insights.deriveSuggestions({ publicView: true }).checked.find((c) => c.id === "fix-shared-check").detail, /^Needs a token/);
+});
+
+test("reading conflicts does not move the saved count of pull requests waiting on you", () => {
+  const waits = (extra) => {
+    const info = account([["claude/a", "OPEN", { checks: "none", ...extra }], ["claude/b", "OPEN", { checks: "passed", ...extra }], ["claude/c", "OPEN", { checks: "failed", ...extra }]]);
+    const waiting = insights.summarizeWaiting({ requests: { items: [] }, conversations: { items: [] }, prInfo: info, login: "me", now: NOW });
+    return read(info, { waiting }).card("unstick-open-prs");
+  };
+  const before = waits({});
+  const after = waits(blocked("CONFLICTING", [["build", "FAILURE", true]]));
+  assert.match(before.seen, /^2 open/);
+  assert.match(after.seen, /^3 open pull requests .*: 3 with a merge conflict/);
+  assert.deepEqual(after.metric, before.metric);
+});

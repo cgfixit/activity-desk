@@ -114,6 +114,19 @@ test("only supported reads from the app frame reach the GitHub transport", async
   assert.doesNotMatch(commits.query, /\b(body|bodyText|bodyHTML|diffHunk|path)\b/);
   assert.doesNotMatch(commits.query.replace(/name: \$r\d+/g, ""), /\b(email|name|message|messageHeadline|mutation)\b/);
   assert.equal((await invoke("github", "pullRequestCommits", Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 })))).status, 400);
+  // What blocks an open pull request: a conflict, the review it needs, and check names with their results
+  // here and on the base branch. No output, links, descriptions or commit details.
+  calls.length = 0;
+  assert.equal((await invoke("github", "pullRequestBlockers", [{ repo: "fixture/example", number: 1 }, { repo: "fixture/other", number: 2 }])).ok, true);
+  const blockers = JSON.parse(calls[0].options.body);
+  assert.deepEqual(blockers.variables, { o0: "fixture", r0: "example", n0: 1, o1: "fixture", r1: "other", n1: 2 });
+  assert.match(blockers.query, /p1: repository\(owner: \$o1, name: \$r1\) \{ pullRequest\(number: \$n1\) \{ mergeable reviewDecision baseRefName/);
+  assert.match(blockers.query, /name conclusion isRequired\(pullRequestNumber: \$n1\)/);
+  assert.match(blockers.query, /baseRef \{ target \{ \.\.\. on Commit \{ statusCheckRollup/);
+  assert.doesNotMatch(blockers.query, /\b(body|bodyText|description|detailsUrl|targetUrl|text|summary|annotations|title|email|message|mutation)\b/);
+  for (const args of [[], [{ repo: "fixture", number: 1 }], [{ repo: "fixture/example", number: 0 }], Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 }))]) {
+    assert.equal((await invoke("github", "pullRequestBlockers", args)).status, 400, JSON.stringify(args).slice(0, 60));
+  }
   // The setup read asks each repository what its default branch requires, whether auto-merge can be
   // turned on, and whether agent instruction files exist, by type only, so no file content comes back.
   calls.length = 0;

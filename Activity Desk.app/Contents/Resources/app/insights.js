@@ -1579,18 +1579,23 @@ function reviewEvidence(pr, me, through = Infinity) {
     afterReview: !incomplete && others.length && validTime(pr.lastCommitAt)
       ? Date.parse(pr.lastCommitAt) > Date.parse(others[0].at) : null,
     openThreads: pr.aiThreads?.open ?? null,
+    conflict: pr.blockers?.conflict ?? null,
+    needsApproval: pr.blockers?.decision === "review_required",
   };
 }
 // What a pull request whose checks passed waits on, most pressing first, and the step for each. The
-// agent queue sorts by it. Mergeability is not read, so the last reason sends you to GitHub for it.
+// agent queue sorts by it. The last reason sends you to GitHub, which can hold a merge back for a rule
+// that is not read here.
 const PASSED_STEPS = {
+  "merge-conflict": "Resolve the merge conflict",
   "changes-requested": "Read the requested changes",
   "open-ai-threads": "Read the open AI threads",
   "commit-after-review": "Check the commit after the last review",
+  "approval-required": "Get the approving review its branch requires",
   "review-or-merge-check": "Check reviews and merge requirements",
 };
-const passedReason = (r) => (r.request && !r.incomplete ? "changes-requested" : r.openThreads ? "open-ai-threads"
-  : r.afterReview ? "commit-after-review" : "review-or-merge-check");
+const passedReason = (r) => (r.conflict ? "merge-conflict" : r.request && !r.incomplete ? "changes-requested" : r.openThreads ? "open-ai-threads"
+  : r.afterReview ? "commit-after-review" : r.needsApproval ? "approval-required" : "review-or-merge-check");
 
 function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
   const me = String(login || "").toLowerCase();
@@ -1759,7 +1764,7 @@ function summarizeAgentOps(prInfo, login, now, outcomes, setup = null) {
     passed: [], failing: [], running: [], draft: [], unchecked: [], unknown: [] };
   for (const pr of openAgent) {
     queue[checkGroup(pr)].push({ repo: pr.repo, number: pr.number, agent: agentOfPr(pr), days: (nowTime - start(pr)) / DAY_MS,
-      draft: Boolean(pr.isDraft), review: reviewEvidence(pr, me) });
+      draft: Boolean(pr.isDraft), review: reviewEvidence(pr, me), blockers: pr.blockers || null });
   }
   const priority = Object.keys(PASSED_STEPS);
   queue.passed.sort((a, b) => priority.indexOf(passedReason(a.review)) - priority.indexOf(passedReason(b.review)));
@@ -2668,6 +2673,7 @@ const mostlyAgents = (list) => list.filter((r) => r.agent).length * 2 > list.len
 // What an open pull request can wait on, in the order openPrStates gives it and the card lists it.
 const STUCK_KINDS = {
   "changes-requested": "with changes requested", "review-requested-of-you": "asking for your review", "reply-owed": "with a reply to answer",
+  "merge-conflict": "with a merge conflict",
   "checks-failed": "with a failing check", "passed-waiting": "waiting to merge after passing checks", "draft-idle": "idle as a draft for two weeks or more",
 };
 // Open pull requests from openPrStates that have waited on you for two days or more, by what they wait on,
@@ -2690,12 +2696,42 @@ function currentWaits({ openPrs, waiting, prInfo }, nowTime) {
   const untimed = waiting?.reviews?.filter((r) => r.direct && !timedRequest(r)).length;
   if (untimed) gaps.push(`no recorded time for ${plural(untimed, "direct review request")}`);
   const own = (openPrs || []).filter((s) => s.own && s.days >= SUGGEST_WAITING_DAYS);
-  const unchecked = own.filter((s) => !s.stuck && s.checks == null).length;
+  const unchecked = own.filter((s) => (!s.stuck || s.stuck.kind === "merge-conflict") && s.checks == null).length;
   if (unchecked) gaps.push(`check results could not be read on ${plural(unchecked, "open pull request")} of yours`);
-  const undated = own.filter((s) => !s.lastCommitAt && (s.stuck?.kind === "checks-failed" || s.stuck?.kind === "passed-waiting"
+  const undated = own.filter((s) => !s.lastCommitAt && (["merge-conflict", "checks-failed", "passed-waiting"].includes(s.stuck?.kind)
     || (!s.stuck && s.draft && s.days >= SUGGEST_STALE_DAYS))).length;
   if (undated) gaps.push(`no last-commit time on ${plural(undated, "open pull request")}`);
   return { stuck, gaps };
+}
+// Check names come from the repository's workflows and can be any length.
+const checkList = (names) => `"${names[0].slice(0, 60)}"${names.length === 2 ? ` and "${names[1].slice(0, 60)}"` : names.length > 2 ? ` and ${names.length - 1} more checks` : ""}`;
+// What failed, and where to fix it. A check that fails on the base branch as well is not this pull
+// request's to fix first. Null results on the base are unread, and say nothing either way.
+function failingAdvice({ failing, base, partial } = {}) {
+  if (!failing?.length) return null;
+  const onBase = failing.filter((c) => c.onBase === "failed");
+  const optional = !partial && failing.every((c) => c.required === false);
+  return {
+    what: `${checkList(failing.map((c) => c.name))} failed${optional ? ` (not required to merge)` : ""}`,
+    base: onBase.length === failing.length ? "all" : onBase.length ? "some" : failing.every((c) => c.onBase === "passed") ? "none" : null,
+    where: onBase.length ? `${onBase.length === failing.length ? (failing.length === 1 ? "it fails" : "they fail") : `${checkList(onBase.map((c) => c.name))} ${onBase.length === 1 ? "fails" : "fail"}`} on ${base} too, so look at ${base} first`
+      : failing.every((c) => c.onBase === "passed") ? `${failing.length === 1 ? "it passes" : "they pass"} on ${base}` : "",
+  };
+}
+// One failing check shared by several of your open pull requests into one branch, or by a pull request and
+// the branch itself: looking there once can save looking in each. Most pull requests first.
+function sharedChecks(openPrs) {
+  const groups = new Map();
+  for (const s of openPrs || []) {
+    if (!s.own || s.checks !== "failed") continue;
+    for (const c of s.blockers?.failing || []) {
+      const key = JSON.stringify([s.repo, s.blockers.base, c.name]);
+      if (!groups.has(key)) groups.set(key, { repo: s.repo, base: s.blockers.base, name: c.name, onBase: c.onBase, prs: [] });
+      groups.get(key).prs.push(s);
+    }
+  }
+  return [...groups.values()].filter((g) => g.prs.length > 1 || g.onBase === "failed")
+    .sort((a, b) => Number(b.onBase === "failed") - Number(a.onBase === "failed") || b.prs.length - a.prs.length || a.name.localeCompare(b.name));
 }
 const STUCK_STEPS = {
   "changes-requested": ({ stuck: w, lastCommitAt }, ago) => {
@@ -2704,7 +2740,16 @@ const STUCK_STEPS = {
   },
   "review-requested-of-you": ({ stuck: w }, ago) => `opened by ${w.by}, waiting ${ago} for your review: review it, or reply with when you will`,
   "reply-owed": ({ stuck: w }, ago) => `${w.by} wrote last, ${ago} ago: answer or resolve the thread`,
-  "checks-failed": ({ agent }, ago) => `a check failed on the last commit, made ${ago} ago: ${agent ? "send it back to the agent" : "fix it"} or close it`,
+  "merge-conflict": ({ stuck: w, agent, blockers }, ago) => {
+    const failed = failingAdvice(blockers || undefined);
+    return `conflicts with ${w.base}, last commit ${ago} ago: ${agent ? `have the agent update the branch from ${w.base} and resolve it` : `update the branch from ${w.base} and resolve it`}${failed ? `. ${failed.what} as well` : ""}`;
+  },
+  "checks-failed": ({ agent, blockers }, ago) => {
+    const back = `${agent ? "send it back to the agent" : "fix it"} or close it`;
+    const failed = failingAdvice(blockers || undefined);
+    if (!failed) return `a check failed on the last commit, made ${ago} ago: ${back}`;
+    return `${failed.what} on the last commit, made ${ago} ago${failed.where ? `; ${failed.where}` : ""}${failed.base === "all" ? "" : failed.base === "some" ? `, then ${back}` : `: ${back}`}`;
+  },
   "passed-waiting": ({ stuck: w, guard, workKind }, ago) => {
     const setup = requiresCheck(guard) ? "The default branch already requires a check."
       : guard?.requiredCheck === "none" ? "The default branch has no required check." : "Check requirements were not read.";
@@ -2724,15 +2769,44 @@ const SUGGESTION_RULES = [
       if (stuck.length < SUGGEST_PENDING_MIN) return limit ? { unavailable: limit } : null;
       const counts = Object.entries(STUCK_KINDS).map(([kind, label]) => [stuck.filter((s) => s.stuck.kind === kind).length, label])
         .filter(([n]) => n).map(([n, label]) => `${n} ${label}`);
-      const checked = stuck.some((s) => s.stuck.kind === "checks-failed" || s.stuck.kind === "passed-waiting");
+      const settled = stuck.filter((s) => s.stuck.kind === "checks-failed" || s.stuck.kind === "passed-waiting");
+      const checked = settled.length > 0;
+      const unnamed = settled.filter((s) => s.blockers?.conflict == null || (s.stuck.kind === "checks-failed" && !s.blockers.failing?.length)).length;
       return {
         tone: "info", now: true,
         basis: `${plural(openPrs.length, "open pull request")} you opened, were asked to review, or have a reply waiting on`,
         targets: stuck.slice(0, SUGGEST_TARGETS).map((s) => ref(`${prLabel(s)}${s.draft ? " (draft)" : ""}${s.agent ? ` (${s.agent})` : ""}: ${STUCK_STEPS[s.stuck.kind](s, durationLabel(s.hours))}`, s.repo, s.number)),
         seen: `${limit ? "At least " : ""}${plural(stuck.length, "open pull request")} have waited on you for ${SUGGEST_WAITING_DAYS} days or more: ${counts.join(", ")}.`
-          + (checked ? " Check results use the last commit date. The check's name and mergeability are unread." : "")
+          + (checked ? ` Check results use the last commit date.${unnamed ? ` On ${plural(unnamed, "pull request")}, the failing check's name or a conflict with the base branch could not be read.` : ""}` : "")
           + (limit ? ` ${limit}` : ""),
         act: [["Start at the top of Where: each line names what that pull request waits on and the next step. Close any you no longer mean to finish with a one-line reason, so nobody keeps waiting on it."]],
+      };
+    },
+  },
+  {
+    id: "fix-shared-check", area: "Pull requests", source: "Pull requests you opened",
+    title: "Look for one cause behind a check that keeps failing",
+    check: ({ openPrs, prInfo }) => {
+      if (!prInfo) return { unavailable: "The search for pull requests you opened did not load." };
+      const failed = openPrs.filter((s) => s.own && s.checks === "failed");
+      const unread = failed.filter((s) => !s.blockers?.failing?.length).length;
+      const groups = sharedChecks(openPrs);
+      const limit = unread ? `The failing check could not be read on ${plural(unread, "open pull request")}.` : "";
+      if (!groups.length) return limit ? { unavailable: limit } : null;
+      const [g] = groups;
+      const broken = g.onBase === "failed";
+      const more = groups.length - 1;
+      const where = ({ repo, base, name, onBase, prs }) => `${repo} ${prs.slice(0, 3).map((s) => `#${s.number}`).join(", ")}${prs.length > 3 ? ` and ${prs.length - 3} more` : ""}: ${checkList([name])} fails${onBase === "failed" ? `, and on ${base} too` : ""}`;
+      return {
+        tone: "info", now: true,
+        title: broken ? `Fix ${g.base} before the pull requests that fail with it` : undefined,
+        basis: `${plural(failed.length - unread, "open pull request")} you opened with a failing check that could be read`,
+        targets: groups.slice(0, SUGGEST_TARGETS).map((x) => ref(where(x), x.repo, x.prs[0].number)),
+        seen: `${checkList([g.name])} fails on ${plural(g.prs.length, "open pull request")} of yours into ${g.base} in ${g.repo}${broken ? `, and on the latest commit of ${g.base} itself`
+          : g.onBase === "passed" ? `, and passes on the latest commit of ${g.base}` : `. Its result on ${g.base} could not be read`}.${more ? ` ${plural(more, "other check")} ${more === 1 ? "fails" : "fail"} in more than one place too.` : ""}${limit ? ` ${limit}` : ""}`,
+        act: [[broken
+          ? `Open the failed run on ${g.base} and compare its error with the one on a pull request below. If they match, fix ${g.base}, then update the pull requests from it before sending any back. The same check can fail for different reasons.`
+          : `Compare the error in two of these before working on each alone. The same error points to something they share, such as a dependency, a service the check calls, or a flaky step. Different errors go back one by one.${g.onBase === "passed" ? "" : ` Check whether it fails on ${g.base} too.`}`]],
       };
     },
   },
@@ -2946,7 +3020,7 @@ const SUGGESTION_RULES = [
       if (!q?.open || q.passed.length + q.failing.length < AGENT_QUEUE_MIN) return limits ? { unavailable: limits } : null;
       const row = (r, what) => {
         const v = r.review;
-        const notes = [what, v.incomplete ? "review history incomplete" : v.request && "changes requested",
+        const notes = [what, v.conflict && "merge conflict", v.needsApproval && "review required", v.incomplete ? "review history incomplete" : v.request && "changes requested",
           v.openThreads && plural(v.openThreads, "open AI thread"), v.afterReview && "commit after review"].filter(Boolean);
         return ref(`${prLabel(r)} (${r.agent}): ${notes.join(", ")}, open ${plural(Math.floor(r.days), "day")}`, r.repo, r.number);
       };
@@ -2954,15 +3028,22 @@ const SUGGESTION_RULES = [
       const first = q.passed[0];
       const reason = first && passedReason(first.review);
       const count = (k) => q.passed.filter((r) => passedReason(r.review) === k).length;
-      const waits = [["changes-requested", "changes requested"], ["open-ai-threads", "open AI threads"], ["commit-after-review", "a commit after the last review"]]
+      const waits = [["merge-conflict", "a merge conflict"], ["changes-requested", "changes requested"], ["open-ai-threads", "open AI threads"], ["commit-after-review", "a commit after the last review"], ["approval-required", "a required review to get"]]
         .filter(([k]) => count(k)).map(([k, what]) => `${count(k)} ${count(k) === 1 ? "has" : "have"} ${what}`);
       const incomplete = q.passed.filter((r) => r.review.incomplete).length;
+      // Conflicts are said only where they were read; the rest still needs a look on GitHub.
+      const unreadMerge = q.passed.filter((r) => r.review.conflict == null).length;
+      const merge = !unreadMerge ? "" : unreadMerge === q.passed.length ? " Whether they conflict with their base branch could not be read."
+        : ` Whether ${unreadMerge} of them ${unreadMerge === 1 ? "conflicts" : "conflict"} with the base branch could not be read.`;
+      const advice = q.failing.map((r) => failingAdvice(r.blockers || undefined));
+      const held = advice.filter((a) => a?.base === "all").length;
+      const named = advice.filter(Boolean).length;
       return {
         tone: "info", now: true,
-        title: q.passed.length ? undefined : "Send failing agent pull requests back with the failing check",
+        title: q.passed.length ? undefined : held === q.failing.length ? "Fix the base branch before sending failing agent pull requests back" : "Send failing agent pull requests back with the failing check",
         basis: `${plural(q.open, "open agent pull request")} you opened`,
-        targets: [...q.passed.map((r) => row(r, "checks passed")), ...q.failing.map((r) => row(r, "failing check"))].slice(0, SUGGEST_TARGETS),
-        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed.${waits.length ? ` Of those that passed, ${waits.join(", ")}.` : ""}${incomplete ? ` ${incomplete} ${incomplete === 1 ? "has" : "have"} an incomplete review history, so requested changes there are unknown.` : ""}${limits ? ` ${limits}` : ""} Mergeability is not read, so it needs a check on GitHub.`,
+        targets: [...q.passed.map((r) => row(r, "checks passed")), ...q.failing.map((r, i) => row(r, advice[i] ? `${advice[i].what}${advice[i].where ? `, ${advice[i].where}` : ""}` : "failing check"))].slice(0, SUGGEST_TARGETS),
+        seen: `Among ${plural(q.open, "open agent pull request")}, ${plural(q.passed.length, "non-draft")} passed checks and ${q.failing.length} failed.${waits.length ? ` Of those that passed, ${waits.join(", ")}.` : ""}${incomplete ? ` ${incomplete} ${incomplete === 1 ? "has" : "have"} an incomplete review history, so requested changes there are unknown.` : ""}${limits ? ` ${limits}` : ""}${merge}`,
         why: [
           ["DORA's guidance for teams says that spreading people across several tasks makes tasks take longer to finish, and that its research shows limits on work in process help improve software delivery performance.", "dora-wip"],
           ...(q.passed.length ? [["Auto-merge merges a pull request automatically after all required reviews and status checks pass. It must be enabled for the repository first, and on GitHub Free it is available in public repositories.", "gh-auto-merge"]] : []),
@@ -2970,7 +3051,8 @@ const SUGGESTION_RULES = [
         act: [
           ...(first ? [[`${PASSED_STEPS[reason]} on ${prLabel(first)} first, then the others in the order listed. ${reason === "review-or-merge-check"
             ? "Passing checks alone cannot establish mergeability." : "Before merging any of them, check reviews and merge requirements on GitHub: passing checks alone cannot establish mergeability."}`]] : []),
-          ...(q.failing.length ? [["Open Checks on GitHub to find the failing check. Give the agent its name, or close the pull request and retry from the current default branch."]] : []),
+          ...(held ? [[`Hold ${held === q.failing.length ? "the failing ones" : `the ${held} whose failing check also fails on the base branch`}: compare the error with the one on the base branch, and fix it there first if they match.`]] : []),
+          ...(held < q.failing.length ? [[`${named === q.failing.length ? "Open the failing check on GitHub and give the agent its name and first error" : "Open Checks on GitHub to find the failing check. Give the agent its name"}, or close the pull request and retry from the current default branch.`]] : []),
         ],
       };
     },
@@ -3197,8 +3279,10 @@ const SUGGESTION_RULES = [
       // Where too few finished after that age, say so, so a missing share does not read as a better outlook.
       const laterNote = (r) => (r.later ? `; of yours open this long, ${laterShares(r.later)} (${r.later.ended} finished in between)`
         : outcomes?.lifetime ? "; too few of yours lasted this long and finished to compare" : "");
+      const conflicts = new Map((openPrs || []).filter((s) => s.blockers?.conflict).map((s) => [prKey(s.repo, s.number), s.blockers.base]));
+      const conflictNote = (r) => (conflicts.has(prKey(r.repo, r.number)) ? `, conflicts with ${conflicts.get(prKey(r.repo, r.number))}` : "");
       const changesNote = (c) => (c ? `, changes requested by ${c.by} ${durationLabel((nowTime - Date.parse(c.since)) / 36e5)} ago` : "");
-      const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}${changesNote(askedOf(r))}${laterNote(r)}`, r.repo, r.number);
+      const target = (r) => ref(`${prLabel(r)}${r.draft ? " (draft)" : ""}${r.agent ? ` (${r.agent})` : ""}: open ${plural(Math.floor(r.days), "day")}${changesNote(askedOf(r))}${conflictNote(r)}${laterNote(r)}`, r.repo, r.number);
       // Mostly agent work: rerunning the task is often cheaper than reviving a stale branch.
       const agentAct = (list) => (mostlyAgents(list)
         ? [["Most of these are agent pull requests. Close any you would not merge as they are and rerun the task from the current default branch with a sharper brief, instead of rebasing an old attempt."]] : []);
@@ -3554,7 +3638,11 @@ const rateMetric = (label, k, n) => ({ label, value: k / n, unit: "share", range
 const SUGGESTION_METRICS = {
   // Counted only when every source of a wait loaded, so a source that failed never reads as fewer waits.
   "unstick-open-prs": ({ waits }) => !waits.gaps.length
-    && { label: `Open pull requests waiting on you for ${SUGGEST_WAITING_DAYS} days or more`, value: waits.stuck.length, unit: "count" },
+    && { label: `Open pull requests waiting on you for ${SUGGEST_WAITING_DAYS} days or more`, unit: "count",
+      // A conflict on a pull request with no finished check was not counted before conflicts were read.
+      value: waits.stuck.filter((s) => s.stuck.kind !== "merge-conflict" || s.checks === "passed" || s.checks === "failed").length },
+  "fix-shared-check": ({ openPrs, prInfo }) => prInfo && !openPrs.some((s) => s.own && (s.checks == null || (s.checks === "failed" && !s.blockers?.failing?.length)))
+    && { label: "Open pull requests sharing a failing check", value: new Set(sharedChecks(openPrs).flatMap((g) => g.prs)).size, unit: "count" },
   "trace-follow-up-fixes": ({ outcomes: o }) => o && o.rework.settled >= REWORK_MIN_SETTLED && rateMetric("Merges named in fix titles", o.rework.followed, o.rework.settled),
   "limit-open-work": ({ outcomes: o }) => o?.baseline && { label: "Median time to merge", value: o.baseline.medianHours, unit: "hours", range: o.baseline.medianRange },
   "merge-finished-work": ({ outcomes: o }) => o?.split && o.split.waitingShare != null && { label: "Open hours after the last commit", value: o.split.waitingShare, unit: "share" },
@@ -3984,6 +4072,7 @@ function whereTargets(list = []) {
 const SEARCH_LACKS = (what) => `Needs a token. GitHub's public search lists pull requests without ${what}.`;
 const PUBLIC_NEEDS = {
   "unstick-open-prs": "Needs a token. Review verdicts, review requests, conversations and check results are not public, so what waits on you cannot be read.",
+  "fix-shared-check": "Needs a token. Check results are read with one.",
   "review-before-merge": SEARCH_LACKS("reviews"), "review-agent-branches": SEARCH_LACKS("branch names and reviews"),
   // The public Events feed names the branch of the pull requests it mentions, which is enough for this one.
   "brief-agents": (x) => (x.agents?.branchKnown ? null : `${SEARCH_LACKS("branch names, so agent work cannot be told apart")} The public Events feed named none of their branches either.`),
@@ -4171,11 +4260,12 @@ function summarizeWaiting({ requests, conversations, prInfo, login, now } = {}) 
 
 // What each open pull request waits on, read once from what is already loaded: your own open pull requests,
 // and other people's that ask for your review or end with a reply to you. The first that applies wins:
-// requested changes, a review asked of you, a reply owed, a failing check, a draft with no commit for two
-// weeks, then passing checks not merged with the agent queue's reason. `stuck` is null when nothing it
-// waits on is visible, which is not the same as nothing: an unread check result stays null in `checks`.
-// A failing check's name is not read. `guard` is null where the repository's setup was not read. Null when
-// neither your pull requests nor the waiting lists loaded.
+// requested changes, a review asked of you, a reply owed, a merge conflict, a failing check, a draft with no
+// commit for two weeks, then passing checks not merged with the agent queue's reason. `stuck` is null when
+// nothing it waits on is visible, which is not the same as nothing: an unread check result stays null in
+// `checks`.
+// `blockers` is blockerFacts for your own, null where it was not read. `guard` is null where the repository's
+// setup was not read. Null when neither your pull requests nor the waiting lists loaded.
 function openPrStates({ prInfo, waiting, agents, login, now, scope } = {}) {
   if (!prInfo && !waiting) return null;
   const me = String(login || "").toLowerCase();
@@ -4197,7 +4287,8 @@ function openPrStates({ prInfo, waiting, agents, login, now, scope } = {}) {
     const r = replies.get(key);
     if (r) return { kind: "reply-owed", by: r.author, since: r.at };
     if (!own || !pr) return null;
-    if (pr.checks === "failed") return { kind: "checks-failed", check: null, since: lastCommit(pr) };
+    if (pr.blockers?.conflict && !pr.isDraft) return { kind: "merge-conflict", base: pr.blockers.base, since: lastCommit(pr) };
+    if (pr.checks === "failed") return { kind: "checks-failed", check: pr.blockers?.failing?.[0]?.name ?? null, since: lastCommit(pr) };
     if (pr.isDraft) {
       const idle = lastCommit(pr) ? ageDays(nowTime, pr.lastCommitAt) : null;
       return idle >= SUGGEST_STALE_DAYS && ageDays(nowTime, pr.createdAt) >= SUGGEST_STALE_DAYS
@@ -4210,7 +4301,7 @@ function openPrStates({ prInfo, waiting, agents, login, now, scope } = {}) {
   const add = (key, repo, number, pr, own, draft) => rows.push({
     repo, number, own, draft, days: validTime(pr?.createdAt) ? ageDays(nowTime, pr.createdAt) : null, agent: pr ? agentOfPull(pr) || null : null,
     workKind: { kind: workKind(pr || reviews.get(key) || replies.get(key)), inferred: true },
-    checks: typeof pr?.checks === "string" ? pr.checks : null, lastCommitAt: lastCommit(pr), stuck: stuckOf(key, pr, own), guard: guards.get(repo) || null,
+    checks: typeof pr?.checks === "string" ? pr.checks : null, blockers: (own && pr?.blockers) || null, lastCommitAt: lastCommit(pr), stuck: stuckOf(key, pr, own), guard: guards.get(repo) || null,
   });
   for (const [key, pr] of pulls) {
     if (!pr.title || pr.state !== "OPEN" || !me || String(pr.author || "").toLowerCase() !== me || !(ageDays(nowTime, pr.createdAt) >= 0)) continue;
@@ -4578,6 +4669,42 @@ function commitFacts(node, { readsPrivateChecks = false, checksDenied = false, t
     // No result came back and nothing says whether one could have: decided per repository below.
     checksBlank: checks === null && last.statusCheckRollup === null && !checksDenied,
     aiThreads: threadsDenied ? null : threadFacts(pull.reviewThreads),
+  };
+}
+
+// What stands between an open pull request and its merge, from its own read. `node` is the GraphQL repository
+// node. Every value is null where GitHub refused it, had not worked it out yet, or cut the list short, and
+// null is never "no conflict" or "not failing". `failing` lists the checks that failed on the last commit:
+// whether each is required, and what the same name shows on the base branch now. A name that both passed and
+// failed there, in two workflows, settles nothing and stays null. `partial` is true when some check on the
+// last commit was not read, so the list can be short.
+const CHECK_RESULTS = { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", TIMED_OUT: "failed", STARTUP_FAILURE: "failed" };
+function checkContexts(rollup) {
+  const nodes = rollup?.contexts?.nodes;
+  if (!Array.isArray(nodes)) return null;
+  const list = nodes.map((n) => ({ name: n?.name ?? n?.context, result: CHECK_RESULTS[n?.conclusion ?? n?.state] || null, required: typeof n?.isRequired === "boolean" ? n.isRequired : null }))
+    .filter((c) => typeof c.name === "string" && c.name);
+  return { list, partial: list.length !== rollup.contexts.totalCount };
+}
+function blockerFacts(node) {
+  const pull = node?.pullRequest;
+  if (!pull || typeof pull.baseRefName !== "string") return null;
+  const head = checkContexts(pull.commits?.nodes?.[0]?.commit?.statusCheckRollup);
+  const base = checkContexts(pull.baseRef?.target?.statusCheckRollup);
+  const onBase = (name) => {
+    const results = new Set((base?.list || []).filter((c) => c.name === name).map((c) => c.result));
+    return results.size === 1 ? [...results][0] : null;
+  };
+  const names = [...new Set((head?.list || []).filter((c) => c.result === "failed").map((c) => c.name))];
+  return {
+    conflict: pull.mergeable === "CONFLICTING" ? true : pull.mergeable === "MERGEABLE" ? false : null,
+    decision: typeof pull.reviewDecision === "string" ? pull.reviewDecision.toLowerCase() : null,
+    base: pull.baseRefName,
+    failing: head && names.map((name) => {
+      const runs = head.list.filter((c) => c.name === name && c.result === "failed");
+      return { name, required: runs.some((c) => c.required) ? true : runs.every((c) => c.required === false) ? false : null, onBase: onBase(name) };
+    }),
+    partial: head ? head.partial : null,
   };
 }
 
@@ -5187,6 +5314,7 @@ const api = {
   agentOfPull,
   parseAgentPrefixes,
   setAgentPrefixes,
+  blockerFacts,
   commitFacts,
   threadFacts,
   setupFacts,

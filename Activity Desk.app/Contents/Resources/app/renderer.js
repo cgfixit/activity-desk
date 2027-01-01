@@ -387,6 +387,51 @@ async function lookupCommitTimes(account, info, login) {
   return out;
 }
 
+// What stands between each of your open pull requests and its merge: a conflict, a required review, and the
+// checks that fail by name, here and on the base branch. Runs after the commit read, which says whose checks
+// failed. Fewer at a time than the commit read, since each brings two lists of checks. With two tokens the
+// other one is asked only where the first returned nothing or hid the checks behind a failure.
+const BLOCKER_BATCH = 20;
+const MERGEABLE_WAIT_MS = 2000; // GitHub works out conflicts in the background after the first ask
+async function lookupBlockers(account, info, login) {
+  const me = String(login || "").toLowerCase();
+  const open = Object.values(info).filter((pr) => pr.state === "OPEN" && String(pr.author || "").toLowerCase() === me)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const asked = open.slice(0, COMMIT_OPEN_LIMIT);
+  const out = { total: open.length, asked: asked.length, found: 0, issue: "" };
+  const read = async (prs, slot) => {
+    let via = null;
+    for (let i = 0; i < prs.length; i += BLOCKER_BATCH) {
+      const list = prs.slice(i, i + BLOCKER_BATCH);
+      const { data: result, via: answered } = await api(account, "pullRequestBlockers", list.map((pr) => ({ repo: pr.repo, number: pr.number })), slot);
+      via = answered || via;
+      list.forEach((pr, j) => {
+        const facts = I.blockerFacts(result?.data?.[`p${j}`]);
+        // A later read only adds what an earlier one left unread.
+        if (facts) pr.blockers = pr.blockers ? Object.fromEntries(Object.entries(pr.blockers).map(([k, v]) => [k, v ?? facts[k]])) : facts;
+      });
+    }
+    return via;
+  };
+  const again = (list, slot) => read(list, slot).catch((error) => { if (error.message === "Session changed.") throw error; });
+  let via = null;
+  try {
+    via = await read(asked);
+  } catch (error) {
+    if (error.message === "Session changed.") throw error;
+    out.issue = error.message;
+  }
+  const unread = asked.filter((pr) => !pr.blockers || (pr.checks === "failed" && !pr.blockers.failing));
+  if (unread.length && dual(account) && via) await again(unread, SLOTS.find((slot) => slot !== via));
+  const pending = asked.filter((pr) => pr.blockers && pr.blockers.conflict == null);
+  if (pending.length) {
+    await new Promise((resolve) => setTimeout(resolve, MERGEABLE_WAIT_MS));
+    await again(pending);
+  }
+  out.found = asked.filter((pr) => pr.blockers).length;
+  return out;
+}
+
 // The setup of the repositories your agents merged into most: what the default branch requires, whether
 // auto-merge can be turned on, and which agent instruction files sit at the root. One GraphQL request for
 // up to ten repositories. A field GitHub refused stays null, and with two tokens only those repositories
@@ -913,6 +958,10 @@ async function refresh() {
     const prInfo = { ...lookup.info, ...(mine ? mine.info : {}) };
     const commitTimes = mine && !account.public ? await lookupCommitTimes(account, prInfo, user.login) : null;
     prLookup.commits = commitTimes;
+    const blockers = mine && !account.public ? await lookupBlockers(account, prInfo, user.login) : null;
+    if (blockers && blockers.found < blockers.total) {
+      errors.blockers = `Merge conflicts and failing check names loaded for ${fmt(blockers.found)} of ${fmt(blockers.total)} open pull requests you opened${blockers.issue ? `. ${blockers.issue}` : "."}`;
+    }
     prLookup.setup = mine && !account.public ? await lookupRepoSetup(account, prInfo, user.login) : null;
     if (prLookup.setup?.issue) errors.setup = `Repository setup: ${prLookup.setup.issue}`;
     if (commitTimes && commitTimes.found < commitTimes.asked) {
@@ -1843,7 +1892,7 @@ function agentCard(a, chance) {
       .filter(([list]) => list.length).map(([list, one, many]) => `<strong>${fmt(list.length)}</strong> ${list.length === 1 ? one : many}`);
     notes.push(`Open agent pull requests, ${fmt(q.open)}: ${parts.join(", ")}.`);
     const first = q.passed[0];
-    if (first) notes.push(`${I.PASSED_STEPS[I.passedReason(first.review)]} on ${openLink(first.repo, first.number)}. Passing checks alone cannot establish mergeability.`);
+    if (first) notes.push(`${I.PASSED_STEPS[I.passedReason(first.review)]} on ${openLink(first.repo, first.number)}.${first.review.conflict == null ? " Passing checks alone cannot establish mergeability." : first.review.conflict ? "" : " GitHub reports no merge conflict there."}`);
   }
   if (ck.known) notes.push(`Checks on the last commit of your merges: ${fmt(ck.passed)} of ${fmt(ck.known)} passed, ${fmt(ck.none)} had none${ck.failed ? `, ${fmt(ck.failed)} ${ck.failed === 1 ? "shows" : "show"} a failure` : ""}${ck.pending ? `, ${fmt(ck.pending)} had not finished` : ""}${ck.unread ? `; ${fmt(ck.unread)} could not be read` : ""}.`);
   else if (ck.unread && !state.public) notes.push(`No check result could be read on your ${fmt(ck.unread)} merges${ck.unreadRepos.length ? ` (${esc(ck.unreadRepos.slice(0, 2).map(([repo]) => repo).join(", "))})` : ""}: either no check runs on pull requests there, or the token cannot read them. GitHub serves check results in a private repository to a classic token with the repo scope, which Activity Desk does not ask for.`);
@@ -2474,6 +2523,7 @@ async function searchRepository(repo) {
     const name = Object.values(load.info)[0]?.repo || repo;
     if (account.public) I.applyEventBranches(load.info, account.events);
     const commits = account.public ? null : await lookupCommitTimes(account, load.info, user.login);
+    if (!account.public) await lookupBlockers(account, load.info, user.login);
     const setup = account.public ? null : await lookupRepoSetup(account, load.info, user.login);
     if (!current()) return;
     account.suggestScope = name;
@@ -2984,6 +3034,7 @@ function fixList(c) {
     add("tip", "Saved history is off", "GitHub keeps 14 days of traffic. Saved history keeps daily traffic and one weekly snapshot of your merge time, merges named in fix titles, open work and waiting on this Mac, encrypted, so Footprint and Week by week can show more than the latest window.", { history: "history-on", label: "Turn on saved history" });
   }
   if (state.errors.setup) add("tip", "Part of the repository setup is unread", `${state.errors.setup} Where a value is unread, the suggestions do not treat it as missing.`);
+  if (state.errors.blockers) add("tip", "Some open pull requests are missing what blocks them", `${state.errors.blockers} Suggestions treat those conflicts and check names as unread.`);
   if (state.errors.commits) add("tip", "Some last-commit times are missing", `${state.errors.commits} Working and waiting counts only merges with a commit time. GitHub did not name a missing permission for this read.`);
   for (const r of state.rateLimit?.resources || []) {
     if (r.low) add("fix", `The ${r.label} limit is nearly spent`, `${fmt(r.remaining)} of ${fmt(r.limit)} left. Wait until ${r.resetAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} before refreshing, or reads will start to fail.`);
@@ -3059,7 +3110,7 @@ function coverageCard(c) {
 // Which limit each read draws on. GitHub does not count the rate-limit read itself.
 const OPERATION_BUCKETS = {
   profile: "core", events: "core", notifications: "core", ownedRepos: "core", traffic: "core", stargazers: "core", rateLimit: "free",
-  year: "graphql", contributionHistory: "graphql", pullRequests: "graphql", pullRequestCommits: "graphql", repoSetup: "graphql", authoredPullRequests: "graphql",
+  year: "graphql", contributionHistory: "graphql", pullRequests: "graphql", pullRequestCommits: "graphql", pullRequestBlockers: "graphql", repoSetup: "graphql", authoredPullRequests: "graphql",
   reviewedPullRequests: "graphql", conversations: "graphql", reviewRequests: "graphql",
 };
 const bucketOf = (op) => (state.public && op === "authoredPullRequests" ? "search" : OPERATION_BUCKETS[op] || "core");
@@ -3092,7 +3143,7 @@ function ledgerSection() {
 
 const OPERATION_LABELS = {
   profile: "Profile", events: "Activity stream", notifications: "Notifications", year: "Contribution year",
-  pullRequests: "Pull request details", pullRequestCommits: "Last-commit times", repoSetup: "Repository setup", authoredPullRequests: "Pull requests you opened", reviewedPullRequests: "Pull requests you reviewed",
+  pullRequests: "Pull request details", pullRequestCommits: "Last-commit times", pullRequestBlockers: "What blocks open pull requests", repoSetup: "Repository setup", authoredPullRequests: "Pull requests you opened", reviewedPullRequests: "Pull requests you reviewed",
   conversations: "Conversations", reviewRequests: "Review requests", rateLimit: "Rate-limit budget", contributionHistory: "Contribution history",
   ownedRepos: "Repository list", traffic: "Repository traffic", stargazers: "Star dates",
   dependabotAlerts: "Dependabot alerts", communityProfile: "Community profiles",
@@ -4077,6 +4128,7 @@ if (typeof globalThis.DESK_TEST === "object" && globalThis.DESK_TEST) {
     getState: () => state,
     footprint: () => loadFootprint(state),
     repoSetup: (info) => lookupRepoSetup(state, info, state.user.login),
+    blockers: (info) => lookupBlockers(state, info, state.user.login),
     searchRepository,
     rateReview,
     responseList,
