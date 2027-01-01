@@ -2508,6 +2508,7 @@ const READING = Object.freeze({
   "parnin-2011": { title: "Resumption strategies for interrupted programming tasks", by: "Parnin and Rugaber, Software Quality Journal 2011", kind: "Study", url: "https://doi.org/10.1007/s11219-010-9104-9" },
   "eyolfson-2014": { title: "Correlations between bugginess and time-based commit characteristics", by: "Eyolfson, Tan, and Lam, Empirical Software Engineering 2014", kind: "Study", url: "https://doi.org/10.1007/s10664-013-9245-0" },
   "mirsaeedi-2020": { title: "Mitigating Turnover with Code Review Recommendation", by: "Mirsaeedi and Rigby, ICSE 2020", kind: "Study", url: "https://doi.org/10.1145/3377811.3380335" },
+  "gh-merge-conflicts": { title: "About merge conflicts", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/addressing-merge-conflicts/about-merge-conflicts" },
   "gh-auto-merge": { title: "Automatically merging a pull request", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/automatically-merging-a-pull-request" },
   "gh-copilot-review": { title: "Configuring code review by GitHub Copilot", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-code-review" },
   "gh-agent-instructions": { title: "Adding repository custom instructions for GitHub Copilot", by: "GitHub Docs", kind: "Docs", url: "https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions" },
@@ -2733,6 +2734,38 @@ function sharedChecks(openPrs) {
   return [...groups.values()].filter((g) => g.prs.length > 1 || g.onBase === "failed")
     .sort((a, b) => Number(b.onBase === "failed") - Number(a.onBase === "failed") || b.prs.length - a.prs.length || a.name.localeCompare(b.name));
 }
+// Your open pull requests into one branch that change a file in common, most shared files first. A shared
+// file can conflict once the first one merges; whether it will depends on the lines, which are not read.
+function openOverlaps(openPrs) {
+  const read = (openPrs || []).filter((s) => s.own && s.blockers?.files);
+  const pairs = [];
+  read.forEach((a, i) => {
+    const paths = new Set(a.blockers.files.paths);
+    for (const b of read.slice(i + 1)) {
+      if (a.repo !== b.repo || a.blockers.base !== b.blockers.base) continue;
+      const shared = b.blockers.files.paths.filter((p) => paths.has(p));
+      if (shared.length) pairs.push({ repo: a.repo, base: a.blockers.base, shared, ...mergeOrder(a, b) });
+    }
+  });
+  return pairs.sort((x, y) => y.shared.length - x.shared.length || x.repo.localeCompare(y.repo) || x.first.number - y.first.number);
+}
+// Which of two overlapping pull requests to merge first, and the first difference that decides it.
+function mergeOrder(a, b) {
+  const tests = [
+    [(s) => Number(Boolean(s.blockers.conflict)), (_, later) => `#${later.number} already conflicts with ${later.blockers.base}`],
+    [(s) => Number(Boolean(s.draft)), (_, later) => `#${later.number} is a draft`],
+    [(s) => Number(s.checks !== "passed"), (first) => `#${first.number} passed its checks`],
+    [(s) => s.blockers.files.count, (first) => `#${first.number} changes fewer files`],
+    [(s) => -s.days, (first) => `#${first.number} is older`],
+  ];
+  for (const [value, why] of tests) {
+    const gap = value(a) - value(b);
+    if (gap) return gap < 0 ? { first: a, later: b, reason: why(a, b) } : { first: b, later: a, reason: why(b, a) };
+  }
+  return { first: a, later: b, reason: "either order works" };
+}
+// The folder and the file name say enough, and a whole path can be longer than the line.
+const pathLabel = (path) => path.split("/").slice(-2).join("/").slice(-60);
 const STUCK_STEPS = {
   "changes-requested": ({ stuck: w, lastCommitAt }, ago) => {
     const pushed = lastCommitAt ? Date.parse(lastCommitAt) > Date.parse(w.since) : null;
@@ -3054,6 +3087,28 @@ const SUGGESTION_RULES = [
           ...(held ? [[`Hold ${held === q.failing.length ? "the failing ones" : `the ${held} whose failing check also fails on the base branch`}: compare the error with the one on the base branch, and fix it there first if they match.`]] : []),
           ...(held < q.failing.length ? [[`${named === q.failing.length ? "Open the failing check on GitHub and give the agent its name and first error" : "Open Checks on GitHub to find the failing check. Give the agent its name"}, or close the pull request and retry from the current default branch.`]] : []),
         ],
+      };
+    },
+  },
+  {
+    id: "sequence-overlapping-prs", area: "Pull requests", source: "Pull requests you opened",
+    title: "Merge pull requests that change the same files in order",
+    check: ({ openPrs, prInfo }) => {
+      if (!prInfo) return { unavailable: "The search for pull requests you opened did not load." };
+      const own = openPrs.filter((s) => s.own);
+      const unread = own.filter((s) => !s.blockers?.files).length;
+      const pairs = openOverlaps(openPrs);
+      const limit = own.length > 1 && unread ? `Changed files could not be read on ${plural(unread, "open pull request")}.` : "";
+      if (!pairs.length) return limit ? { unavailable: limit } : null;
+      const inPairs = new Set(pairs.flatMap((p) => [p.first, p.later]));
+      const cut = [...inPairs].some((s) => s.blockers.files.more);
+      return {
+        tone: "info", now: true,
+        basis: `${plural(own.length - unread, "open pull request")} you opened with readable changed files`,
+        targets: pairs.slice(0, SUGGEST_TARGETS).map((p) => ref(`${prLabel(p.first)} before #${p.later.number}: both change ${p.shared.slice(0, 2).map(pathLabel).join(", ")}${p.shared.length > 2 ? ` and ${p.shared.length - 2} more` : ""}; ${p.reason}`, p.repo, p.first.number)),
+        seen: `${inPairs.size} of your ${plural(own.length, "open pull request")} change a file that another one into the same branch also changes. That can turn into a conflict once the first one merges. Only file names are compared, so changes to different lines count here too.${cut ? " Only the first 100 files of a pull request are read." : ""}${limit ? ` ${limit}` : ""}`,
+        why: [["GitHub's docs say that changes are usually on different lines or in different files, which Git merges without help, and that conflicts often come from different changes to the same line, or from one person editing a file that another deletes.", "gh-merge-conflicts"]],
+        act: [["Merge the first of a pair, then update the other from its base branch and let its checks run again before you merge it. Before starting an agent on more work in these files, finish the pair or give it other files."]],
       };
     },
   },
@@ -3647,6 +3702,8 @@ const SUGGESTION_METRICS = {
   "limit-open-work": ({ outcomes: o }) => o?.baseline && { label: "Median time to merge", value: o.baseline.medianHours, unit: "hours", range: o.baseline.medianRange },
   "merge-finished-work": ({ outcomes: o }) => o?.split && o.split.waitingShare != null && { label: "Open hours after the last commit", value: o.split.waitingShare, unit: "share" },
   // Working alone, merges without another person stay at 100% whatever you change, so the card follows AI review.
+  "sequence-overlapping-prs": ({ openPrs, prInfo }) => prInfo && openPrs.every((s) => !s.own || (s.blockers?.files && !s.blockers.files.more))
+    && { label: "Open pull requests that share a changed file", value: new Set(openOverlaps(openPrs).flatMap((p) => [p.first, p.later])).size, unit: "count" },
   "review-before-merge": ({ review: r, agents: a }) => (a?.solo.solo
     ? ((m) => m && rateMetric(m.label, m.known - m.covered, m.known))(soloMeasure(a))
     : r && r.merged >= SUGGEST_MIN_MERGES && rateMetric("Merges with no review from another person", r.noHuman, r.merged)),
@@ -4073,6 +4130,7 @@ const SEARCH_LACKS = (what) => `Needs a token. GitHub's public search lists pull
 const PUBLIC_NEEDS = {
   "unstick-open-prs": "Needs a token. Review verdicts, review requests, conversations and check results are not public, so what waits on you cannot be read.",
   "fix-shared-check": "Needs a token. Check results are read with one.",
+  "sequence-overlapping-prs": SEARCH_LACKS("the files they change"),
   "review-before-merge": SEARCH_LACKS("reviews"), "review-agent-branches": SEARCH_LACKS("branch names and reviews"),
   // The public Events feed names the branch of the pull requests it mentions, which is enough for this one.
   "brief-agents": (x) => (x.agents?.branchKnown ? null : `${SEARCH_LACKS("branch names, so agent work cannot be told apart")} The public Events feed named none of their branches either.`),
@@ -4686,6 +4744,13 @@ function checkContexts(rollup) {
     .filter((c) => typeof c.name === "string" && c.name);
   return { list, partial: list.length !== rollup.contexts.totalCount };
 }
+// The paths a pull request changes, held for this session only. `more` when it changes more than were read.
+function fileList(files) {
+  if (!Array.isArray(files?.nodes)) return null;
+  const paths = files.nodes.map((f) => f?.path).filter((p) => typeof p === "string" && p);
+  const count = Number.isInteger(files.totalCount) ? files.totalCount : paths.length;
+  return { paths, count, more: count > paths.length };
+}
 function blockerFacts(node) {
   const pull = node?.pullRequest;
   if (!pull || typeof pull.baseRefName !== "string") return null;
@@ -4705,6 +4770,7 @@ function blockerFacts(node) {
       return { name, required: runs.some((c) => c.required) ? true : runs.every((c) => c.required === false) ? false : null, onBase: onBase(name) };
     }),
     partial: head ? head.partial : null,
+    files: fileList(pull.files),
   };
 }
 

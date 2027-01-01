@@ -120,10 +120,10 @@ test("only supported reads from the app frame reach the GitHub transport", async
   assert.equal((await invoke("github", "pullRequestBlockers", [{ repo: "fixture/example", number: 1 }, { repo: "fixture/other", number: 2 }])).ok, true);
   const blockers = JSON.parse(calls[0].options.body);
   assert.deepEqual(blockers.variables, { o0: "fixture", r0: "example", n0: 1, o1: "fixture", r1: "other", n1: 2 });
-  assert.match(blockers.query, /p1: repository\(owner: \$o1, name: \$r1\) \{ pullRequest\(number: \$n1\) \{ mergeable reviewDecision baseRefName/);
+  assert.match(blockers.query, /p1: repository\(owner: \$o1, name: \$r1\) \{ pullRequest\(number: \$n1\) \{ mergeable reviewDecision baseRefName files\(first: 100\) \{ totalCount nodes \{ path \} \}/);
   assert.match(blockers.query, /name conclusion isRequired\(pullRequestNumber: \$n1\)/);
   assert.match(blockers.query, /baseRef \{ target \{ \.\.\. on Commit \{ statusCheckRollup/);
-  assert.doesNotMatch(blockers.query, /\b(body|bodyText|description|detailsUrl|targetUrl|text|summary|annotations|title|email|message|mutation)\b/);
+  assert.doesNotMatch(blockers.query, /\b(body|bodyText|description|detailsUrl|targetUrl|text|summary|annotations|title|email|message|patch|additions|mutation)\b/);
   for (const args of [[], [{ repo: "fixture", number: 1 }], [{ repo: "fixture/example", number: 0 }], Array.from({ length: 41 }, (_, i) => ({ repo: "fixture/example", number: i + 1 }))]) {
     assert.equal((await invoke("github", "pullRequestBlockers", args)).status, 400, JSON.stringify(args).slice(0, 60));
   }

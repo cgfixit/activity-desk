@@ -1257,10 +1257,11 @@ const COMMIT_FIELDS = `commits(last: 1) { totalCount nodes { commit { committedD
   ${REVIEW_THREADS}`;
 
 // What stands between an open pull request and its merge: a conflict with its base branch, the review its
-// branch still needs, the name of each check on its last commit and whether that check is required, and how
-// the same checks stand on the tip of the base branch. `number` is the query variable that holds the pull
-// request's number, since GitHub answers isRequired for one pull request.
-const blockerFields = (number) => `mergeable reviewDecision baseRefName
+// branch still needs, the paths it changes, the name of each check on its last commit and whether that
+// check is required, and how the same checks stand on the tip of the base branch. No file content is read.
+// `number` is the query variable that holds the pull request's number, since GitHub answers isRequired for
+// one pull request.
+const blockerFields = (number) => `mergeable reviewDecision baseRefName files(first: 100) { totalCount nodes { path } }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { totalCount nodes { __typename
     ... on CheckRun { name conclusion isRequired(pullRequestNumber: ${number}) }
     ... on StatusContext { context state isRequired(pullRequestNumber: ${number}) } } } } } } }

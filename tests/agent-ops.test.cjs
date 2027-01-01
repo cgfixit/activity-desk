@@ -472,9 +472,10 @@ test("public view: the instructions card needs a token", () => {
 });
 
 // One pull request's answer from the blockers read. A check is [name, result, isRequired].
-function blocked(mergeable, head, base = [], { total, decision = null } = {}) {
+function blocked(mergeable, head, base = [], { total, decision = null, files = null, fileCount } = {}) {
   const rollup = (list) => list && { contexts: { totalCount: total ?? list.length, nodes: list.map(([name, conclusion, isRequired]) => ({ name, conclusion, isRequired })) } };
   return { blockers: insights.blockerFacts({ pullRequest: { mergeable, reviewDecision: decision, baseRefName: "main",
+    files: files && { totalCount: fileCount ?? files.length, nodes: files.map((path) => ({ path })) },
     commits: { nodes: [{ commit: { statusCheckRollup: rollup(head) } }] }, baseRef: { target: { statusCheckRollup: rollup(base) } } } }) };
 }
 
@@ -482,7 +483,7 @@ test("blocker facts keep what GitHub did not answer unknown", () => {
   assert.equal(insights.blockerFacts(null), null);
   assert.equal(insights.blockerFacts({ pullRequest: null }), null);
   const unread = blocked("UNKNOWN", null, null).blockers;
-  assert.deepEqual(unread, { conflict: null, decision: null, base: "main", failing: null, partial: null });
+  assert.deepEqual(unread, { conflict: null, decision: null, base: "main", failing: null, partial: null, files: null });
   const facts = blocked("CONFLICTING", [["build", "FAILURE", true], ["build", "SUCCESS", true], ["lint", "TIMED_OUT", false], ["e2e", "CANCELLED", true], ["old", "FAILURE"]],
     [["build", "FAILURE"], ["lint", "SUCCESS"], ["lint", "FAILURE"]]).blockers;
   assert.equal(facts.conflict, true);
@@ -548,4 +549,40 @@ test("reading conflicts does not move the saved count of pull requests waiting o
   assert.match(before.seen, /^2 open/);
   assert.match(after.seen, /^3 open pull requests .*: 3 with a merge conflict/);
   assert.deepEqual(after.metric, before.metric);
+});
+
+test("open pull requests that change the same file are paired, ordered, and never called a conflict", () => {
+  const open = (branch, checks, files, extra = {}, more = {}) => [branch, "OPEN", { checks, ...blocked(more.conflict ? "CONFLICTING" : "MERGEABLE", [], [], { files, ...more }), ...extra }];
+  const run = (spec) => read(account(spec));
+  const three = run([
+    open("claude/a", "failed", ["src/app.js", "src/api.js", "README.md"]),
+    open("codex/b", "passed", ["src/app.js", "src/api.js", "docs/a.md", "docs/b.md"]),
+    open("grok/c", "passed", ["README.md"]),
+    open("grok/d", "passed", ["LICENSE"]),
+  ]);
+  const card = three.card("sequence-overlapping-prs");
+  assert.deepEqual(card.targets.map((t) => [t.text, t.number]), [
+    ["me/app #2 before #1: both change src/app.js, src/api.js; #2 passed its checks", 2],
+    ["me/app #3 before #1: both change README.md; #3 passed its checks", 3],
+  ]);
+  assert.match(card.seen, /^3 of your 4 open pull requests change a file .* can turn into a conflict/);
+  assert.equal(card.metric.value, 3);
+  assert.deepEqual(card.reading, ["gh-merge-conflicts"]);
+  const first = (x, y) => run([x, y]).card("sequence-overlapping-prs").targets[0].text.split("; ")[1];
+  const f = ["a.js"];
+  assert.equal(first(open("x/1", "passed", f, {}, { conflict: true }), open("x/2", "failed", f)), "#1 already conflicts with main");
+  assert.equal(first(open("x/1", "passed", f, { isDraft: true }), open("x/2", "failed", f)), "#1 is a draft");
+  assert.equal(first(open("x/1", "passed", ["a.js", "b.js"]), open("x/2", "passed", f)), "#2 changes fewer files");
+  assert.equal(first(open("x/1", "passed", f), open("x/2", "passed", f)), "#1 is older");
+  // Another base branch is another merge, and unread or cut lists never read as no overlap.
+  const stacked = open("x/2", "passed", f);
+  stacked[2].blockers.base = "x/1";
+  assert.equal(run([open("x/1", "passed", f), stacked]).checked("sequence-overlapping-prs").status, "clear");
+  const unread = run([open("x/1", "passed", f), ["x/2", "OPEN", {}]]).checked("sequence-overlapping-prs");
+  assert.deepEqual([unread.status, unread.metric], ["unavailable", null]);
+  const cut = run([open("x/1", "passed", f, {}, { fileCount: 140 }), open("x/2", "passed", f)]);
+  assert.equal(cut.card("sequence-overlapping-prs").metric, null);
+  assert.match(cut.card("sequence-overlapping-prs").seen, /Only the first 100 files/);
+  const long = "packages/a-very-long-directory-name/another-one/component.test.tsx";
+  assert.match(run([open("x/1", "passed", [long]), open("x/2", "passed", [long])]).card("sequence-overlapping-prs").targets[0].text, /both change another-one\/component\.test\.tsx;/);
 });
