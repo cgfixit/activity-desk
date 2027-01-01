@@ -1256,6 +1256,23 @@ const COMMIT_FIELDS = `commits(last: 1) { totalCount nodes { commit { committedD
   firstCommit: commits(first: 1) { nodes { commit { ${COMMIT_AUTHORS} } } }
   ${REVIEW_THREADS}`;
 
+// What stands between an open pull request and its merge: a conflict with its base branch, the review its
+// branch still needs, the paths it changes, the name of each check on its last commit and whether that
+// check is required, and how the same checks stand on the tip of the base branch. No file content is read.
+// `number` is the query variable that holds the pull request's number, since GitHub answers isRequired for
+// one pull request.
+const blockerFields = (number) => `mergeable reviewDecision baseRefName files(first: 100) { totalCount nodes { path } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { totalCount nodes { __typename
+    ... on CheckRun { name conclusion isRequired(pullRequestNumber: ${number}) }
+    ... on StatusContext { context state isRequired(pullRequestNumber: ${number}) } } } } } } }
+  baseRef { target { ... on Commit { statusCheckRollup { contexts(first: 100) { totalCount nodes { __typename
+    ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }`;
+
+// The pull requests that mention a merged one, from the cross-references GitHub records. Only the number,
+// repository and opening time of each is read, never the text that holds the mention.
+const MENTION_FIELDS = `timelineItems(first: 50, itemTypes: [CROSS_REFERENCED_EVENT]) { nodes {
+    __typename ... on CrossReferencedEvent { source { __typename ... on PullRequest { number createdAt repository { nameWithOwner } } } } } }`;
+
 // Recent comments on issues and pull requests that involve the user, open or closed.
 // Search finds the threads; each thread's latest comments, reviews, and review comments are read live.
 // GitHub's issue search rejects a query without is:issue or is:pr, so issues and pull requests are
@@ -1408,13 +1425,15 @@ function githubRequest(operation, args) {
       return { route: "/graphql", body: { query: `query (${declarations.join(", ")}) { ${fields.join("\n")} }`, variables } };
     }
     case "pullRequests":
-    case "pullRequestCommits": {
+    case "pullRequestCommits":
+    case "pullRequestBlockers":
+    case "pullRequestMentions": {
       if (!Array.isArray(args) || args.length === 0 || args.length > 40) break;
       // Commit times are their own request, so a token that cannot read commits loses only them.
-      const fieldsFor = operation === "pullRequests" ? PR_FIELDS : COMMIT_FIELDS;
+      const fieldsFor = { pullRequests: () => PR_FIELDS, pullRequestCommits: () => COMMIT_FIELDS, pullRequestBlockers: blockerFields, pullRequestMentions: () => MENTION_FIELDS }[operation];
       // A missing check result means "no checks" only where it could have been read, so the commit read
       // also asks whether the repository is private.
-      const repoFields = operation === "pullRequests" ? "" : "isPrivate ";
+      const repoFields = operation === "pullRequestCommits" ? "isPrivate " : "";
       const declarations = [];
       const fields = [];
       const variables = {};
@@ -1424,7 +1443,7 @@ function githubRequest(operation, args) {
         if (extra !== undefined || !REPO_NAME.test(owner) || !repo || !REPO_NAME.test(repo) ||
             !Number.isInteger(ref.number) || ref.number < 1 || ref.number > 2147483647) return null;
         declarations.push(`$o${i}: String!, $r${i}: String!, $n${i}: Int!`);
-        fields.push(`p${i}: repository(owner: $o${i}, name: $r${i}) { ${repoFields}pullRequest(number: $n${i}) { ${fieldsFor} } }`);
+        fields.push(`p${i}: repository(owner: $o${i}, name: $r${i}) { ${repoFields}pullRequest(number: $n${i}) { ${fieldsFor(`$n${i}`)} } }`);
         Object.assign(variables, { [`o${i}`]: owner, [`r${i}`]: repo, [`n${i}`]: ref.number });
       }
       return { route: "/graphql", body: { query: `query (${declarations.join(", ")}) { ${fields.join("\n")} }`, variables } };

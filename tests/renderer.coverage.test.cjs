@@ -541,6 +541,56 @@ test("a second token can supply setup details while other fields stay unread, on
   assert.doesNotMatch(desk.suggestionsHtml(), /added setup details/);
 });
 
+test("what blocks an open pull request is asked again only where it was unread", async (t) => {
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn) => setImmediate(fn); // no two-second wait for GitHub to work out conflicts
+  t.after(() => { globalThis.setTimeout = real; });
+  const calls = [];
+  const rollup = (result) => ({ contexts: { totalCount: 1, nodes: [{ name: "build", conclusion: result, isRequired: true }] } });
+  const desk = loadRenderer({ github: async (op, refs, slot) => {
+    const first = !calls.length;
+    calls.push([op, [...refs].map((r) => r.number), slot]);
+    const data = {};
+    refs.forEach(({ number }, i) => {
+      data["p" + i] = { pullRequest: { baseRefName: "main", reviewDecision: null,
+        mergeable: number === 2 && first ? "UNKNOWN" : number === 2 ? "CONFLICTING" : "MERGEABLE",
+        commits: { nodes: [{ commit: { statusCheckRollup: slot ? rollup("FAILURE") : null } }] },
+        baseRef: { target: { statusCheckRollup: rollup("SUCCESS") } } } };
+    });
+    return { ok: true, via: slot || "fine-grained", body: JSON.stringify({ data }) };
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  desk.setState({ user: { login: "me" }, tokens: { "fine-grained": true, classic: true } });
+  const pr = (number, fields) => ({ repo: "me/app", number, author: "me", state: "OPEN", createdAt: `2026-06-0${number}T00:00:00Z`, ...fields });
+  const info = { a: pr(1, { checks: "failed" }), b: pr(2, { checks: "passed" }), c: pr(3, { author: "alice" }), d: pr(4, { state: "MERGED" }) };
+  const out = await desk.blockers(info);
+  // Yours and open only; the other token for the hidden check; once more for the conflict still being worked out.
+  assert.deepEqual(calls, [["pullRequestBlockers", [2, 1], undefined], ["pullRequestBlockers", [1], "classic"], ["pullRequestBlockers", [2], undefined]]);
+  assert.deepEqual([out.total, out.found], [2, 2]);
+  assert.deepEqual(JSON.parse(JSON.stringify(info.a.blockers.failing)), [{ name: "build", required: true, onBase: "passed" }]);
+  assert.equal(info.b.blockers.conflict, true);
+  assert.equal(info.c.blockers, undefined);
+});
+
+test("mentions are read for your newest merges, and the other token fills only what is missing", async () => {
+  const calls = [];
+  const desk = loadRenderer({ github: async (op, refs, slot) => {
+    calls.push([op, refs.length, refs[0].number, slot]);
+    const data = {};
+    refs.forEach(({ number }, i) => {
+      data["p" + i] = number === 50 && !slot ? null : { pullRequest: { timelineItems: { nodes: [{ source: { __typename: "PullRequest", number: 99, createdAt: "2026-06-02T12:00:00Z", repository: { nameWithOwner: "me/<b>" } } }] } } };
+    });
+    return { ok: true, via: slot || "fine-grained", body: JSON.stringify({ data }) };
+  } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  desk.setState({ user: { login: "me" }, tokens: { "fine-grained": true, classic: true } });
+  const info = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [i, { repo: "me/app", number: i + 1, author: "me", merged: true, mergedAt: new Date(Date.parse("2026-05-01T00:00:00Z") + i * 36e5).toISOString() }]));
+  await desk.mentions(info);
+  assert.deepEqual(calls, [["pullRequestMentions", 40, 50, undefined], ["pullRequestMentions", 1, 50, "classic"]]);
+  assert.equal(info[49].mentions.length, 1);
+  assert.equal(info[9].mentions, undefined, "older merges stay unread");
+});
+
 test("weekly ratings skip experiments only in the matching view and never create an empty response", async () => {
   const desk = loadRenderer();
   await new Promise((resolve) => setTimeout(resolve, 0));
